@@ -30,6 +30,9 @@ pub const BUILTIN: &str = "(вбудована)";
 pub struct Settings {
     pub models_dir: Option<PathBuf>,
     pub default_model: Option<String>,
+    /// Теки, всередині яких чат може вибрати свій workspace для агента.
+    /// Порожньо — будь-яка тека, але лише коли сервер слухає localhost.
+    pub workspace_roots: Vec<PathBuf>,
 }
 
 impl Settings {
@@ -43,8 +46,45 @@ impl Settings {
                 s.models_dir = Some(base.join(d));
             }
         }
+        let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+        s.workspace_roots = s.workspace_roots.iter().map(|r| {
+            let r = expand_home(r);
+            if r.is_relative() { base.join(r) } else { r }
+        }).collect();
         Ok(s)
     }
+}
+
+/// `~/projects` → `$HOME/projects`.
+pub fn expand_home(p: &Path) -> PathBuf {
+    match (p.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Перевіряє workspace, який чат хоче задати: тека існує і лежить усередині дозволених коренів.
+/// Без коренів дозволено будь-яку теку, але лише якщо сервер доступний тільки з цього комп'ютера.
+pub fn check_workspace(path: &str, roots: &[PathBuf], loopback_only: bool) -> Result<PathBuf> {
+    let p = expand_home(Path::new(path.trim()));
+    anyhow::ensure!(p.is_absolute(), "шлях до workspace має бути абсолютним: {}", p.display());
+    let canon = p.canonicalize().with_context(|| format!("тека {} не існує", p.display()))?;
+    anyhow::ensure!(canon.is_dir(), "{} — не тека", canon.display());
+    if roots.is_empty() {
+        anyhow::ensure!(
+            loopback_only,
+            "сервер доступний з мережі, тож workspace можна вибирати лише в теках workspace_roots з kerno.toml"
+        );
+        return Ok(canon);
+    }
+    let ok = roots.iter().filter_map(|r| r.canonicalize().ok()).any(|r| canon.starts_with(&r));
+    anyhow::ensure!(
+        ok,
+        "{} поза дозволеними теками workspace_roots: {}",
+        canon.display(),
+        roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ")
+    );
+    Ok(canon)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -183,6 +223,22 @@ mod tests {
         assert_eq!(list[1].name, "m1");
         assert_eq!(list[1].kind, Kind::Hf);
         assert_eq!(list[1].description, "LlamaForCausalLM");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_policy() {
+        let dir = std::env::temp_dir().join(format!("kerno-ws-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("root/proj")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let roots = vec![dir.join("root")];
+        let proj = dir.join("root/proj");
+        assert!(check_workspace(proj.to_str().unwrap(), &roots, false).is_ok());
+        assert!(check_workspace(dir.join("other").to_str().unwrap(), &roots, true).is_err());
+        assert!(check_workspace(dir.join("root/proj/../../other").to_str().unwrap(), &roots, true).is_err());
+        assert!(check_workspace("relative/path", &[], true).is_err());
+        assert!(check_workspace(dir.join("other").to_str().unwrap(), &[], true).is_ok());
+        assert!(check_workspace(dir.join("other").to_str().unwrap(), &[], false).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -209,6 +209,10 @@ struct UserSession {
     agent_state: Option<HfState>,
     agent_run: Option<AgentRun>,
     agent_rng: Rng,
+    /// Час зміни файлу пам'яті, з якого її прочитано (пам'ять спільна для чатів користувача).
+    mem_mtime: Option<std::time::SystemTime>,
+    /// Проєкт коду цього чату (замість --agent-workspace).
+    workspace: Option<crate::agent::code::CodeConfig>,
 }
 
 pub struct Engine {
@@ -257,17 +261,35 @@ pub struct AdaptersInfo {
     pub versions: Vec<AdapterMeta>,
 }
 
-pub fn sanitize_user(id: &str) -> String {
-    let s: String = id
-        .chars()
+/// Роздільник користувача й чату в ключі сесії: `bogdan~chat-3`.
+/// Пам'ять, журнал, адаптери й задачі — спільні для всіх чатів користувача,
+/// а стан діалогу, історія й workspace агента — свої в кожного чату.
+pub const CHAT_SEP: char = '~';
+
+fn clean_id(id: &str) -> String {
+    id.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(64)
-        .collect();
-    if s.is_empty() {
-        "default".into()
+        .collect()
+}
+
+/// Ключ сесії: `user` або `user~chat` (лише літери, цифри, `-`, `_`).
+pub fn sanitize_user(id: &str) -> String {
+    let (user, chat) = match id.split_once(CHAT_SEP) {
+        Some((u, c)) => (clean_id(u), clean_id(c)),
+        None => (clean_id(id), String::new()),
+    };
+    let user = if user.is_empty() { "default".to_string() } else { user };
+    if chat.is_empty() {
+        user
     } else {
-        s
+        format!("{user}{CHAT_SEP}{chat}")
     }
+}
+
+/// Користувач без чату: `bogdan~chat-3` → `bogdan`.
+pub fn base_user(key: &str) -> &str {
+    key.split(CHAT_SEP).next().unwrap_or(key)
 }
 
 impl Engine {
@@ -433,7 +455,7 @@ impl Engine {
     }
 
     fn memory_path(&self, user: &str) -> PathBuf {
-        self.cfg.memory_dir.join(format!("{user}.json"))
+        self.cfg.memory_dir.join(format!("{}.json", base_user(user)))
     }
 
     /// Моделі користувача: якщо є активний LoRA-адаптер, він вливається в копію
@@ -443,7 +465,7 @@ impl Engine {
             return (Arc::clone(&self.target), Arc::clone(&self.draft), None);
         };
         let mut merged = (**base).clone();
-        match self.adapters.apply_active(user, &mut merged) {
+        match self.adapters.apply_active(base_user(user), &mut merged) {
             Ok(Some(v)) => {
                 let target = Arc::new(merged.quantized(self.cfg.target_precision));
                 let draft =
@@ -465,8 +487,17 @@ impl Engine {
     }
 
     fn session(&mut self, user: &str) -> &mut UserSession {
+        let mem_path = self.memory_path(user);
+        let mtime = std::fs::metadata(&mem_path).and_then(|m| m.modified()).ok();
+        if let Some(s) = self.users.get_mut(user) {
+            // Пам'ять спільна для всіх чатів користувача: якщо інший чат її змінив, перечитуємо.
+            if mtime.is_some() && s.mem_mtime != mtime {
+                s.memory = MemoryStore::load_or_new(&mem_path, self.target.cfg.mem_dim);
+                s.mem_mtime = mtime;
+            }
+        }
         if !self.users.contains_key(user) {
-            let memory = MemoryStore::load_or_new(&self.memory_path(user), self.target.cfg.mem_dim);
+            let memory = MemoryStore::load_or_new(&mem_path, self.target.cfg.mem_dim);
             let (target, draft, adapter) = self.user_models(user);
             let s = UserSession {
                 memory,
@@ -482,6 +513,8 @@ impl Engine {
                 agent_state: None,
                 agent_run: None,
                 agent_rng: Rng::new(self.cfg.seed ^ 0xa9e7),
+                mem_mtime: mtime,
+                workspace: None,
             };
             self.users.insert(user.to_string(), s);
         }
@@ -491,8 +524,9 @@ impl Engine {
     /// Перезавантажує моделі користувача після навчання чи відкату адаптера.
     /// Пам'ять зберігається, робочий стан діалогу скидається.
     pub fn reload_user_models(&mut self, user_id: &str) {
-        let user = sanitize_user(user_id);
-        if self.users.contains_key(&user) {
+        let base = base_user(&sanitize_user(user_id)).to_string();
+        let keys: Vec<String> = self.users.keys().filter(|k| base_user(k) == base).cloned().collect();
+        for user in keys {
             let (target, draft, adapter) = self.user_models(&user);
             let s = self.users.get_mut(&user).unwrap();
             s.ts = target.new_state();
@@ -514,15 +548,16 @@ impl Engine {
         correction: Option<String>,
     ) -> anyhow::Result<bool> {
         self.sessions
-            .feedback(&sanitize_user(user_id), turn_id, rating, correction)
+            .feedback(base_user(&sanitize_user(user_id)), turn_id, rating, correction)
     }
 
     pub fn adapters_info(&self, user_id: &str) -> AdaptersInfo {
-        let user = sanitize_user(user_id);
-        let st = self.adapters.state(&user);
+        let key = sanitize_user(user_id);
+        let user = base_user(&key);
+        let st = self.adapters.state(user);
         AdaptersInfo {
             active: st.active,
-            versions: self.adapters.list(&user),
+            versions: self.adapters.list(user),
         }
     }
 
@@ -531,7 +566,7 @@ impl Engine {
         user_id: &str,
         to: Option<u32>,
     ) -> anyhow::Result<Option<u32>> {
-        let user = sanitize_user(user_id);
+        let user = base_user(&sanitize_user(user_id)).to_string();
         let v = self.adapters.rollback(&user, to)?;
         self.reload_user_models(&user);
         Ok(v)
@@ -681,7 +716,7 @@ impl Engine {
         let turn_id = format!("{ts_ms}-{}", sess.ts.pos);
         let adapter = sess.adapter;
         log.append(
-            &user,
+            base_user(&user),
             &Turn {
                 id: turn_id.clone(),
                 ts: ts_ms,
@@ -862,7 +897,7 @@ impl Engine {
         let ts_ms = now_ms();
         let turn_id = format!("{ts_ms}-{context_tokens}");
         log.append(
-            &user,
+            base_user(&user),
             &Turn {
                 id: turn_id.clone(),
                 ts: ts_ms,
@@ -921,9 +956,11 @@ impl Engine {
     }
 
     pub fn clear_memory(&mut self, user_id: &str) -> anyhow::Result<()> {
-        let user = sanitize_user(user_id);
+        let key = sanitize_user(user_id);
+        let user = base_user(&key).to_string();
         let path = self.memory_path(&user);
-        self.users.remove(&user);
+        // Пам'ять спільна, тож скидаються всі чати користувача.
+        self.users.retain(|k, _| base_user(k) != user);
         if path.exists() {
             std::fs::remove_file(path)?;
         }
@@ -933,8 +970,37 @@ impl Engine {
 
     // ------------------------------------------------------------ агент
 
+    /// Проєкт коду для чату: свій workspace чату або глобальний --agent-workspace.
+    fn code_for(&mut self, user: &str) -> Option<crate::agent::code::CodeConfig> {
+        let global = self.cfg.agent.code.clone();
+        self.session(user).workspace.clone().or(global)
+    }
+
+    /// Задає (або прибирає, None) проєкт коду для чату. Перевірку шляху робить викликач.
+    pub fn set_workspace(&mut self, user_id: &str, code: Option<crate::agent::code::CodeConfig>) {
+        let user = sanitize_user(user_id);
+        let sess = self.session(&user);
+        let changed = match (&sess.workspace, &code) {
+            (Some(a), Some(b)) => a.root != b.root,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            // Новий проєкт — новий системний промпт агента.
+            sess.agent_state = None;
+            sess.agent_run = None;
+        }
+        sess.workspace = code;
+    }
+
+    /// Поточний workspace чату (None — глобальний або вимкнено).
+    pub fn workspace(&mut self, user_id: &str) -> Option<PathBuf> {
+        let user = sanitize_user(user_id);
+        self.code_for(&user).map(|c| c.root)
+    }
+
     fn agent_dir(&self, user: &str) -> PathBuf {
-        self.cfg.agent.dir.join(user)
+        self.cfg.agent.dir.join(base_user(user))
     }
 
     /// Байти токенів HF-моделі (рахуються один раз).
@@ -956,7 +1022,8 @@ impl Engine {
         let now = chrono::Local::now();
         let tasks = TaskStore::load(&self.agent_dir(&user).join("tasks.json"));
         let due = tasks.due_soon(now.naive_local(), 24);
-        let specs = tools::specs(self.web.is_some(), self.cfg.agent.code.is_some());
+        let code = self.code_for(&user);
+        let specs = tools::specs(self.web.is_some(), code.is_some());
         let sess = self.session(&user);
         let recalled = sess.memory.retrieve(task, 3);
         let mut context = String::new();
@@ -974,7 +1041,7 @@ impl Engine {
                 context.push_str(&format!("- {}\n", t.line(now.naive_local())));
             }
         }
-        if let Some(c) = &self.cfg.agent.code {
+        if let Some(c) = &code {
             let name = c.root.file_name().unwrap_or_default().to_string_lossy();
             context.push_str(&format!(
                 "Code project: {name}. All code tool paths are relative to its root. Allowed commands: {}.\n",
@@ -1020,7 +1087,8 @@ impl Engine {
         let started = Instant::now();
         let vocab = self.agent_vocab(hf);
         let web = self.web.clone();
-        let acfg = self.cfg.agent.clone();
+        let mut acfg = self.cfg.agent.clone();
+        acfg.code = self.code_for(user);
         let dir = self.agent_dir(user);
         let mem_path = self.memory_path(user);
         let log = self.sessions.clone();
@@ -1068,7 +1136,7 @@ impl Engine {
             let ts_ms = now_ms();
             let id = format!("{ts_ms}-agent");
             log.append(
-                user,
+                base_user(user),
                 &Turn {
                     id: id.clone(),
                     ts: ts_ms,
@@ -1105,7 +1173,7 @@ impl Engine {
     ) -> anyhow::Result<String> {
         let user = sanitize_user(user_id);
         let web = self.web.clone();
-        let code = self.cfg.agent.code.clone();
+        let code = self.code_for(&user);
         let dir = self.agent_dir(&user);
         let mem_path = self.memory_path(&user);
         let sess = self.session(&user);

@@ -4,6 +4,8 @@
 //!   cargo run --release -p kerno-gui -- --server http://192.168.1.10:8080
 //!
 //! Адреса сервера й користувач задаються в «Налаштуваннях» і зберігаються між запусками.
+//! Чати (ліворуч) теж зберігаються: у кожного своя історія, режим агента й workspace для коду,
+//! а довготривала пам'ять, задачі й LoRA-адаптери спільні для всіх чатів користувача.
 
 mod api;
 
@@ -24,23 +26,29 @@ struct Settings {
     user: String,
     timeout_secs: u64,
     dark: bool,
-    /// Надсилати повідомлення агенту (кроки з інструментами) замість звичайного чату.
+    /// Режим агента для нових чатів.
     agent: bool,
+    /// Масштаб інтерфейсу (1.0 — звичайний).
+    zoom: f32,
+    show_side: bool,
+    show_chats: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { server: "http://127.0.0.1:8080".into(), user: "default".into(), timeout_secs: 300, dark: true, agent: false }
+        Self { server: "http://127.0.0.1:8080".into(), user: "default".into(), timeout_secs: 300, dark: true, agent: false, zoom: 1.0, show_side: true, show_chats: true }
     }
 }
 
+#[derive(Serialize, Deserialize)]
 enum Msg {
     User(String),
     Sys(String),
     Bot(Bot),
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Bot {
     text: String,
     pending: bool,
@@ -48,14 +56,73 @@ struct Bot {
     turn_id: Option<String>,
     diag: Vec<String>,
     rating: i8,
+    #[serde(skip)]
     fix_open: bool,
+    #[serde(skip)]
     fix_text: String,
     fix_saved: bool,
+    #[serde(skip)]
     fix_focus: bool,
     /// Відповідь агента: кроки й дія, що чекає підтвердження (run_id, опис).
     steps: Vec<String>,
     confirm: Option<(String, String)>,
+    #[serde(skip)]
     confirm_busy: bool,
+}
+
+/// Окремий чат: своя історія, свій стан діалогу на сервері (`user~id`), свій workspace.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Chat {
+    id: String,
+    title: String,
+    /// Назву задав користувач (тоді вона не береться з першого повідомлення).
+    titled: bool,
+    log: Vec<Msg>,
+    agent: bool,
+    /// Тека проєкту коду для агента (шлях на машині сервера); порожньо — без неї.
+    workspace: String,
+    #[serde(skip)]
+    input: String,
+    #[serde(skip)]
+    busy: bool,
+    /// Результат перевірки workspace сервером: Ok(шлях) або Err(помилка).
+    #[serde(skip)]
+    ws_status: Option<Result<String, String>>,
+    #[serde(skip)]
+    ws_edit: Option<String>,
+}
+
+impl Default for Chat {
+    fn default() -> Self {
+        Self {
+            id: new_chat_id(),
+            title: "Новий чат".into(),
+            titled: false,
+            log: Vec::new(),
+            agent: false,
+            workspace: String::new(),
+            input: String::new(),
+            busy: false,
+            ws_status: None,
+            ws_edit: None,
+        }
+    }
+}
+
+fn new_chat_id() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("c{:x}", t.as_millis())
+}
+
+/// Назва чату з першого повідомлення.
+fn title_from(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut t: String = line.chars().take(40).collect();
+    if line.chars().count() > 40 {
+        t.push('…');
+    }
+    if t.is_empty() { "Новий чат".into() } else { t }
 }
 
 #[derive(PartialEq)]
@@ -73,9 +140,17 @@ struct App {
     client: Client,
     tx: Sender<Event>,
     rx: Receiver<Event>,
-    log: Vec<Msg>,
-    input: String,
-    busy: bool,
+    chats: Vec<Chat>,
+    /// Індекс відкритого чату.
+    current: usize,
+    /// Чат, який перейменовують у списку (id, нова назва).
+    renaming: Option<(String, String)>,
+    /// Чат, який хочуть видалити (чекає підтвердження).
+    deleting: Option<String>,
+    chat_filter: String,
+    /// Що востаннє записано у chats.json (щоб не писати однакове).
+    saved_chats: String,
+    last_save: std::time::Instant,
     conn: Conn,
     facts: Option<Value>,
     adapters: Option<Value>,
@@ -106,6 +181,26 @@ impl App {
         cc.egui_ctx.all_styles_mut(|s| {
             s.text_styles.iter_mut().for_each(|(_, f)| f.size *= 1.1);
         });
+        let mut chats: Vec<Chat> = chats_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        for c in &mut chats {
+            // Відповідь, яку чекали під час минулого закриття програми, вже не прийде.
+            for m in &mut c.log {
+                if let Msg::Bot(b) = m {
+                    if b.pending {
+                        b.pending = false;
+                        b.error = true;
+                        b.text = "Відповідь не отримано: програму закрили раніше.".into();
+                    }
+                }
+            }
+        }
+        if chats.is_empty() {
+            chats.push(Chat { agent: settings.agent, log: vec![Msg::Sys(WELCOME.into())], ..Default::default() });
+        }
+        cc.egui_ctx.set_zoom_factor(settings.zoom.clamp(0.6, 2.0));
         let (tx, rx) = channel();
         let mut app = Self {
             client: Client::new(&settings.server, settings.timeout_secs),
@@ -115,11 +210,13 @@ impl App {
             show_settings: false,
             tx,
             rx,
-            log: vec![Msg::Sys(
-                "Це десктоп-чат для сервера Kerno. Розкажіть про себе («Мене звати…», «Я живу в…»), завершіть сесію і спитайте «Як мене звати?». Під кожною відповіддю — діагностика: роутер, пам'ять, speculative decoding, early exit, MoE.".into(),
-            )],
-            input: String::new(),
-            busy: false,
+            chats,
+            current: 0,
+            renaming: None,
+            deleting: None,
+            chat_filter: String::new(),
+            saved_chats: String::new(),
+            last_save: std::time::Instant::now(),
             conn: Conn::Unknown,
             facts: None,
             adapters: None,
@@ -139,6 +236,52 @@ impl App {
     fn user(&self) -> String {
         let u = self.settings.user.trim();
         if u.is_empty() { "default".into() } else { u.to_string() }
+    }
+
+    /// Ключ сесії чату на сервері: пам'ять спільна з іншими чатами, стан діалогу — свій.
+    fn chat_key(&self, chat_id: &str) -> String {
+        format!("{}~{chat_id}", self.user())
+    }
+
+    fn cur(&mut self) -> &mut Chat {
+        if self.current >= self.chats.len() {
+            self.current = self.chats.len().saturating_sub(1);
+        }
+        &mut self.chats[self.current]
+    }
+
+    fn chat_by_id(&mut self, id: &str) -> Option<&mut Chat> {
+        self.chats.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Системне повідомлення у відкритий чат.
+    fn sys(&mut self, text: impl Into<String>) {
+        self.cur().log.push(Msg::Sys(text.into()));
+    }
+
+    fn new_chat(&mut self) {
+        // Порожній відкритий чат не множимо.
+        if self.cur().log.iter().all(|m| matches!(m, Msg::Sys(_))) && !self.cur().titled {
+            return;
+        }
+        let ws = self.cur().workspace.clone();
+        let agent = self.cur().agent;
+        self.chats.insert(0, Chat { agent, workspace: ws, ..Default::default() });
+        self.current = 0;
+    }
+
+    fn delete_chat(&mut self, ctx: &egui::Context, id: &str) {
+        let Some(pos) = self.chats.iter().position(|c| c.id == id) else { return };
+        // Перед видаленням — «сон» пам'яті для цього чату (факти лишаються спільними).
+        let (c, key) = (self.client.clone(), self.chat_key(id));
+        api::spawn(&self.tx, ctx, move || Event::SessionEnd { chat: String::new(), res: c.end_session(&key) });
+        self.chats.remove(pos);
+        if self.chats.is_empty() {
+            self.chats.push(Chat { agent: self.settings.agent, ..Default::default() });
+        }
+        if self.current > pos || self.current >= self.chats.len() {
+            self.current = self.current.saturating_sub(1);
+        }
     }
 
     fn refresh_all(&mut self, ctx: &egui::Context) {
@@ -170,26 +313,48 @@ impl App {
 
     fn send(&mut self, ctx: &egui::Context, text: String) {
         let text = text.trim().to_string();
-        if text.is_empty() || self.busy {
+        if text.is_empty() || self.cur().busy {
             return;
         }
-        self.log.push(Msg::User(text.clone()));
-        self.log.push(Msg::Bot(Bot { text: "…".into(), pending: true, ..Default::default() }));
-        let idx = self.log.len() - 1;
-        self.busy = true;
-        let (c, u) = (self.client.clone(), self.user());
-        if self.settings.agent && self.agent_available() {
-            api::spawn(&self.tx, ctx, move || Event::Agent { idx, res: c.agent(&u, &text) });
-        } else {
-            api::spawn(&self.tx, ctx, move || Event::Chat { idx, res: c.chat(&u, &text) });
+        let agent = self.cur().agent && self.agent_available();
+        let chat = self.cur();
+        if !chat.titled && !chat.log.iter().any(|m| matches!(m, Msg::User(_))) {
+            chat.title = title_from(&text);
         }
+        chat.log.push(Msg::User(text.clone()));
+        chat.log.push(Msg::Bot(Bot { text: "…".into(), pending: true, ..Default::default() }));
+        let idx = chat.log.len() - 1;
+        chat.busy = true;
+        let (id, ws) = (chat.id.clone(), chat.workspace.clone());
+        // Свіжий чат — угору списку.
+        let cur = self.current;
+        if cur != 0 {
+            let c = self.chats.remove(cur);
+            self.chats.insert(0, c);
+            self.current = 0;
+        }
+        let (c, key) = (self.client.clone(), self.chat_key(&id));
+        if agent {
+            api::spawn(&self.tx, ctx, move || Event::Agent { chat: id, idx, res: c.agent(&key, &text, &ws) });
+        } else {
+            api::spawn(&self.tx, ctx, move || Event::Chat { chat: id, idx, res: c.chat(&key, &text) });
+        }
+    }
+
+    fn check_workspace(&mut self, ctx: &egui::Context) {
+        let chat = self.cur();
+        let (id, ws) = (chat.id.clone(), chat.workspace.clone());
+        chat.ws_status = None;
+        let (c, key) = (self.client.clone(), self.chat_key(&id));
+        api::spawn(&self.tx, ctx, move || Event::Workspace { chat: id, res: c.set_workspace(&key, &ws) });
     }
 
     fn handle(&mut self, ctx: &egui::Context, ev: Event) {
         match ev {
-            Event::Chat { idx, res } => {
-                self.busy = false;
-                if let Some(Msg::Bot(b)) = self.log.get_mut(idx) {
+            Event::Chat { chat, idx, res } => {
+                let Some(ch) = self.chat_by_id(&chat) else { return };
+                ch.busy = false;
+                if let Some(Msg::Bot(b)) = ch.log.get_mut(idx) {
                     b.pending = false;
                     match res {
                         Ok(r) => {
@@ -197,7 +362,6 @@ impl App {
                             b.text = if t.is_empty() { "(порожня відповідь)".into() } else { t.to_string() };
                             b.turn_id = r["turn_id"].as_str().map(str::to_string);
                             b.diag = api::diagnostics(&r);
-                            self.conn = Conn::Ok;
                         }
                         Err(e) => {
                             b.text = format!("Помилка: {e}");
@@ -207,9 +371,10 @@ impl App {
                 }
                 self.refresh_user(ctx);
             }
-            Event::Agent { idx, res } => {
-                self.busy = false;
-                if let Some(Msg::Bot(b)) = self.log.get_mut(idx) {
+            Event::Agent { chat, idx, res } => {
+                let Some(ch) = self.chat_by_id(&chat) else { return };
+                ch.busy = false;
+                if let Some(Msg::Bot(b)) = ch.log.get_mut(idx) {
                     b.pending = false;
                     b.confirm_busy = false;
                     match res {
@@ -224,7 +389,6 @@ impl App {
                                     p.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
                                 )
                             });
-                            self.conn = Conn::Ok;
                         }
                         Err(e) => {
                             b.text = format!("Помилка: {e}");
@@ -243,29 +407,40 @@ impl App {
                         .map(|a| a.iter().map(|k| format!("{} (до {})", k["title"].as_str().unwrap_or(""), k["due"].as_str().unwrap_or(""))).collect())
                         .unwrap_or_default();
                     if !items.is_empty() {
-                        self.log.push(Msg::Sys(format!("Нагадування: {}", items.join("; "))));
+                        self.sys(format!("Нагадування: {}", items.join("; ")));
                     }
                 }
                 self.tasks = r.ok();
             }
             Event::TaskAction(r) => {
                 if let Err(e) = r {
-                    self.log.push(Msg::Sys(format!("Задачі: {e}")));
+                    self.sys(format!("Задачі: {e}"));
                 }
                 self.refresh_tasks(ctx);
             }
-            Event::SessionEnd(res) => {
-                match res {
-                    Ok(j) => self.log.push(Msg::Sys(api::session_end_text(&j))),
-                    Err(e) => self.log.push(Msg::Sys(format!("Помилка: {e}"))),
+            Event::SessionEnd { chat, res } => {
+                let text = match res {
+                    Ok(j) => api::session_end_text(&j),
+                    Err(e) => format!("Помилка: {e}"),
+                };
+                if let Some(ch) = self.chat_by_id(&chat) {
+                    ch.log.push(Msg::Sys(text));
                 }
                 self.refresh_user(ctx);
             }
+            Event::Workspace { chat, res } => {
+                if let Some(ch) = self.chat_by_id(&chat) {
+                    ch.ws_status = Some(match res {
+                        Ok(v) => Ok(v["workspace"].as_str().unwrap_or("").to_string()),
+                        Err(e) => Err(e),
+                    });
+                }
+            }
             Event::MemoryCleared(res) => {
-                self.log.push(Msg::Sys(match res {
-                    Ok(_) => "Пам'ять користувача стерто.".into(),
+                self.sys(match res {
+                    Ok(_) => "Пам'ять користувача стерто (для всіх чатів).".to_string(),
                     Err(e) => format!("Помилка: {e}"),
-                }));
+                });
                 self.refresh_user(ctx);
             }
             Event::Facts(r) => self.facts = r.ok(),
@@ -276,13 +451,10 @@ impl App {
                 match res {
                     Ok(r) => {
                         let secs = r["millis"].as_f64().unwrap_or(0.0) / 1000.0;
-                        self.log.push(Msg::Sys(format!("Модель «{name}» завантажено за {secs:.1} с. Стан діалогу почнеться з нуля.")));
+                        self.sys(format!("Модель «{name}» завантажено за {secs:.1} с. Стан діалогу почнеться з нуля."));
                         self.info = Some(r["info"].clone());
-                        if !self.agent_available() {
-                            self.settings.agent = false;
-                        }
                     }
-                    Err(e) => self.log.push(Msg::Sys(format!("Не вдалося завантажити модель «{name}»: {e}. Працює попередня."))),
+                    Err(e) => self.sys(format!("Не вдалося завантажити модель «{name}»: {e}. Працює попередня.")),
                 }
                 self.refresh_all(ctx);
             }
@@ -298,12 +470,13 @@ impl App {
                     Err(e) => Conn::Err(e),
                 };
             }
-            Event::Feedback { idx, what, res } => {
+            Event::Feedback { chat, idx, what, res } => {
+                let Some(ch) = self.chat_by_id(&chat) else { return };
                 if let Err(e) = res {
-                    self.log.push(Msg::Sys(format!("Не вдалося зберегти оцінку: {e}")));
+                    ch.log.push(Msg::Sys(format!("Не вдалося зберегти оцінку: {e}")));
                     return;
                 }
-                if let Some(Msg::Bot(b)) = self.log.get_mut(idx) {
+                if let Some(Msg::Bot(b)) = ch.log.get_mut(idx) {
                     match what {
                         Feedback::Rating(r) => b.rating = r,
                         Feedback::Correction(_) => {
@@ -313,26 +486,27 @@ impl App {
                     }
                 }
             }
-            Event::TestConn(addr, r) => self.log.push(Msg::Sys(match r {
+            Event::TestConn(addr, r) => self.sys(match r {
                 Ok(t) => format!("З'єднання з {addr} є (health: {t})."),
                 Err(e) => format!("Немає з'єднання з {addr}: {e}"),
-            })),
+            }),
             Event::Rollback(res) => {
-                self.log.push(Msg::Sys(match res {
+                self.sys(match res {
                     Ok(r) => format!(
                         "Адаптер відкочено. Активна: {}.",
                         r["active"].as_u64().map(|v| format!("v{v}")).unwrap_or_else(|| "базова модель".into())
                     ),
                     Err(e) => format!("Помилка: {e}"),
-                }));
+                });
                 self.refresh_user(ctx);
             }
         }
     }
 
     fn end_session(&mut self, ctx: &egui::Context) {
-        let (c, u) = (self.client.clone(), self.user());
-        api::spawn(&self.tx, ctx, move || Event::SessionEnd(c.end_session(&u)));
+        let id = self.cur().id.clone();
+        let (c, key) = (self.client.clone(), self.chat_key(&id));
+        api::spawn(&self.tx, ctx, move || Event::SessionEnd { chat: id, res: c.end_session(&key) });
     }
 
     fn clear_memory(&mut self, ctx: &egui::Context) {
@@ -341,10 +515,11 @@ impl App {
     }
 
     fn send_feedback(&mut self, ctx: &egui::Context, idx: usize, turn_id: String, what: Feedback) {
-        let (c, u) = (self.client.clone(), self.user());
+        let chat = self.cur().id.clone();
+        let (c, key) = (self.client.clone(), self.chat_key(&chat));
         api::spawn(&self.tx, ctx, move || {
-            let res = c.feedback(&u, &turn_id, &what);
-            Event::Feedback { idx, what, res }
+            let res = c.feedback(&key, &turn_id, &what);
+            Event::Feedback { chat, idx, what, res }
         });
     }
 
@@ -355,13 +530,14 @@ impl App {
         self.settings = self.draft.clone();
         self.user_edit = self.settings.user.clone();
         ctx.set_visuals(if self.settings.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        ctx.set_zoom_factor(self.settings.zoom.clamp(0.6, 2.0));
         if server_changed {
             self.client = Client::new(&self.settings.server, self.settings.timeout_secs);
             self.conn = Conn::Unknown;
             self.info = None;
             self.facts = None;
             self.adapters = None;
-            self.log.push(Msg::Sys(format!("Сервер: {}", self.settings.server)));
+            self.sys(format!("Сервер: {}", self.settings.server));
             self.refresh_all(ctx);
         } else if user_changed {
             self.refresh_user(ctx);
@@ -392,10 +568,10 @@ impl App {
                 self.refresh_user(&ctx);
             }
             ui.separator();
-            if ui.button("Завершити сесію").on_hover_text("Консолідація пам'яті та скидання стану діалогу").clicked() {
+            if ui.button("Завершити сесію").on_hover_text("Консолідація пам'яті та скидання стану діалогу в цьому чаті").clicked() {
                 self.end_session(&ctx);
             }
-            if ui.button("Стерти пам'ять").clicked() {
+            if ui.button("Стерти пам'ять").on_hover_text("Стерти довготривалу пам'ять користувача (спільна для всіх чатів)").clicked() {
                 self.clear_memory(&ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -409,13 +585,15 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
-            self.model_picker(ui);
+            if ui.selectable_label(self.settings.show_chats, "☰ Чати").on_hover_text("Показати або сховати список чатів").clicked() {
+                self.settings.show_chats = !self.settings.show_chats;
+            }
             ui.separator();
-            let avail = self.agent_available();
-            ui.add_enabled(avail, egui::Checkbox::new(&mut self.settings.agent, "🛠 Агент")).on_hover_text(if avail {
-                "Агент думає по кроках і викликає інструменти: калькулятор, дата, задачі, файли, пам'ять, пошук"
-            } else {
-                "Агент працює лише з готовою моделлю Hugging Face: виберіть її в списку «Модель»"
+            self.model_picker(ui);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.selectable_label(self.settings.show_side, "Панель").on_hover_text("Задачі, пам'ять, адаптери, модель").clicked() {
+                    self.settings.show_side = !self.settings.show_side;
+                }
             });
         });
     }
@@ -425,7 +603,7 @@ impl App {
             return;
         }
         self.model_loading = Some(name.clone());
-        self.log.push(Msg::Sys(format!("Завантаження моделі «{name}»…")));
+        self.sys(format!("Завантаження моделі «{name}»…"));
         let c = self.client.clone();
         api::spawn(&self.tx, ctx, move || {
             let res = c.select_model(&name);
@@ -474,6 +652,212 @@ impl App {
         if ui.small_button("⟳").on_hover_text("Пересканувати теку моделей").clicked() {
             let c = self.client.clone();
             api::spawn(&self.tx, &ctx, move || Event::Models(c.models()));
+        }
+    }
+
+    /// Пише чати в chats.json, якщо вони змінилися.
+    fn save_chats(&mut self) {
+        self.last_save = std::time::Instant::now();
+        let Some(path) = chats_path() else { return };
+        let Ok(json) = serde_json::to_string(&self.chats) else { return };
+        if json == self.saved_chats {
+            return;
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, &path)).is_ok() {
+            self.saved_chats = json;
+        }
+    }
+
+    fn chats_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(RichText::new("+ Новий чат").strong())).on_hover_text("Ctrl+N").clicked() {
+            self.new_chat();
+        }
+        ui.add_space(4.0);
+        ui.add(egui::TextEdit::singleline(&mut self.chat_filter).hint_text("🔍 Пошук чатів").desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        let filter = self.chat_filter.trim().to_lowercase();
+        let mut open: Option<usize> = None;
+        let mut rename_done = false;
+        let mut cancel_rename = false;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (i, chat) in self.chats.iter().enumerate() {
+                if !filter.is_empty()
+                    && !chat.title.to_lowercase().contains(&filter)
+                    && !chat.log.iter().any(|m| matches!(m, Msg::User(t) if t.to_lowercase().contains(&filter)))
+                {
+                    continue;
+                }
+                if let Some((rid, name)) = &mut self.renaming {
+                    if *rid == chat.id {
+                        let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).id_salt("rename"));
+                        if !r.has_focus() && !r.lost_focus() && !ui.ctx().memory(|m| m.focused().is_some()) {
+                            r.request_focus();
+                        }
+                        if r.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                            rename_done = true;
+                        }
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            cancel_rename = true;
+                        }
+                        continue;
+                    }
+                }
+                let mut label = String::new();
+                if chat.agent {
+                    label.push_str("🛠 ");
+                }
+                label.push_str(&chat.title);
+                let resp = ui
+                    .with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                        ui.add(egui::Button::selectable(i == self.current, RichText::new(label)).truncate().min_size(egui::vec2(0.0, 26.0)))
+                    })
+                    .inner
+                    .on_hover_text(if chat.workspace.is_empty() { chat.title.clone() } else { format!("{}\n📁 {}", chat.title, chat.workspace) });
+                if resp.clicked() {
+                    open = Some(i);
+                }
+                if resp.double_clicked() {
+                    self.renaming = Some((chat.id.clone(), chat.title.clone()));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Перейменувати").clicked() {
+                        self.renaming = Some((chat.id.clone(), chat.title.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Копіювати як текст").clicked() {
+                        ctx.copy_text(chat_as_text(chat));
+                        ui.close();
+                    }
+                    if ui.button("Видалити…").clicked() {
+                        self.deleting = Some(chat.id.clone());
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if cancel_rename {
+            self.renaming = None;
+        }
+        if rename_done {
+            if let Some((id, name)) = self.renaming.take() {
+                let name = name.trim().to_string();
+                if let Some(c) = self.chat_by_id(&id) {
+                    if !name.is_empty() {
+                        c.title = name;
+                        c.titled = true;
+                    }
+                }
+            }
+        }
+        if let Some(i) = open {
+            self.current = i;
+        }
+    }
+
+    fn delete_dialog(&mut self, ctx: &egui::Context, id: &str) {
+        let title = self.chats.iter().find(|c| c.id == id).map(|c| c.title.clone()).unwrap_or_default();
+        let mut close = false;
+        let mut delete = false;
+        egui::Window::new("Видалити чат?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -60.0]).show(ctx, |ui| {
+            ui.label(format!("Чат «{title}» буде видалено з цієї програми. Довготривала пам'ять про вас лишиться."));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                delete = ui.button(RichText::new("Видалити").color(Color32::from_rgb(230, 90, 80))).clicked();
+                close = ui.button("Скасувати").clicked();
+            });
+        });
+        if delete {
+            self.delete_chat(ctx, id);
+        }
+        if delete || close {
+            self.deleting = None;
+        }
+    }
+
+    /// Рядок над діалогом: назва чату, режим агента й workspace.
+    fn chat_header(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let avail = self.agent_available();
+        let recent: Vec<String> = {
+            let mut v: Vec<String> = self.chats.iter().map(|c| c.workspace.clone()).filter(|w| !w.is_empty()).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let mut check = false;
+        let chat = &mut self.chats[self.current];
+        let recent: Vec<String> = recent.into_iter().filter(|w| *w != chat.workspace).collect();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&chat.title).strong().size(16.0));
+            if ui.small_button("✏").on_hover_text("Перейменувати чат").clicked() {
+                self.renaming = Some((chat.id.clone(), chat.title.clone()));
+                self.settings.show_chats = true;
+            }
+            ui.separator();
+            ui.add_enabled(avail, egui::Checkbox::new(&mut chat.agent, "🛠 Агент")).on_hover_text(if avail {
+                "Агент думає по кроках і викликає інструменти: калькулятор, дата, задачі, файли, пам'ять, пошук, код"
+            } else {
+                "Агент працює лише з готовою моделлю Hugging Face: виберіть її в списку «Модель»"
+            });
+            if chat.busy {
+                ui.spinner();
+            }
+        });
+        if !chat.agent {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("📁 Workspace");
+            let editing = chat.ws_edit.get_or_insert_with(|| chat.workspace.clone());
+            let r = ui.add(
+                egui::TextEdit::singleline(editing)
+                    .hint_text("/шлях/до/проєкту на машині сервера")
+                    .desired_width((ui.available_width() - if recent.is_empty() { 220.0 } else { 320.0 }).max(140.0)),
+            );
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            match &chat.ws_status {
+                Some(Ok(p)) if p.is_empty() => {
+                    ui.label(RichText::new("без проєкту").weak());
+                }
+                Some(Ok(p)) => {
+                    ui.label(RichText::new("✔").color(Color32::from_rgb(60, 190, 90))).on_hover_text(format!("Агент працює з {p}"));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new("✖").color(Color32::from_rgb(220, 70, 60))).on_hover_text(e.clone());
+                }
+                None => {}
+            }
+            if !recent.is_empty() {
+                egui::ComboBox::from_id_salt(("ws-recent", &chat.id)).selected_text("недавні").width(80.0).show_ui(ui, |ui| {
+                    for w in &recent {
+                        if ui.selectable_label(false, w).clicked() {
+                            *editing = w.clone();
+                            check = true;
+                        }
+                    }
+                });
+            }
+            if ui.button("Застосувати").clicked() || enter {
+                check = true;
+            }
+            if !chat.workspace.is_empty() && ui.button("Прибрати").on_hover_text("Прибрати workspace з цього чату").clicked() {
+                editing.clear();
+                check = true;
+            }
+            if check {
+                chat.workspace = editing.trim().to_string();
+            }
+        });
+        if let Some(Err(e)) = &chat.ws_status {
+            ui.label(RichText::new(e).small().color(Color32::from_rgb(220, 70, 60)));
+        }
+        if check {
+            self.check_workspace(&ctx);
         }
     }
 
@@ -590,12 +974,25 @@ impl App {
         let mut confirms: Vec<(usize, String, bool)> = Vec::new();
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             let width = ui.available_width();
-            for (idx, m) in self.log.iter_mut().enumerate() {
+            let chat = &mut self.chats[self.current];
+            if !chat.log.iter().any(|m| !matches!(m, Msg::Sys(_))) {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(if chat.agent { "Агент готовий до роботи" } else { "Почніть розмову" }).heading().weak());
+                    ui.label(RichText::new(if chat.agent {
+                        "Агент думає по кроках і викликає інструменти. Задайте workspace вище, щоб він працював з вашим кодом."
+                    } else {
+                        "Enter — надіслати, Shift+Enter — новий рядок, Ctrl+N — новий чат."
+                    }).weak());
+                });
+                ui.add_space(20.0);
+            }
+            for (idx, m) in chat.log.iter_mut().enumerate() {
                 match m {
                     Msg::User(t) => {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                             bubble(ui, ui.visuals().selection.bg_fill.gamma_multiply(0.6), width * 0.75, |ui| {
-                                ui.label(RichText::new(t.as_str()).color(Color32::WHITE));
+                                ui.add(egui::Label::new(RichText::new(t.as_str()).color(Color32::WHITE)).selectable(true));
                             });
                         });
                     }
@@ -614,10 +1011,13 @@ impl App {
                                 });
                                 return;
                             }
-                            let text = RichText::new(b.text.as_str());
-                            ui.add(egui::Label::new(if b.error { text.color(Color32::from_rgb(230, 90, 80)) } else { text }).selectable(true));
+                            if b.error {
+                                ui.add(egui::Label::new(RichText::new(b.text.as_str()).color(Color32::from_rgb(230, 90, 80))).selectable(true));
+                            } else {
+                                rich_text(ui, &b.text, idx);
+                            }
                             if !b.steps.is_empty() {
-                                egui::CollapsingHeader::new(format!("Кроки агента ({})", b.steps.len())).id_salt(("steps", idx)).default_open(true).show(ui, |ui| {
+                                egui::CollapsingHeader::new(format!("Кроки агента ({})", b.steps.len())).id_salt(("steps", idx)).default_open(b.steps.len() <= 3).show(ui, |ui| {
                                     for line in &b.steps {
                                         ui.add(egui::Label::new(RichText::new(line.as_str()).small()).wrap().selectable(true));
                                     }
@@ -643,6 +1043,9 @@ impl App {
                             }
                             let Some(turn) = b.turn_id.clone() else { return };
                             ui.horizontal(|ui| {
+                                if ui.small_button("Копіювати").on_hover_text("Копіювати відповідь").clicked() {
+                                    ui.ctx().copy_text(b.text.clone());
+                                }
                                 if ui.selectable_label(b.rating == 1, "👍").on_hover_text("Добра відповідь: використати для донавчання").clicked() {
                                     actions.push((idx, turn.clone(), Feedback::Rating(1)));
                                 }
@@ -693,38 +1096,41 @@ impl App {
             self.send_feedback(&ctx, idx, turn, what);
         }
         for (idx, run_id, approve) in confirms {
-            if let Some(Msg::Bot(b)) = self.log.get_mut(idx) {
+            let chat = self.cur();
+            if let Some(Msg::Bot(b)) = chat.log.get_mut(idx) {
                 b.confirm_busy = true;
             }
-            self.busy = true;
-            let (c, u) = (self.client.clone(), self.user());
-            api::spawn(&self.tx, &ctx, move || Event::Agent { idx, res: c.agent_confirm(&u, &run_id, approve) });
+            chat.busy = true;
+            let id = chat.id.clone();
+            let (c, key) = (self.client.clone(), self.chat_key(&id));
+            api::spawn(&self.tx, &ctx, move || Event::Agent { chat: id, idx, res: c.agent_confirm(&key, &run_id, approve) });
         }
     }
 
     fn input_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let id = egui::Id::unique("kerno-input");
+        let busy = self.cur().busy;
         // Enter — надіслати, Shift+Enter — новий рядок.
         let enter = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
         let mut send = false;
         ui.horizontal(|ui| {
             let btn_w = 110.0;
             let r = ui.add(
-                egui::TextEdit::multiline(&mut self.input)
+                egui::TextEdit::multiline(&mut self.chats[self.current].input)
                     .id(id)
                     .hint_text("Напишіть повідомлення… (Enter — надіслати, Shift+Enter — новий рядок)")
                     .desired_rows(2)
                     .desired_width(ui.available_width() - btn_w - 8.0),
             );
-            let b = ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Надіслати").strong()).min_size(egui::vec2(btn_w, 36.0)));
+            let b = ui.add_enabled(!busy, egui::Button::new(RichText::new("Надіслати").strong()).min_size(egui::vec2(btn_w, 36.0)));
             send = enter || b.clicked();
             if send {
                 r.request_focus();
             }
         });
-        if send && !self.busy {
-            let text = std::mem::take(&mut self.input);
+        if send && !busy {
+            let text = std::mem::take(&mut self.cur().input);
             self.send(&ctx, text);
         }
     }
@@ -750,6 +1156,12 @@ impl App {
                     ui.radio_value(&mut self.draft.dark, false, "світла");
                 });
                 ui.end_row();
+                ui.label("Масштаб");
+                ui.add(egui::Slider::new(&mut self.draft.zoom, 0.7..=1.6).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                ui.end_row();
+                ui.label("Нові чати");
+                ui.checkbox(&mut self.draft.agent, "у режимі агента");
+                ui.end_row();
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -769,6 +1181,84 @@ impl App {
         self.show_settings = open;
     }
 }
+
+/// Текст відповіді з блоками коду ``` (моноширинний шрифт і кнопка «копіювати»).
+fn rich_text(ui: &mut egui::Ui, text: &str, idx: usize) {
+    for (n, (is_code, lang, part)) in split_code(text).into_iter().enumerate() {
+        if !is_code {
+            let t = part.trim_matches('\n');
+            if !t.is_empty() {
+                ui.add(egui::Label::new(t).selectable(true));
+            }
+            continue;
+        }
+        egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if lang.is_empty() { "код" } else { lang.as_str() }).small().weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Копіювати").on_hover_text("Копіювати код").clicked() {
+                            ui.ctx().copy_text(part.clone());
+                        }
+                    });
+                });
+                egui::ScrollArea::horizontal().id_salt(("code", idx, n)).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(part.as_str()).monospace()).extend().selectable(true));
+                });
+            });
+    }
+}
+
+/// Ділить текст на звичайні шматки й блоки коду: (це код, мова, вміст).
+fn split_code(text: &str) -> Vec<(bool, String, String)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        out.push((false, String::new(), rest[..start].to_string()));
+        let after = &rest[start + 3..];
+        let (lang, body) = match after.find('\n') {
+            Some(nl) => (after[..nl].trim().to_string(), &after[nl + 1..]),
+            None => (String::new(), after),
+        };
+        match body.find("```") {
+            Some(end) => {
+                out.push((true, lang, body[..end].trim_end_matches('\n').to_string()));
+                rest = &body[end + 3..];
+            }
+            None => {
+                out.push((true, lang, body.trim_end_matches('\n').to_string()));
+                rest = "";
+            }
+        }
+    }
+    if !rest.is_empty() {
+        out.push((false, String::new(), rest.to_string()));
+    }
+    out
+}
+
+/// Файл з чатами: ~/.local/share/kerno-gui/chats.json (Linux).
+fn chats_path() -> Option<std::path::PathBuf> {
+    eframe::storage_dir("kerno-gui").map(|d| d.join("chats.json"))
+}
+
+fn chat_as_text(chat: &Chat) -> String {
+    let mut s = format!("# {}\n\n", chat.title);
+    for m in &chat.log {
+        match m {
+            Msg::User(t) => s.push_str(&format!("**Ви:** {t}\n\n")),
+            Msg::Bot(b) if !b.pending => s.push_str(&format!("**Kerno:** {}\n\n", b.text)),
+            Msg::Sys(t) => s.push_str(&format!("_{t}_\n\n")),
+            _ => {}
+        }
+    }
+    s
+}
+
+const WELCOME: &str = "Це десктоп-чат для сервера Kerno. Чати ліворуч зберігаються між запусками; пам'ять про вас спільна для всіх чатів. Під кожною відповіддю — діагностика: роутер, пам'ять, speculative decoding, early exit, MoE.";
 
 fn bubble(ui: &mut egui::Ui, fill: Color32, max_w: f32, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().fill(fill).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -864,6 +1354,14 @@ impl eframe::App for App {
         if let Some(t) = self.initial_send.take() {
             self.send(ctx, t);
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.new_chat();
+        }
+        if self.last_save.elapsed() > std::time::Duration::from_secs(2) {
+            self.save_chats();
+        }
+        // Щоб зміни потрапили на диск і без дій користувача.
+        ctx.request_repaint_after(std::time::Duration::from_secs(3));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -873,16 +1371,32 @@ impl eframe::App for App {
             self.top_bar(ui);
             ui.add_space(4.0);
         });
-        egui::Panel::right("side").resizable(true).default_size(300.0).min_size(220.0).show(ui, |ui| {
-            ui.add_space(6.0);
-            self.side_panel(ui);
-        });
+        if self.settings.show_chats {
+            egui::Panel::left("chats").resizable(true).default_size(230.0).min_size(170.0).show(ui, |ui| {
+                ui.add_space(6.0);
+                self.chats_panel(ui);
+            });
+        }
+        if self.settings.show_side {
+            egui::Panel::right("side").resizable(true).default_size(300.0).min_size(220.0).show(ui, |ui| {
+                ui.add_space(6.0);
+                self.side_panel(ui);
+            });
+        }
         egui::Panel::bottom("input").show(ui, |ui| {
             ui.add_space(6.0);
             self.input_bar(ui);
             ui.add_space(6.0);
         });
+        egui::Panel::top("chat-head").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.chat_header(ui);
+            ui.add_space(4.0);
+        });
         egui::CentralPanel::default().show(ui, |ui| self.chat_log(ui));
+        if let Some(id) = self.deleting.clone() {
+            self.delete_dialog(&ctx, &id);
+        }
         if self.show_settings {
             self.settings_window(&ctx);
         }
@@ -890,6 +1404,11 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+        self.save_chats();
+    }
+
+    fn auto_save_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(10)
     }
 }
 
@@ -927,4 +1446,29 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("kerno-gui", options, Box::new(move |cc| Ok(Box::new(App::new(cc, cli)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_blocks() {
+        let p = split_code("Ось:\n```rust\nfn main() {}\n```\nГотово");
+        assert_eq!(p.len(), 3);
+        assert!(!p[0].0 && p[0].2 == "Ось:\n");
+        assert_eq!((p[1].0, p[1].1.as_str(), p[1].2.as_str()), (true, "rust", "fn main() {}"));
+        assert_eq!(p[2].2, "\nГотово");
+        // Незакритий блок теж код.
+        let p = split_code("```\nx = 1");
+        assert_eq!(p.last().map(|x| (x.0, x.2.as_str())), Some((true, "x = 1")));
+        assert_eq!(split_code("без коду").len(), 1);
+    }
+
+    #[test]
+    fn titles() {
+        assert_eq!(title_from("Привіт\nдругий рядок"), "Привіт");
+        assert!(title_from(&"а".repeat(60)).ends_with('…'));
+        assert_eq!(title_from("  "), "Новий чат");
+    }
 }
