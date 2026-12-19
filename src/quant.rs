@@ -1,0 +1,194 @@
+//! Лінійний шар із підтримкою квантизації ваг (int8 per-row, int4 per-group).
+//!
+//! Під час інференсу ваги деквантизуються «на льоту», тож у пам'яті лежать
+//! лише 8- або 4-бітні цілі плюс масштаби.
+
+use ndarray::{Array2, ArrayView1};
+
+use crate::tensor::Rng;
+
+pub const GROUP: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Precision {
+    F32,
+    Int8,
+    Int4,
+}
+
+#[derive(Clone)]
+enum Store {
+    /// Повна точність: щільна матриця ndarray, множення через `Array2::dot`.
+    F32(Array2<f32>),
+    /// Симетрична int8, один масштаб на рядок.
+    Int8 { q: Vec<i8>, scale: Vec<f32> },
+    /// Симетрична int4 у діапазоні [-8, 7], по два значення в байті, масштаб на групу з 32 ваг.
+    Int4 { q: Vec<u8>, scale: Vec<f32> },
+}
+
+/// y = W x, де W має форму [out_dim, in_dim] (row-major).
+#[derive(Clone)]
+pub struct Linear {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    store: Store,
+}
+
+impl Linear {
+    pub fn new(in_dim: usize, out_dim: usize, rng: &mut Rng) -> Self {
+        let std = 1.0 / (in_dim as f32).sqrt();
+        Self::from_weights(in_dim, out_dim, rng.normal_vec(in_dim * out_dim, std))
+    }
+
+    pub fn from_weights(in_dim: usize, out_dim: usize, w: Vec<f32>) -> Self {
+        assert_eq!(w.len(), in_dim * out_dim);
+        Linear { in_dim, out_dim, store: Store::F32(Array2::from_shape_vec((out_dim, in_dim), w).unwrap()) }
+    }
+
+    pub fn precision(&self) -> Precision {
+        match self.store {
+            Store::F32(_) => Precision::F32,
+            Store::Int8 { .. } => Precision::Int8,
+            Store::Int4 { .. } => Precision::Int4,
+        }
+    }
+
+    pub fn params(&self) -> usize {
+        self.in_dim * self.out_dim
+    }
+
+    /// Скільки байтів займають ваги в пам'яті.
+    pub fn bytes(&self) -> usize {
+        match &self.store {
+            Store::F32(w) => w.len() * 4,
+            Store::Int8 { q, scale } => q.len() + scale.len() * 4,
+            Store::Int4 { q, scale } => q.len() + scale.len() * 4,
+        }
+    }
+
+    /// Ваги у вигляді f32 (для деквантизації й тестів).
+    pub fn weights_f32(&self) -> Vec<f32> {
+        let n = self.params();
+        (0..n).map(|i| self.weight(i)).collect()
+    }
+
+    #[inline]
+    fn weight(&self, idx: usize) -> f32 {
+        match &self.store {
+            Store::F32(w) => w[(idx / self.in_dim, idx % self.in_dim)],
+            Store::Int8 { q, scale } => q[idx] as f32 * scale[idx / self.in_dim],
+            Store::Int4 { q, scale } => {
+                let byte = q[idx / 2];
+                let nib = if idx % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                (nib as i32 - 8) as f32 * scale[idx / GROUP]
+            }
+        }
+    }
+
+    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        debug_assert_eq!(x.len(), self.in_dim);
+        let mut y = vec![0.0; self.out_dim];
+        match &self.store {
+            Store::F32(w) => {
+                return w.dot(&ArrayView1::from(x)).to_vec();
+            }
+            Store::Int8 { q, scale } => {
+                for (r, out) in y.iter_mut().enumerate() {
+                    let row = &q[r * self.in_dim..(r + 1) * self.in_dim];
+                    let s: f32 = row.iter().zip(x).map(|(a, b)| *a as f32 * b).sum();
+                    *out = s * scale[r];
+                }
+            }
+            Store::Int4 { .. } => {
+                for (r, out) in y.iter_mut().enumerate() {
+                    let base = r * self.in_dim;
+                    *out = (0..self.in_dim).map(|c| self.weight(base + c) * x[c]).sum();
+                }
+            }
+        }
+        y
+    }
+
+    /// Повертає квантизовану копію шару.
+    pub fn quantized(&self, p: Precision) -> Linear {
+        let w = self.weights_f32();
+        let store = match p {
+            Precision::F32 => Store::F32(Array2::from_shape_vec((self.out_dim, self.in_dim), w).unwrap()),
+            Precision::Int8 => {
+                let mut q = Vec::with_capacity(w.len());
+                let mut scale = Vec::with_capacity(self.out_dim);
+                for row in w.chunks(self.in_dim) {
+                    let max = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let s = if max == 0.0 { 1.0 } else { max / 127.0 };
+                    scale.push(s);
+                    q.extend(row.iter().map(|v| (v / s).round().clamp(-127.0, 127.0) as i8));
+                }
+                Store::Int8 { q, scale }
+            }
+            Precision::Int4 => {
+                let mut scale = Vec::new();
+                let mut vals = Vec::with_capacity(w.len());
+                for g in w.chunks(GROUP) {
+                    let s = best_int4_scale(g);
+                    scale.push(s);
+                    vals.extend(g.iter().map(|v| ((v / s).round().clamp(-8.0, 7.0) as i32 + 8) as u8));
+                }
+                let q = vals
+                    .chunks(2)
+                    .map(|p| p[0] | (p.get(1).copied().unwrap_or(8) << 4))
+                    .collect();
+                Store::Int4 { q, scale }
+            }
+        };
+        Linear { in_dim: self.in_dim, out_dim: self.out_dim, store }
+    }
+}
+
+/// Підбір масштабу групи з відсіканням викидів (clip search, як у AWQ/OmniQuant):
+/// пробуємо кілька порогів і беремо той, що дає найменшу квадратичну помилку.
+fn best_int4_scale(g: &[f32]) -> f32 {
+    let max = g.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if max == 0.0 {
+        return 1.0;
+    }
+    let mut best = (f32::INFINITY, max / 7.0);
+    for step in 0..=10 {
+        let s = max * (1.0 - 0.05 * step as f32) / 7.0;
+        let err: f32 = g
+            .iter()
+            .map(|v| {
+                let q = (v / s).round().clamp(-8.0, 7.0);
+                (q * s - v).powi(2)
+            })
+            .sum();
+        if err < best.0 {
+            best = (err, s);
+        }
+    }
+    best.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel_err(a: &[f32], b: &[f32]) -> f32 {
+        let num: f32 = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum();
+        let den: f32 = a.iter().map(|x| x * x).sum();
+        (num / den).sqrt()
+    }
+
+    #[test]
+    fn quantization_shrinks_and_stays_close() {
+        let mut rng = Rng::new(1);
+        let l = Linear::new(64, 48, &mut rng);
+        let x = rng.normal_vec(64, 1.0);
+        let y = l.forward(&x);
+        let q8 = l.quantized(Precision::Int8);
+        let q4 = l.quantized(Precision::Int4);
+        assert!(rel_err(&y, &q8.forward(&x)) < 0.02);
+        assert!(rel_err(&y, &q4.forward(&x)) < 0.15);
+        assert!(q8.bytes() * 3 < l.bytes());
+        assert!(q4.bytes() * 5 < l.bytes());
+    }
+}

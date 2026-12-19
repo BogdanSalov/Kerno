@@ -1,0 +1,25 @@
+[package]
+name = "kerno"
+version = "0.1.0"
+edition = "2021"
+description = "Навчальний прототип гібридної моделі: SSM + увага + MoE + зовнішня пам'ять + speculative decoding, з HTTP-сервером і веб-чатом"
+
+[dependencies]
+# Математика і випадковість
+ndarray = "0.17"
+rand = "0.9"
+rand_distr = "0.5"
+# Серіалізація (API сервера, збереження пам'яті на диск)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Сервер і CLI
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
+
+[profile.release]
+opt-level = 3

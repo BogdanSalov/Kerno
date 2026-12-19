@@ -1,0 +1,313 @@
+//! Довготривала пам'ять поза вагами.
+//!
+//! - Запис: після репліки «екстрактор фактів» (тут — правила замість малої моделі)
+//!   виділяє твердження про користувача, а [`embed_text`] перетворює їх на вектор.
+//! - Перевірка: питання й гіпотетичні фрази не записуються; новий факт із тим самим
+//!   ключем (наприклад, ім'я) замінює старий, щоб не було суперечностей.
+//! - Читання: косинусна подібність, top-k, з урахуванням «сили» факту.
+//! - Ієрархія: робоча пам'ять — стан SSM; епізодична — факти останніх сесій;
+//!   семантична — підтверджені факти після консолідації («сну»).
+//! - Забування: епізодичні факти, до яких не звертались, слабшають і зникають.
+//!
+//! Сховище зберігається у JSON через serde.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::tensor::cosine;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemKind {
+    Episodic,
+    Semantic,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Fact {
+    pub id: u64,
+    pub text: String,
+    pub key: String,
+    pub kind: MemKind,
+    pub session: u32,
+    pub strength: f32,
+    pub hits: u32,
+    /// Звернення з моменту останньої консолідації.
+    pub recent_hits: u32,
+    #[serde(skip)]
+    pub emb: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Recalled {
+    pub text: String,
+    pub score: f32,
+    pub kind: MemKind,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub enum WriteOutcome {
+    Added,
+    Replaced { old: String },
+    Duplicate,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ConsolidationReport {
+    pub promoted: usize,
+    pub merged: usize,
+    pub forgotten: usize,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryStore {
+    pub dim: usize,
+    pub facts: Vec<Fact>,
+    pub next_id: u64,
+    pub session: u32,
+}
+
+/// Хешований ембедінг символьних триграм і слів (feature hashing).
+/// У продакшні тут буде нейронний енкодер речень; інтерфейс той самий.
+pub fn embed_text(text: &str, dim: usize) -> Vec<f32> {
+    let norm: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' })
+        .collect();
+    let mut v = vec![0.0f32; dim];
+    let mut add = |s: &str, w: f32| {
+        // FNV-1a
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in s.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
+        v[(h % dim as u64) as usize] += sign * w;
+    };
+    for word in norm.split_whitespace() {
+        add(word, 1.0);
+        let chars: Vec<char> = format!(" {word} ").chars().collect();
+        for tri in chars.windows(3) {
+            add(&tri.iter().collect::<String>(), 0.5);
+        }
+    }
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 0.0 {
+        v.iter_mut().for_each(|x| *x /= n);
+    }
+    v
+}
+
+/// Шаблони фактів: (фраза, ключ, чи може бути кілька значень).
+const PATTERNS: &[(&str, &str, bool)] = &[
+    ("мене звати", "name", false),
+    ("моє ім'я", "name", false),
+    ("my name is", "name", false),
+    ("я живу в", "city", false),
+    ("я живу у", "city", false),
+    ("я з ", "from", false),
+    ("я працюю", "job", false),
+    ("мені ", "age", false),
+    ("я не люблю", "dislikes", true),
+    ("я люблю", "likes", true),
+    ("мені подобається", "likes", true),
+    ("мій улюблений", "favorite", true),
+    ("моя улюблена", "favorite", true),
+    ("моє улюблене", "favorite", true),
+    ("я вивчаю", "learning", true),
+    ("у мене є", "has", true),
+];
+
+const HYPOTHETICAL: &[&str] = &["якщо", "якби", "можливо", "мабуть", "уяви", "if "];
+
+/// «Мала модель-екстрактор»: виділяє з репліки користувача твердження про нього.
+/// Повертає (ключ, текст факту, multi).
+pub fn extract_facts(user_text: &str) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    for raw in user_text.split_inclusive(['.', '!', '?', '\n']) {
+        let s = raw.trim();
+        if s.is_empty() || s.ends_with('?') {
+            continue; // питання — не факт
+        }
+        let low = s.to_lowercase();
+        if HYPOTHETICAL.iter().any(|h| low.contains(h)) {
+            continue; // гіпотетичне — не записуємо
+        }
+        for &(pat, key, multi) in PATTERNS {
+            if let Some(pos) = low.find(pat) {
+                if key == "age" && !low[pos..].chars().any(|c| c.is_ascii_digit()) {
+                    continue; // «мені …» — лише якщо є число (вік)
+                }
+                let text = s.trim_end_matches(['.', '!']).to_string();
+                out.push((key.to_string(), text, multi));
+                break;
+            }
+        }
+    }
+    out
+}
+
+impl MemoryStore {
+    pub fn new(dim: usize) -> Self {
+        MemoryStore { dim, facts: Vec::new(), next_id: 1, session: 1 }
+    }
+
+    pub fn write(&mut self, key: &str, text: &str, multi: bool) -> WriteOutcome {
+        let emb = embed_text(text, self.dim);
+        if let Some(f) = self.facts.iter_mut().find(|f| f.text.eq_ignore_ascii_case(text) || cosine(&f.emb, &emb) > 0.95) {
+            f.strength = (f.strength + 0.2).min(1.0);
+            return WriteOutcome::Duplicate;
+        }
+        let mut outcome = WriteOutcome::Added;
+        if !multi {
+            if let Some(i) = self.facts.iter().position(|f| f.key == key) {
+                outcome = WriteOutcome::Replaced { old: self.facts.remove(i).text };
+            }
+        }
+        self.facts.push(Fact {
+            id: self.next_id,
+            text: text.to_string(),
+            key: key.to_string(),
+            kind: MemKind::Episodic,
+            session: self.session,
+            strength: 1.0,
+            hits: 0,
+            recent_hits: 0,
+            emb,
+        });
+        self.next_id += 1;
+        outcome
+    }
+
+    pub fn retrieve(&mut self, query: &str, k: usize) -> Vec<Recalled> {
+        let q = embed_text(query, self.dim);
+        let mut scored: Vec<(f32, usize)> = self
+            .facts
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let boost = if f.kind == MemKind::Semantic { 1.1 } else { 1.0 };
+                (cosine(&q, &f.emb) * (0.5 + 0.5 * f.strength) * boost, i)
+            })
+            .filter(|(s, _)| *s > 0.12)
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored.truncate(k);
+        scored
+            .into_iter()
+            .map(|(s, i)| {
+                let f = &mut self.facts[i];
+                f.hits += 1;
+                f.recent_hits += 1;
+                Recalled { text: f.text.clone(), score: s, kind: f.kind }
+            })
+            .collect()
+    }
+
+    /// «Сон»: підсилює використані факти, переводить підтверджені в семантичну пам'ять,
+    /// зливає дублікати й забуває слабкі епізодичні факти.
+    pub fn consolidate(&mut self) -> ConsolidationReport {
+        let mut rep = ConsolidationReport::default();
+        for f in self.facts.iter_mut() {
+            if f.recent_hits > 0 {
+                f.strength = (f.strength + 0.2 * f.recent_hits as f32).min(1.0);
+                if f.kind == MemKind::Episodic {
+                    f.kind = MemKind::Semantic;
+                    rep.promoted += 1;
+                }
+            } else if f.kind == MemKind::Episodic {
+                f.strength *= 0.6;
+            } else {
+                f.strength *= 0.95;
+            }
+            f.recent_hits = 0;
+        }
+        // Злиття близьких фактів (залишаємо новіший).
+        let mut i = 0;
+        while i < self.facts.len() {
+            let dup = (i + 1..self.facts.len()).any(|j| cosine(&self.facts[i].emb, &self.facts[j].emb) > 0.9);
+            if dup {
+                self.facts.remove(i);
+                rep.merged += 1;
+            } else {
+                i += 1;
+            }
+        }
+        let before = self.facts.len();
+        self.facts.retain(|f| f.strength >= 0.25);
+        rep.forgotten = before - self.facts.len();
+        rep.total = self.facts.len();
+        self.session += 1;
+        rep
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn load_or_new(path: &Path, dim: usize) -> Self {
+        let mut m: MemoryStore = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| MemoryStore::new(dim));
+        for f in m.facts.iter_mut() {
+            f.emb = embed_text(&f.text, m.dim);
+        }
+        m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_all(m: &mut MemoryStore, text: &str) {
+        for (k, t, multi) in extract_facts(text) {
+            m.write(&k, &t, multi);
+        }
+    }
+
+    #[test]
+    fn extracts_writes_and_recalls() {
+        let mut m = MemoryStore::new(256);
+        write_all(&mut m, "Привіт! Мене звати Богдан. Я живу в Києві. Я люблю Rust. Як справи?");
+        assert_eq!(m.facts.len(), 3);
+        let r = m.retrieve("Як мене звати?", 1);
+        assert!(r[0].text.contains("Богдан"), "{r:?}");
+        let r = m.retrieve("Де я живу?", 1);
+        assert!(r[0].text.contains("Києві"), "{r:?}");
+    }
+
+    #[test]
+    fn newer_fact_replaces_conflicting_one() {
+        let mut m = MemoryStore::new(256);
+        write_all(&mut m, "Я живу в Києві.");
+        let out = m.write("city", "Я живу у Львові", false);
+        assert!(matches!(out, WriteOutcome::Replaced { .. }));
+        assert_eq!(m.facts.len(), 1);
+        // Гіпотетичне й питання не записуються.
+        assert!(extract_facts("Якби мене звати Іван...").is_empty());
+        assert!(extract_facts("Мене звати Іван?").is_empty());
+    }
+
+    #[test]
+    fn consolidation_promotes_and_forgets() {
+        let mut m = MemoryStore::new(256);
+        write_all(&mut m, "Мене звати Богдан. Я вивчаю японську.");
+        m.retrieve("як мене звати", 1);
+        m.consolidate();
+        let name = m.facts.iter().find(|f| f.key == "name").unwrap();
+        assert_eq!(name.kind, MemKind::Semantic);
+        m.consolidate();
+        m.consolidate();
+        assert!(m.facts.iter().all(|f| f.key != "learning"), "невикористаний факт має забутися");
+        assert!(m.facts.iter().any(|f| f.key == "name"));
+    }
+}

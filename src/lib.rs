@@ -1,0 +1,24 @@
+//! Навчальний прототип архітектури «Гібрид + зовнішня пам'ять».
+//!
+//! Усе написано на чистому Rust без залежностей, щоб було видно кожен алгоритм:
+//! - [`ssm`]: селективний state-space шар (у стилі Mamba), O(n), сталий стан;
+//! - [`attention`]: GQA + sliding window + RoPE, а також cross-attention на memory tokens;
+//! - [`moe`]: Mixture-of-Experts із top-k роутером і спільним експертом;
+//! - [`memory`]: зовнішня векторна пам'ять (запис, retrieval, консолідація, забування);
+//! - [`model`]: збирає все в гібридне ядро, плюс early exit;
+//! - [`speculative`]: speculative decoding з draft-моделлю;
+//! - [`router`]: роутер складності запиту;
+//! - [`quant`]: квантизація ваг до int8 / int4;
+//! - [`pipeline`]: повний цикл обробки запиту.
+
+pub mod attention;
+pub mod memory;
+pub mod model;
+pub mod moe;
+pub mod pipeline;
+pub mod quant;
+pub mod router;
+pub mod speculative;
+pub mod ssm;
+pub mod tensor;
+pub mod tokenizer;

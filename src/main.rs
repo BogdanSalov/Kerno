@@ -1,0 +1,186 @@
+//! HTTP-сервер для доступу до моделі + вбудований веб-чат.
+//!
+//!   cargo run --release -- --host 127.0.0.1 --port 8080
+//!
+//! API:
+//!   GET    /                       веб-чат
+//!   GET    /health                 перевірка
+//!   GET    /api/info               параметри моделі, пам'ять, порівняння стану з Transformer
+//!   POST   /api/chat               {"user_id": "...", "message": "..."}
+//!   POST   /api/session/end        {"user_id": "..."}  → консолідація пам'яті («сон»)
+//!   GET    /api/memory?user_id=... факти з довготривалої пам'яті
+//!   DELETE /api/memory?user_id=... стерти пам'ять користувача
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use clap::Parser;
+use serde::Deserialize;
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+
+use kerno::pipeline::{DraftKind, Engine, EngineConfig};
+use kerno::quant::Precision;
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum Quant {
+    F32,
+    Int8,
+    Int4,
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "kerno", about = "Гібридна модель SSM + увага + MoE + пам'ять: сервер і чат")]
+struct Args {
+    /// Адреса, на якій слухає сервер
+    #[arg(long, default_value = "127.0.0.1", env = "KERNO_HOST")]
+    host: String,
+    /// Порт сервера
+    #[arg(short, long, default_value_t = 8080, env = "KERNO_PORT")]
+    port: u16,
+    /// Тека для файлів довготривалої пам'яті (по JSON на користувача)
+    #[arg(long, default_value = "./data/memory")]
+    memory_dir: PathBuf,
+    /// Точність ваг основної моделі (SSM і експерти; увага й роутер не нижче int8)
+    #[arg(long, value_enum, default_value_t = Quant::Int8)]
+    quant: Quant,
+    /// Draft-модель для speculative decoding
+    #[arg(long, value_enum, default_value_t = DraftKind::Int4)]
+    draft: DraftKind,
+    /// Скільки токенів пропонує draft-модель за раз
+    #[arg(long, default_value_t = 4)]
+    spec_k: usize,
+    /// Максимум нових токенів для простих / складних запитів
+    #[arg(long, default_value_t = 48)]
+    max_new: usize,
+    #[arg(long, default_value_t = 96)]
+    max_new_complex: usize,
+    /// Seed ініціалізації ваг
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+}
+
+type Shared = Arc<Mutex<Engine>>;
+
+struct AppError(anyhow::Error);
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": self.0.to_string() }))).into_response()
+    }
+}
+
+impl<E: Into<anyhow::Error>> From<E> for AppError {
+    fn from(e: E) -> Self {
+        AppError(e.into())
+    }
+}
+
+#[derive(Deserialize)]
+struct ChatReq {
+    #[serde(default)]
+    user_id: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct UserReq {
+    #[serde(default)]
+    user_id: String,
+}
+
+/// Запуск важкої CPU-роботи поза async-потоками tokio.
+async fn blocking<T: Send + 'static>(
+    engine: Shared,
+    f: impl FnOnce(&mut Engine) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, AppError> {
+    let r = tokio::task::spawn_blocking(move || {
+        let mut e = engine.lock().map_err(|_| anyhow::anyhow!("engine lock poisoned"))?;
+        f(&mut e)
+    })
+    .await??;
+    Ok(r)
+}
+
+async fn chat(State(e): State<Shared>, Json(req): Json<ChatReq>) -> Result<impl IntoResponse, AppError> {
+    if req.message.trim().is_empty() {
+        return Err(anyhow::anyhow!("порожнє повідомлення").into());
+    }
+    let msg: String = req.message.chars().take(4000).collect();
+    let reply = blocking(e, move |e| e.chat(&req.user_id, &msg)).await?;
+    Ok(Json(reply))
+}
+
+async fn end_session(State(e): State<Shared>, Json(req): Json<UserReq>) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(blocking(e, move |e| e.end_session(&req.user_id)).await?))
+}
+
+async fn get_memory(State(e): State<Shared>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(blocking(e, move |e| Ok(e.facts(&q.user_id))).await?))
+}
+
+async fn clear_memory(State(e): State<Shared>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
+    blocking(e, move |e| e.clear_memory(&q.user_id)).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn info(State(e): State<Shared>) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(blocking(e, |e| Ok(e.info())).await?))
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tower_http=info".into()))
+        .init();
+    let args = Args::parse();
+
+    let engine = Engine::new(EngineConfig {
+        seed: args.seed,
+        target_precision: match args.quant {
+            Quant::F32 => Precision::F32,
+            Quant::Int8 => Precision::Int8,
+            Quant::Int4 => Precision::Int4,
+        },
+        draft: args.draft,
+        spec_k: args.spec_k.max(1),
+        max_new_simple: args.max_new,
+        max_new_complex: args.max_new_complex,
+        recall_k: 3,
+        memory_dir: args.memory_dir.clone(),
+    });
+    let i = engine.info();
+    tracing::info!(
+        "модель: {} параметрів, активних на токен {}, ваги {:.1} КБ (f32: {:.1} КБ)",
+        i.total_params,
+        i.active_params_per_token,
+        i.weight_bytes as f64 / 1024.0,
+        i.weight_bytes_f32 as f64 / 1024.0
+    );
+
+    let app = Router::new()
+        .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
+        .route("/health", get(|| async { "ok" }))
+        .route("/api/info", get(info))
+        .route("/api/chat", post(chat))
+        .route("/api/session/end", post(end_session))
+        .route("/api/memory", get(get_memory).delete(clear_memory))
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(Arc::new(Mutex::new(engine)));
+
+    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("сервер слухає http://{addr}  (чат: відкрийте цю адресу в браузері)");
+    axum::serve(listener, app).with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
+    Ok(())
+}
