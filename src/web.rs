@@ -1,0 +1,321 @@
+//! Вихід в інтернет: пошук через SearXNG і завантаження сторінок як retrieval.
+//!
+//! SearXNG — мета-пошуковик, який можна підняти у себе (див. README): він опитує Google,
+//! Bing, DuckDuckGo, Вікіпедію тощо й віддає результати в JSON, без ключів і лімітів.
+//!
+//! Як це працює в діалозі:
+//! 1. роутер ([`crate::router`]) помічає, що запиту потрібні свіжі дані або в ньому є посилання;
+//! 2. робиться пошук, завантажуються кілька перших сторінок (і посилання з повідомлення);
+//! 3. текст ріжеться на уривки, найрелевантніші за ембедінгом ідуть у модель як memory tokens
+//!    (той самий cross-attention, що й для фактів пам'яті), а джерела показуються в чаті.
+//!
+//! Безпека: завантажуються лише http(s); адреси в локальній мережі й localhost заборонені
+//! (захист від SSRF), якщо не задано `allow_private`; розмір і час відповіді обмежені.
+
+use std::io::Read;
+use std::net::{IpAddr, ToSocketAddrs};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use scraper::{Html, Selector};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::memory::embed_text;
+use crate::tensor::cosine;
+
+#[derive(Clone, Debug)]
+pub struct WebConfig {
+    /// Адреса SearXNG, наприклад http://127.0.0.1:8888
+    pub searxng_url: String,
+    /// Скільки результатів пошуку брати.
+    pub max_results: usize,
+    /// Скільки перших сторінок завантажувати повністю.
+    pub fetch_pages: usize,
+    pub timeout: Duration,
+    /// Дозволити завантаження з локальної мережі (лише для тестів і довірених середовищ).
+    pub allow_private: bool,
+    /// Мова пошуку для SearXNG (uk, en, all…).
+    pub language: String,
+    /// Двигуни SearXNG через кому (порожньо — як налаштовано в інстансі).
+    pub engines: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        WebConfig {
+            searxng_url: "http://127.0.0.1:8888".into(),
+            max_results: 5,
+            fetch_pages: 2,
+            timeout: Duration::from_secs(10),
+            allow_private: false,
+            language: "uk".into(),
+            engines: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    #[serde(default, alias = "content")]
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Passage {
+    pub text: String,
+    pub url: String,
+    pub score: f32,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct WebResult {
+    pub query: String,
+    pub hits: Vec<SearchHit>,
+    pub passages: Vec<Passage>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SearxResponse {
+    #[serde(default)]
+    results: Vec<SearchHit>,
+}
+
+const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+
+pub struct WebClient {
+    cfg: WebConfig,
+    http: reqwest::blocking::Client,
+}
+
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.octets()[0] == 100 && (v.octets()[1] & 0xC0) == 64,
+        IpAddr::V6(v) => v.is_loopback() || v.is_unspecified() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+/// Видимий текст HTML-сторінки без скриптів, стилів і навігації.
+pub fn html_to_text(html: &str) -> (String, String) {
+    let doc = Html::parse_document(html);
+    let title = Selector::parse("title")
+        .ok()
+        .and_then(|s| doc.select(&s).next())
+        .map(|t| t.text().collect::<String>().trim().to_string())
+        .unwrap_or_default();
+    let body_sel = Selector::parse("article, main, body").unwrap();
+    let skip = ["script", "style", "noscript", "nav", "header", "footer", "aside", "form", "svg"];
+    let mut out = String::new();
+    if let Some(root) = doc.select(&body_sel).next() {
+        for node in root.descendants() {
+            if let Some(t) = node.value().as_text() {
+                let hidden = node.ancestors().any(|a| a.value().as_element().is_some_and(|e| skip.contains(&e.name())));
+                if !hidden {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        out.push_str(t);
+                        out.push(' ');
+                    }
+                }
+            }
+        }
+    }
+    (title, out.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Ріже текст на уривки ~`size` символів по межах речень.
+pub fn chunk_text(text: &str, size: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for sentence in text.split_inclusive(['.', '!', '?', '\n']) {
+        if cur.chars().count() + sentence.chars().count() > size && !cur.is_empty() {
+            chunks.push(cur.trim().to_string());
+            cur.clear();
+        }
+        cur.push_str(sentence);
+        if cur.chars().count() > size * 2 {
+            chunks.push(cur.trim().to_string());
+            cur.clear();
+        }
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur.trim().to_string());
+    }
+    chunks
+}
+
+/// Посилання http(s) у тексті повідомлення.
+pub fn find_urls(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| "()[]<>\"'.,;!?«»".contains(c)))
+        .filter(|w| w.starts_with("http://") || w.starts_with("https://"))
+        .filter(|w| Url::parse(w).is_ok())
+        .map(String::from)
+        .collect()
+}
+
+impl WebClient {
+    pub fn new(cfg: WebConfig) -> Result<Self> {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(cfg.timeout)
+            .user_agent("Mozilla/5.0 (compatible; KernoBot/0.1)")
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()?;
+        Ok(WebClient { cfg, http })
+    }
+
+    pub fn config(&self) -> &WebConfig {
+        &self.cfg
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
+        let mut url = Url::parse(&self.cfg.searxng_url).context("неправильна адреса SearXNG")?.join("search")?;
+        url.query_pairs_mut().append_pair("q", query).append_pair("format", "json").append_pair("language", &self.cfg.language);
+        if !self.cfg.engines.is_empty() {
+            url.query_pairs_mut().append_pair("engines", &self.cfg.engines);
+        }
+        let resp = self.http.get(url).send().context("SearXNG недоступний")?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            bail!("SearXNG відповів 403: увімкніть формат json у settings.yml (search.formats: [html, json])");
+        }
+        let r: SearxResponse = resp.error_for_status()?.json().context("SearXNG повернув не JSON")?;
+        let mut hits: Vec<SearchHit> = r.results.into_iter().filter(|h| h.url.starts_with("http")).collect();
+        hits.truncate(self.cfg.max_results);
+        Ok(hits)
+    }
+
+    fn check_url(&self, raw: &str) -> Result<Url> {
+        let url = Url::parse(raw)?;
+        if !matches!(url.scheme(), "http" | "https") {
+            bail!("дозволені лише http і https");
+        }
+        if !self.cfg.allow_private {
+            let host = url.host_str().context("немає хоста")?;
+            let port = url.port_or_known_default().unwrap_or(80);
+            for addr in (host, port).to_socket_addrs()? {
+                if is_private(addr.ip()) {
+                    bail!("{host}: адреса в локальній мережі заборонена");
+                }
+            }
+        }
+        Ok(url)
+    }
+
+    /// Завантажує сторінку й повертає (заголовок, текст).
+    pub fn fetch(&self, raw: &str) -> Result<(String, String)> {
+        let url = self.check_url(raw)?;
+        let resp = self.http.get(url).send()?.error_for_status()?;
+        let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+        if !(ctype.is_empty() || ctype.contains("html") || ctype.contains("text") || ctype.contains("json") || ctype.contains("xml")) {
+            bail!("непідтримуваний тип вмісту {ctype}");
+        }
+        let mut body = String::new();
+        resp.take(MAX_PAGE_BYTES).read_to_string(&mut body).or_else(|_| Ok::<usize, std::io::Error>(0))?;
+        Ok(if ctype.contains("html") || body.trim_start().starts_with('<') { html_to_text(&body) } else { (String::new(), body) })
+    }
+
+    /// Пошук + завантаження сторінок + відбір найрелевантніших уривків.
+    pub fn research(&self, query: &str, extra_urls: &[String], top_passages: usize) -> WebResult {
+        let mut res = WebResult { query: query.to_string(), ..Default::default() };
+        let mut docs: Vec<(String, String)> = Vec::new(); // (url, текст)
+        for u in extra_urls {
+            match self.fetch(u) {
+                Ok((title, text)) => {
+                    res.hits.push(SearchHit { title: if title.is_empty() { u.clone() } else { title }, url: u.clone(), snippet: text.chars().take(200).collect() });
+                    docs.push((u.clone(), text));
+                }
+                Err(e) => res.errors.push(format!("{u}: {e:#}")),
+            }
+        }
+        if extra_urls.is_empty() {
+            match self.search(query) {
+                Ok(hits) => {
+                    for h in &hits {
+                        if !h.snippet.is_empty() {
+                            docs.push((h.url.clone(), format!("{}. {}", h.title, h.snippet)));
+                        }
+                    }
+                    for h in hits.iter().take(self.cfg.fetch_pages) {
+                        match self.fetch(&h.url) {
+                            Ok((_, text)) => docs.push((h.url.clone(), text)),
+                            Err(e) => res.errors.push(format!("{}: {e:#}", h.url)),
+                        }
+                    }
+                    res.hits = hits;
+                }
+                Err(e) => res.errors.push(format!("пошук: {e:#}")),
+            }
+        }
+        let q = embed_text(query, 256);
+        let mut passages: Vec<Passage> = docs
+            .iter()
+            .flat_map(|(url, text)| chunk_text(text, 400).into_iter().map(move |c| (url.clone(), c)))
+            .filter(|(_, c)| c.chars().count() > 40)
+            .map(|(url, text)| {
+                let score = cosine(&q, &embed_text(&text, 256));
+                Passage { text, url, score }
+            })
+            .collect();
+        passages.sort_by(|a, b| b.score.total_cmp(&a.score));
+        passages.dedup_by(|a, b| a.text == b.text);
+        passages.truncate(top_passages);
+        res.passages = passages;
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    /// Крихітний HTTP-сервер: /search → JSON як у SearXNG, /page → HTML.
+    fn mock_server() -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in l.incoming().flatten().take(8) {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (ctype, body) = if req.starts_with("GET /search") {
+                    let page = format!("http://{addr}/page");
+                    ("application/json", format!(r#"{{"results":[{{"title":"Київ — столиця","url":"{page}","content":"Київ є столицею України."}}]}}"#))
+                } else {
+                    ("text/html; charset=utf-8", "<html><head><title>Про Київ</title><script>var x=1;</script></head><body><nav>меню</nav><main><p>Київ — столиця й найбільше місто України, розташоване на річці Дніпро. Населення міста близько трьох мільйонів людей.</p></main></body></html>".to_string())
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn search_fetch_and_rank() {
+        let base = mock_server();
+        let mut cfg = WebConfig { searxng_url: base.clone(), allow_private: true, ..Default::default() };
+        let c = WebClient::new(cfg.clone()).unwrap();
+        let r = c.research("столиця України Київ", &[], 3);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.hits.len(), 1);
+        assert!(r.passages.iter().any(|p| p.text.contains("Дніпро")), "{:?}", r.passages);
+        assert!(r.passages.iter().all(|p| !p.text.contains("var x") && !p.text.contains("меню")));
+
+        // Без allow_private локальні адреси не завантажуються (захист від SSRF).
+        cfg.allow_private = false;
+        let c = WebClient::new(cfg).unwrap();
+        assert!(c.fetch(&format!("{base}/page")).is_err());
+    }
+
+    #[test]
+    fn urls_and_chunks() {
+        assert_eq!(find_urls("глянь (https://uk.wikipedia.org/wiki/Київ), будь ласка"), vec!["https://uk.wikipedia.org/wiki/Київ"]);
+        let text = "Речення один. ".repeat(100);
+        assert!(chunk_text(&text, 200).iter().all(|c| c.chars().count() <= 420));
+    }
+}

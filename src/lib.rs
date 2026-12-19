@@ -28,5 +28,6 @@ pub mod speculative;
 pub mod ssm;
 pub mod tensor;
 pub mod tokenizer;
+pub mod web;
 #[cfg(feature = "train")]
 pub mod train;

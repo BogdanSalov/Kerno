@@ -13,7 +13,15 @@ pub struct Route {
     pub complexity: Complexity,
     pub score: i32,
     pub reasons: Vec<String>,
+    /// Запиту потрібні свіжі дані з інтернету (або в ньому є посилання).
+    pub needs_web: bool,
 }
+
+const WEB_WORDS: &[&str] = &[
+    "знайди", "пошукай", "загугли", "погугли", "в інтернеті", "в мережі", "новин", "сьогодні", "зараз",
+    "поточн", "останні", "останній", "свіж", "курс ", "курс валют", "погода", "прогноз", "ціна", "скільки коштує",
+    "хто виграв", "розклад", "search", "google", "news", "latest", "today", "weather", "price",
+];
 
 const HARD_WORDS: &[&str] = &[
     "чому",
@@ -74,6 +82,17 @@ pub fn route(query: &str) -> Route {
         reasons.push("є код".into());
     }
 
+    let mut needs_web = false;
+    let web_hits: Vec<&str> = WEB_WORDS.iter().copied().filter(|w| q.contains(w)).collect();
+    if !web_hits.is_empty() {
+        needs_web = true;
+        reasons.push(format!("потрібен пошук: {}", web_hits.join(", ")));
+    }
+    if q.contains("http://") || q.contains("https://") {
+        needs_web = true;
+        reasons.push("є посилання".into());
+    }
+
     let complexity = if score >= 2 {
         Complexity::Complex
     } else {
@@ -83,6 +102,7 @@ pub fn route(query: &str) -> Route {
         complexity,
         score,
         reasons,
+        needs_web,
     }
 }
 
@@ -93,6 +113,9 @@ mod tests {
     #[test]
     fn routes_simple_and_complex() {
         assert_eq!(route("Привіт!").complexity, Complexity::Simple);
+        assert!(!route("Привіт!").needs_web);
+        assert!(route("Яка сьогодні погода в Києві?").needs_web);
+        assert!(route("Що тут написано: https://example.com").needs_web);
         assert_eq!(route("Як мене звати?").complexity, Complexity::Simple);
         assert_eq!(
             route("Поясни, чому небо синє").complexity,

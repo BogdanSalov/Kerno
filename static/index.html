@@ -101,6 +101,26 @@ function details(r) {
   return d;
 }
 
+// Джерела з інтернету (лише http/https-посилання).
+function sources(web) {
+  const box = el("details");
+  box.open = true;
+  box.appendChild(el("summary", "", `Інтернет: ${web.hits.length} джерел, ${web.passages.length} уривків передано моделі`));
+  const ul = el("ul");
+  for (const h of web.hits) {
+    const li = el("li");
+    if (/^https?:\/\//.test(h.url)) {
+      const a = el("a", "", h.title || h.url); a.href = h.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      li.appendChild(a);
+    } else li.textContent = h.title;
+    if (h.snippet) li.appendChild(el("div", "", h.snippet.slice(0, 200)));
+    ul.appendChild(li);
+  }
+  for (const e of web.errors) ul.appendChild(el("li", "", "⚠ " + e));
+  box.appendChild(ul);
+  return box;
+}
+
 // 👍/👎 і виправлення відповіді: з них онлайн-LoRA вчиться після сесії.
 function feedbackBar(turnId) {
   const bar = el("div", "fb");
@@ -135,6 +155,7 @@ $("f").addEventListener("submit", async (e) => {
   try {
     const r = await api("/api/chat", { method: "POST", body: JSON.stringify({ user_id: user(), message: text }) });
     pending.textContent = r.reply || "(порожня відповідь)";
+    if (r.web) pending.appendChild(sources(r.web));
     pending.appendChild(feedbackBar(r.turn_id));
     pending.appendChild(details(r));
     loadFacts();

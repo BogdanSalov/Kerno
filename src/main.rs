@@ -113,6 +113,30 @@ struct Args {
     /// JSON-конфіг архітектури невченої моделі (див. configs/)
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Увімкнути вихід в інтернет (пошук через SearXNG і завантаження сторінок)
+    #[arg(long)]
+    web: bool,
+    /// Адреса інстансу SearXNG
+    #[arg(long, default_value = "http://127.0.0.1:8888", env = "KERNO_SEARXNG_URL")]
+    searxng_url: String,
+    /// Скільки результатів пошуку брати
+    #[arg(long, default_value_t = 5)]
+    web_results: usize,
+    /// Скільки перших сторінок завантажувати повністю
+    #[arg(long, default_value_t = 2)]
+    web_pages: usize,
+    /// Тайм-аут запитів в інтернет, секунд
+    #[arg(long, default_value_t = 10)]
+    web_timeout: u64,
+    /// Мова пошуку (uk, en, all)
+    #[arg(long, default_value = "uk")]
+    web_language: String,
+    /// Двигуни SearXNG через кому, наприклад google,wikipedia (порожньо — як в інстансі)
+    #[arg(long, default_value = "")]
+    web_engines: String,
+    /// Дозволити завантаження сторінок із локальної мережі (небезпечно, лише для тестів)
+    #[arg(long)]
+    web_allow_private: bool,
     /// Seed ініціалізації ваг (для невченої моделі)
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -371,7 +395,20 @@ async fn main() -> anyhow::Result<()> {
         ),
         _ => None,
     };
+    let web = args.web.then(|| kerno::web::WebConfig {
+        searxng_url: args.searxng_url.clone(),
+        max_results: args.web_results,
+        fetch_pages: args.web_pages,
+        timeout: std::time::Duration::from_secs(args.web_timeout),
+        allow_private: args.web_allow_private,
+        language: args.web_language.clone(),
+        engines: args.web_engines.clone(),
+    });
+    if let Some(w) = &web {
+        tracing::info!("інтернет увімкнено: SearXNG {}", w.searxng_url);
+    }
     let engine = Engine::new(EngineConfig {
+        web,
         model_config,
         seed: args.seed,
         target_precision: match args.quant {

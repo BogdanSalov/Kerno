@@ -39,6 +39,7 @@ fn main() {
         Precision::F16,
         Precision::Int8,
         Precision::Int4,
+        Precision::Ternary,
     ] {
         let m = base.quantized(p);
         let _ = run(&m); // прогрів

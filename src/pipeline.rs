@@ -20,6 +20,7 @@ use crate::router::{route, Complexity, Route};
 use crate::sessions::{now_ms, SessionLog, Turn};
 use crate::speculative::{greedy_generate, speculative_generate, SpecResult};
 use crate::tokenizer::Tokenizer;
+use crate::web::{find_urls, WebClient, WebConfig, WebResult};
 
 /// Розмір ембедінгів пам'яті для невченої моделі (у навченої береться з config.json).
 pub const MEM_DIM: usize = 256;
@@ -46,6 +47,8 @@ pub struct EngineConfig {
     pub checkpoint: Option<PathBuf>,
     /// Тека з навченою draft-моделлю (має той самий токенізатор).
     pub draft_checkpoint: Option<PathBuf>,
+    /// Вихід в інтернет через SearXNG (None — вимкнено).
+    pub web: Option<WebConfig>,
     /// Архітектура для невченої моделі (без --checkpoint); None — пресет small.
     pub model_config: Option<Config>,
     /// Журнал діалогів з оцінками (для онлайн-донавчання LoRA).
@@ -86,6 +89,8 @@ pub struct ChatReply {
     pub reasoning_mode: bool,
     pub recalled: Vec<Recalled>,
     pub memory_writes: Vec<MemoryWrite>,
+    /// Результати пошуку в інтернеті, якщо він був.
+    pub web: Option<WebResult>,
     pub stats: TurnStats,
 }
 
@@ -115,6 +120,7 @@ pub struct Engine {
     base_f32: Option<Arc<Model>>,
     pub sessions: SessionLog,
     pub adapters: AdapterStore,
+    web: Option<Arc<WebClient>>,
     pub tokenizer: Arc<Tokenizer>,
     pub trained: bool,
     users: HashMap<String, UserSession>,
@@ -216,7 +222,9 @@ impl Engine {
                 d
             }
         };
+        let web = cfg.web.clone().map(WebClient::new).transpose()?.map(Arc::new);
         Ok(Engine {
+            web,
             sessions: SessionLog {
                 dir: cfg.sessions_dir.clone(),
             },
@@ -372,6 +380,7 @@ impl Engine {
         let path = self.memory_path(&user);
         let tok = Arc::clone(&self.tokenizer);
         let log = self.sessions.clone();
+        let web = self.web.clone();
         let sp = tok.specials();
         let user_ids = tok.encode(message);
         let sess = self.session(&user);
@@ -387,10 +396,20 @@ impl Engine {
 
         // 2. Retrieval: факти → memory tokens для cross-attention.
         let recalled = sess.memory.retrieve(message, cfg.recall_k);
-        let embs: Vec<Vec<f32>> = recalled
-            .iter()
-            .map(|f| embed_text(&f.text, mem_dim))
-            .collect();
+        let mut mem_texts: Vec<String> = recalled.iter().map(|f| f.text.clone()).collect();
+
+        // 2б. Інтернет: пошук через SearXNG і/або сторінки з посилань → уривки теж ідуть у memory tokens.
+        let urls = find_urls(message);
+        let web_result = match &web {
+            Some(w) if r.needs_web || !urls.is_empty() => {
+                let query: String = message.split_whitespace().filter(|t| !t.contains("://")).collect::<Vec<_>>().join(" ");
+                let wr = w.research(&query, &urls, 4);
+                mem_texts.extend(wr.passages.iter().map(|p| p.text.clone()));
+                Some(wr)
+            }
+            _ => None,
+        };
+        let embs: Vec<Vec<f32>> = mem_texts.iter().map(|t| embed_text(t, mem_dim)).collect();
         target.set_memory(&mut sess.ts, &embs);
         draft.set_memory(&mut sess.ds, &embs);
 
@@ -497,7 +516,7 @@ impl Engine {
                 ts: ts_ms,
                 user: message.to_string(),
                 assistant: reply.clone(),
-                memory: recalled.iter().map(|r| r.text.clone()).collect(),
+                memory: mem_texts.clone(),
                 rating: None,
                 correction: None,
             },
@@ -516,6 +535,7 @@ impl Engine {
             reasoning_mode: complex,
             recalled,
             memory_writes,
+            web: web_result,
             stats: TurnStats {
                 speculative: spec_on,
                 generated_tokens: res.tokens.len(),
