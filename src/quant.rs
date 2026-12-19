@@ -1,9 +1,13 @@
-//! Лінійний шар із підтримкою квантизації ваг (int8 per-row, int4 per-group).
+//! Лінійний шар із вибором точності ваг:
+//! f64 (double), f32 (float), f16 і bf16 (половинна точність), int8 і int4.
 //!
-//! Під час інференсу ваги деквантизуються «на льоту», тож у пам'яті лежать
-//! лише 8- або 4-бітні цілі плюс масштаби.
+//! Активації між шарами лишаються f32. Для f64 і множення, і накопичення суми
+//! йдуть у f64; для f16/bf16/int8/int4 ваги розпаковуються «на льоту» в f32,
+//! тож у пам'яті лежать лише 16-, 8- або 4-бітні значення (плюс масштаби для int).
 
-use ndarray::{Array2, ArrayView1};
+use half::slice::HalfFloatSliceExt;
+use half::{bf16, f16};
+use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::tensor::Rng;
 
@@ -11,13 +15,23 @@ pub const GROUP: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Precision {
+    /// 64 біти (double): 11 біт експоненти, 52 біти мантиси.
+    F64,
+    /// 32 біти (float): 8 біт експоненти, 23 біти мантиси.
     F32,
+    /// 16 біт bfloat16: діапазон як у f32 (8 біт експоненти), але лише 7 біт мантиси.
+    Bf16,
+    /// 16 біт IEEE half: точніша мантиса (10 біт), але вузький діапазон (до ~65504).
+    F16,
     Int8,
     Int4,
 }
 
 #[derive(Clone)]
 enum Store {
+    F64(Array2<f64>),
+    Bf16(Vec<bf16>),
+    F16(Vec<f16>),
     /// Повна точність: щільна матриця ndarray, множення через `Array2::dot`.
     F32(Array2<f32>),
     /// Симетрична int8, один масштаб на рядок.
@@ -47,7 +61,10 @@ impl Linear {
 
     pub fn precision(&self) -> Precision {
         match self.store {
+            Store::F64(_) => Precision::F64,
             Store::F32(_) => Precision::F32,
+            Store::Bf16(_) => Precision::Bf16,
+            Store::F16(_) => Precision::F16,
             Store::Int8 { .. } => Precision::Int8,
             Store::Int4 { .. } => Precision::Int4,
         }
@@ -60,7 +77,10 @@ impl Linear {
     /// Скільки байтів займають ваги в пам'яті.
     pub fn bytes(&self) -> usize {
         match &self.store {
+            Store::F64(w) => w.len() * 8,
             Store::F32(w) => w.len() * 4,
+            Store::Bf16(w) => w.len() * 2,
+            Store::F16(w) => w.len() * 2,
             Store::Int8 { q, scale } => q.len() + scale.len() * 4,
             Store::Int4 { q, scale } => q.len() + scale.len() * 4,
         }
@@ -72,10 +92,21 @@ impl Linear {
         (0..n).map(|i| self.weight(i)).collect()
     }
 
+    /// Ваги у f64 без втрат, якщо шар уже зберігається у f64.
+    pub fn weights_f64(&self) -> Vec<f64> {
+        match &self.store {
+            Store::F64(w) => w.iter().copied().collect(),
+            _ => self.weights_f32().into_iter().map(|v| v as f64).collect(),
+        }
+    }
+
     #[inline]
     fn weight(&self, idx: usize) -> f32 {
         match &self.store {
+            Store::F64(w) => w[(idx / self.in_dim, idx % self.in_dim)] as f32,
             Store::F32(w) => w[(idx / self.in_dim, idx % self.in_dim)],
+            Store::Bf16(w) => w[idx].to_f32(),
+            Store::F16(w) => w[idx].to_f32(),
             Store::Int8 { q, scale } => q[idx] as f32 * scale[idx / self.in_dim],
             Store::Int4 { q, scale } => {
                 let byte = q[idx / 2];
@@ -89,8 +120,28 @@ impl Linear {
         debug_assert_eq!(x.len(), self.in_dim);
         let mut y = vec![0.0; self.out_dim];
         match &self.store {
+            Store::F64(w) => {
+                let x64: Array1<f64> = x.iter().map(|&v| v as f64).collect();
+                return w.dot(&x64).iter().map(|&v| v as f32).collect();
+            }
             Store::F32(w) => {
                 return w.dot(&ArrayView1::from(x)).to_vec();
+            }
+            Store::Bf16(w) => {
+                // Пакетна розпаковка рядка (half використовує SIMD, де він доступний).
+                let mut buf = vec![0f32; self.in_dim];
+                for (r, out) in y.iter_mut().enumerate() {
+                    w[r * self.in_dim..(r + 1) * self.in_dim].convert_to_f32_slice(&mut buf);
+                    *out = buf.iter().zip(x).map(|(a, b)| a * b).sum();
+                }
+            }
+            Store::F16(w) => {
+                // Пакетна розпаковка рядка (half використовує SIMD, де він доступний).
+                let mut buf = vec![0f32; self.in_dim];
+                for (r, out) in y.iter_mut().enumerate() {
+                    w[r * self.in_dim..(r + 1) * self.in_dim].convert_to_f32_slice(&mut buf);
+                    *out = buf.iter().zip(x).map(|(a, b)| a * b).sum();
+                }
             }
             Store::Int8 { q, scale } => {
                 for (r, out) in y.iter_mut().enumerate() {
@@ -113,6 +164,11 @@ impl Linear {
     pub fn quantized(&self, p: Precision) -> Linear {
         let w = self.weights_f32();
         let store = match p {
+            Precision::F64 => Store::F64(
+                Array2::from_shape_vec((self.out_dim, self.in_dim), self.weights_f64()).unwrap(),
+            ),
+            Precision::Bf16 => Store::Bf16(w.iter().map(|&v| bf16::from_f32(v)).collect()),
+            Precision::F16 => Store::F16(w.iter().map(|&v| f16::from_f32(v)).collect()),
             Precision::F32 => Store::F32(Array2::from_shape_vec((self.out_dim, self.in_dim), w).unwrap()),
             Precision::Int8 => {
                 let mut q = Vec::with_capacity(w.len());
@@ -189,6 +245,15 @@ mod tests {
         assert!(rel_err(&y, &q8.forward(&x)) < 0.02);
         assert!(rel_err(&y, &q4.forward(&x)) < 0.15);
         assert!(q8.bytes() * 3 < l.bytes());
+        let f64l = l.quantized(Precision::F64);
+        let bf = l.quantized(Precision::Bf16);
+        let h = l.quantized(Precision::F16);
+        assert!(rel_err(&y, &f64l.forward(&x)) < 1e-6);
+        assert!(rel_err(&y, &h.forward(&x)) < 2e-3);
+        assert!(rel_err(&y, &bf.forward(&x)) < 1e-2);
+        assert_eq!(f64l.bytes(), 2 * l.bytes());
+        assert_eq!(h.bytes() * 2, l.bytes());
+        assert_eq!(bf.bytes() * 2, l.bytes());
         assert!(q4.bytes() * 5 < l.bytes());
     }
 }

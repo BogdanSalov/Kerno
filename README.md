@@ -17,7 +17,7 @@ cargo run --release -- --help # усі параметри
 ```
 
 Параметри: `--host`, `--port` (або змінні `KERNO_HOST`, `KERNO_PORT`), `--memory-dir`,
-`--quant f32|int8|int4`, `--draft int4|small`, `--spec-k`, `--max-new`, `--max-new-complex`, `--seed`.
+`--quant f64|f32|bf16|f16|int8|int4`, `--draft int4|small`, `--spec-k`, `--max-new`, `--max-new-complex`, `--seed`.
 
 ## HTTP API
 
@@ -45,12 +45,29 @@ curl -s localhost:8080/api/chat -H 'content-type: application/json' \
 | `src/memory.rs` | Пам'ять: екстракція фактів, ембедінги, top-k retrieval, заміна суперечливих фактів, консолідація («сон»), забування, JSON на диск |
 | `src/speculative.rs` | Speculative decoding: draft пропонує k токенів, велика модель перевіряє; результат ідентичний жадібній генерації (є тест) |
 | `src/router.rs` | Роутер складності: складні запити вмикають режим міркування й вимикають early exit |
-| `src/quant.rs` | Квантизація: int8 по рядках, int4 по групах із 32 з підбором порогу відсікання |
+| `src/quant.rs` | Точність ваг: f64, f32, bf16, f16 (крейт `half`), int8 по рядках, int4 по групах із 32 з підбором порогу відсікання |
 | `src/pipeline.rs` | Повний цикл запиту + сесії користувачів |
 | `src/main.rs`, `static/index.html` | Сервер axum/tokio, CLI clap, веб-чат |
 
-Бібліотеки: `ndarray` (матриці), `rand`/`rand_distr`, `serde`/`serde_json`, `axum`, `tokio`, `tower-http`,
+Бібліотеки: `ndarray` (матриці), `half` (f16/bf16), `rand`/`rand_distr`, `serde`/`serde_json`, `axum`, `tokio`, `tower-http`,
 `clap`, `tracing`, `anyhow`.
+
+## Варіанти точності
+
+`cargo run --release --example precision` порівнює всі варіанти на одній моделі (CPU, 69 токенів):
+
+| Тип | Ваги | мс/токен | Відхилення від f32 | Збіг argmax |
+|---|---|---|---|---|
+| f64 | 24.6 МБ | 0.90 | 8e-7 | 69/69 |
+| f32 | 12.4 МБ | 0.56 | 0 | 69/69 |
+| bf16 | 6.3 МБ | 1.09 | 7e-2 | 65/69 |
+| f16 | 6.3 МБ | 0.92 | 1e-2 | 68/69 |
+| int8 | 3.4 МБ | 0.78 | 1.3e-1 | 60/69 |
+| int4 | 2.1 МБ | 2.10 | 5.8e-1 | 23/69 |
+
+Активації між шарами завжди f32; для f64 у double йдуть множення і накопичення суми. Ембедінги лишаються f32.
+f64 потрібен хіба що для навчання або перевірки чисельної стабільності: для інференсу він удвічі збільшує
+пам'ять і нічого не дає. На CPU без апаратної підтримки f16/bf16 повільніші за f32, бо розпаковуються програмно.
 
 ## Чесно про обмеження
 

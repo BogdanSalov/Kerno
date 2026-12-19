@@ -287,15 +287,18 @@ impl Model {
         v
     }
 
-    /// Квантизація за політикою з дизайну: великі ваги (SSM, експерти) — `bulk`,
-    /// критичні (увага, роутер, голова) — не нижче int8.
+    /// Зміна точності за політикою з дизайну: великі ваги (SSM, експерти) — `bulk`;
+    /// критичні (увага, роутер, голова) — так само для f64/f32/f16/bf16,
+    /// а при int8/int4 вони лишаються не нижче int8.
     pub fn quantized(&self, bulk: Precision) -> Model {
         let mut m = self.clone();
         for (kind, l) in m.linears_mut() {
             let p = match kind {
                 "ssm" | "expert" => bulk,
-                _ if bulk == Precision::F32 => Precision::F32,
-                _ => Precision::Int8,
+                _ => match bulk {
+                    Precision::Int8 | Precision::Int4 => Precision::Int8,
+                    p => p,
+                },
             };
             *l = l.quantized(p);
         }

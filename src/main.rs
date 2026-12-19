@@ -30,7 +30,14 @@ use kerno::quant::Precision;
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum Quant {
+    /// double, 8 байт на вагу
+    F64,
+    /// float, 4 байти на вагу
     F32,
+    /// bfloat16, 2 байти
+    Bf16,
+    /// IEEE half, 2 байти
+    F16,
     Int8,
     Int4,
 }
@@ -47,7 +54,7 @@ struct Args {
     /// Тека для файлів довготривалої пам'яті (по JSON на користувача)
     #[arg(long, default_value = "./data/memory")]
     memory_dir: PathBuf,
-    /// Точність ваг основної моделі (SSM і експерти; увага й роутер не нижче int8)
+    /// Точність ваг основної моделі: f64, f32, bf16, f16, int8, int4 (при int4 увага й роутер лишаються int8)
     #[arg(long, value_enum, default_value_t = Quant::Int8)]
     quant: Quant,
     /// Draft-модель для speculative decoding
@@ -144,7 +151,10 @@ async fn main() -> anyhow::Result<()> {
     let engine = Engine::new(EngineConfig {
         seed: args.seed,
         target_precision: match args.quant {
+            Quant::F64 => Precision::F64,
             Quant::F32 => Precision::F32,
+            Quant::Bf16 => Precision::Bf16,
+            Quant::F16 => Precision::F16,
             Quant::Int8 => Precision::Int8,
             Quant::Int4 => Precision::Int4,
         },
