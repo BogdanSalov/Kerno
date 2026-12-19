@@ -1,0 +1,238 @@
+//! HTTP-клієнт до сервера Kerno. Усі запити блокуючі й виконуються у фонових потоках,
+//! результат повертається в UI через канал.
+
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+/// Відповіді фонових запитів.
+pub enum Event {
+    Chat { idx: usize, res: Result<Value, String> },
+    SessionEnd(Result<Value, String>),
+    MemoryCleared(Result<Value, String>),
+    Facts(Result<Value, String>),
+    Adapters(Result<Value, String>),
+    Info(Result<Value, String>),
+    Feedback { idx: usize, what: Feedback, res: Result<Value, String> },
+    Rollback(Result<Value, String>),
+    Health(Result<String, String>),
+    TestConn(String, Result<String, String>),
+}
+
+#[derive(Clone)]
+pub enum Feedback {
+    Rating(i8),
+    Correction(String),
+}
+
+#[derive(Clone)]
+pub struct Client {
+    base: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    pub fn new(base: &str, timeout_secs: u64) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        Self { base: normalize_base(base), agent }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base, path)
+    }
+
+    fn handle(resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, String> {
+        let mut resp = resp.map_err(|e| format!("немає з'єднання з сервером: {e}"))?;
+        let status = resp.status();
+        let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let msg = v.get("error").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
+                if text.trim().is_empty() { status.to_string() } else { format!("{status}: {}", text.trim()) }
+            });
+            return Err(msg);
+        }
+        Ok(v)
+    }
+
+    pub fn get(&self, path: &str) -> Result<Value, String> {
+        Self::handle(self.agent.get(&self.url(path)).call())
+    }
+
+    pub fn delete(&self, path: &str) -> Result<Value, String> {
+        Self::handle(self.agent.delete(&self.url(path)).call())
+    }
+
+    pub fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
+        Self::handle(self.agent.post(&self.url(path)).send_json(body))
+    }
+
+    pub fn health(&self) -> Result<String, String> {
+        let mut resp = self.agent.get(&self.url("/health")).call().map_err(|e| format!("немає з'єднання: {e}"))?;
+        let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        if resp.status().is_success() { Ok(text.trim().to_string()) } else { Err(format!("{}: {}", resp.status(), text.trim())) }
+    }
+
+    pub fn chat(&self, user: &str, message: &str) -> Result<Value, String> {
+        self.post("/api/chat", &json!({ "user_id": user, "message": message }))
+    }
+
+    pub fn end_session(&self, user: &str) -> Result<Value, String> {
+        self.post("/api/session/end", &json!({ "user_id": user }))
+    }
+
+    pub fn facts(&self, user: &str) -> Result<Value, String> {
+        self.get(&format!("/api/memory?user_id={}", encode(user)))
+    }
+
+    pub fn clear_memory(&self, user: &str) -> Result<Value, String> {
+        self.delete(&format!("/api/memory?user_id={}", encode(user)))
+    }
+
+    pub fn adapters(&self, user: &str) -> Result<Value, String> {
+        self.get(&format!("/api/adapters?user_id={}", encode(user)))
+    }
+
+    pub fn rollback(&self, user: &str) -> Result<Value, String> {
+        self.post("/api/adapters/rollback", &json!({ "user_id": user, "version": null }))
+    }
+
+    pub fn info(&self) -> Result<Value, String> {
+        self.get("/api/info")
+    }
+
+    pub fn feedback(&self, user: &str, turn_id: &str, what: &Feedback) -> Result<Value, String> {
+        let body = match what {
+            Feedback::Rating(r) => json!({ "user_id": user, "turn_id": turn_id, "rating": r }),
+            Feedback::Correction(c) => json!({ "user_id": user, "turn_id": turn_id, "correction": c }),
+        };
+        self.post("/api/feedback", &body)
+    }
+}
+
+/// Запуск запиту у фоновому потоці; після відповіді UI перемальовується.
+pub fn spawn(tx: &Sender<Event>, ctx: &egui::Context, f: impl FnOnce() -> Event + Send + 'static) {
+    let tx = tx.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+        ctx.request_repaint();
+    });
+}
+
+/// «localhost:8080» → «http://localhost:8080», без кінцевого «/».
+pub fn normalize_base(s: &str) -> String {
+    let s = s.trim().trim_end_matches('/');
+    if s.starts_with("http://") || s.starts_with("https://") { s.to_string() } else { format!("http://{s}") }
+}
+
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+// ---------- Форматування діагностики (як у веб-чаті) ----------
+
+fn f(v: &Value, k: &str) -> f64 {
+    v.get(k).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+fn kind_name(v: &Value) -> &'static str {
+    if v.get("kind").and_then(Value::as_str) == Some("Semantic") { "семантична" } else { "епізодична" }
+}
+
+pub fn kb(b: f64) -> String {
+    format!("{:.1} КБ", b / 1024.0)
+}
+
+/// Рядки «Як модель обробила запит» з відповіді /api/chat.
+pub fn diagnostics(r: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let route = &r["route"];
+    let complex = route["complexity"].as_str() == Some("Complex");
+    let reasons: Vec<&str> = route["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    out.push(format!(
+        "Роутер: {} (бал {}{})",
+        if complex { "складний: режим міркування, без early exit" } else { "простий: early exit увімкнено" },
+        route["score"].as_i64().unwrap_or(0),
+        if reasons.is_empty() { String::new() } else { format!(": {}", reasons.join("; ")) }
+    ));
+
+    let recalled = r["recalled"].as_array().cloned().unwrap_or_default();
+    out.push(if recalled.is_empty() {
+        "Із пам'яті нічого релевантного".into()
+    } else {
+        let items: Vec<String> = recalled
+            .iter()
+            .map(|x| format!("«{}» ({:.2}, {})", x["text"].as_str().unwrap_or(""), f(x, "score"), kind_name(x)))
+            .collect();
+        format!("Згадано з пам'яті: {}", items.join(", "))
+    });
+
+    if let Some(w) = r["memory_writes"].as_array().filter(|a| !a.is_empty()) {
+        let items: Vec<String> = w
+            .iter()
+            .map(|x| {
+                let fact = x["fact"].as_str().unwrap_or("");
+                let o = &x["outcome"];
+                let what = match o.as_str() {
+                    Some("Added") => "нове".to_string(),
+                    Some("Duplicate") => "вже було".to_string(),
+                    Some(other) => other.to_string(),
+                    None => format!("замінило «{}»", o["Replaced"]["old"].as_str().unwrap_or("")),
+                };
+                format!("«{fact}» — {what}")
+            })
+            .collect();
+        out.push(format!("Записано в пам'ять: {}", items.join(", ")));
+    }
+
+    let s = &r["stats"];
+    let gen = s["generated_tokens"].as_u64().unwrap_or(0);
+    out.push(if s["speculative"].as_bool() == Some(false) {
+        format!("Speculative decoding вимкнено: draft вгадував надто рідко, генерація напряму ({gen} токенів)")
+    } else {
+        format!(
+            "Speculative decoding: {gen} токенів за {} перевірок великою моделлю ({:.2} ток/прохід, прийнято {:.0}% пропозицій draft)",
+            s["verify_passes"].as_u64().unwrap_or(0),
+            f(s, "tokens_per_target_pass"),
+            f(s, "draft_acceptance") * 100.0
+        )
+    });
+    out.push(format!("Early exit: {} токенів вийшли на середньому шарі", s["early_exits"].as_u64().unwrap_or(0)));
+    let experts: Vec<String> = s["experts_used"].as_array().map(|a| a.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
+    out.push(format!("MoE: задіяно експертів по шарах {}", experts.join(" ")));
+    out.push(format!(
+        "Стан (робоча пам'ять): {} на {} токенах контексту · {} мс",
+        kb(f(s, "state_bytes")),
+        s["context_tokens"].as_u64().unwrap_or(0),
+        s["millis"].as_u64().unwrap_or(0)
+    ));
+    if let Some(a) = r["adapter"].as_u64() {
+        out.push(format!("LoRA-адаптер: v{a}"));
+    }
+    out
+}
+
+/// Текст системного повідомлення після «Завершити сесію».
+pub fn session_end_text(j: &Value) -> String {
+    let r = &j["consolidation"];
+    let n = |k: &str| r[k].as_u64().unwrap_or(0);
+    let lora = j["lora"].as_str().unwrap_or("—");
+    format!(
+        "Сесію завершено. Консолідація: у семантичну пам'ять {}, злито {}, забуто {}, залишилось фактів {}. Стан діалогу скинуто. Донавчання LoRA: {lora}.",
+        n("promoted"),
+        n("merged"),
+        n("forgotten"),
+        n("total")
+    )
+}
