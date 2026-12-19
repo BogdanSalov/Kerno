@@ -146,6 +146,23 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline(always)]
+fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = [0f64; 8];
+    let mut ca = a.chunks_exact(8);
+    let mut cb = b.chunks_exact(8);
+    for (x, y) in (&mut ca).zip(&mut cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    let mut s: f64 = acc.iter().sum();
+    for (x, y) in ca.remainder().iter().zip(cb.remainder()) {
+        s += x * y;
+    }
+    s
+}
+
+#[inline(always)]
 fn dot_i8(q: &[i8], x: &[f32]) -> f32 {
     let mut acc = [0f32; 16];
     let mut cq = q.chunks_exact(16);
@@ -406,13 +423,7 @@ impl Linear {
         match &self.weights {
             Weights::F64(w) => {
                 let x64: Vec<f64> = x.iter().map(|&v| v as f64).collect();
-                self.rows(|r| {
-                    w[r * n..(r + 1) * n]
-                        .iter()
-                        .zip(&x64)
-                        .map(|(a, b)| a * b)
-                        .sum::<f64>() as f32
-                })
+                self.rows(|r| dot_f64(&w[r * n..(r + 1) * n], &x64) as f32)
             }
             Weights::F32(w) => self.rows(|r| dot_f32(&w[r * n..(r + 1) * n], x)),
             Weights::Bf16(w) => self.rows(|r| dot_bf16(&w[r * n..(r + 1) * n], x)),
