@@ -13,6 +13,7 @@
 //! у тестах — сценарій.
 
 pub mod calc;
+pub mod code;
 pub mod grammar;
 pub mod tasks;
 pub mod tools;
@@ -138,6 +139,26 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool) -
     );
     for t in specs {
         s.push_str(&format!("- {} {}: {}\n", t.name, t.args, t.description));
+    }
+    if specs.iter().any(|t| t.code) {
+        s.push_str(
+            "\nCode tasks: locate code with code_search or code_tree, look at the exact text with code_read, \
+             change it with code_edit using a small unique old fragment (copied exactly, without line numbers), \
+             then run the tests or the compiler with run and fix the errors until they pass. \
+             Never claim that code works without running it. Keep edits minimal.\n\
+             Example:\nUser: тест test_add падає, виправ\n\
+             {\"thought\": \"Run tests to see the failure\", \"tool\": \"run\", \"args\": {\"command\": \"cargo test\"}}\n\
+             Observation (run): ... assertion failed: add(2, 2) == 4 ... src/lib.rs\n\
+             {\"thought\": \"Find add\", \"tool\": \"code_search\", \"args\": {\"pattern\": \"fn add\"}}\n\
+             Observation (code_search): src/lib.rs:1: pub fn add(a: i32, b: i32) -> i32 {\n\
+             {\"thought\": \"Read it\", \"tool\": \"code_read\", \"args\": {\"path\": \"src/lib.rs\", \"start\": 1, \"end\": 5}}\n\
+             Observation (code_read): src/lib.rs ... 2|     a - b\n\
+             {\"thought\": \"Wrong operator\", \"tool\": \"code_edit\", \"args\": {\"path\": \"src/lib.rs\", \"old\": \"    a - b\", \"new\": \"    a + b\"}}\n\
+             Observation (code_edit): готово ...\n\
+             {\"thought\": \"Check\", \"tool\": \"run\", \"args\": {\"command\": \"cargo test\"}}\n\
+             Observation (run): код виходу 0 ...\n\
+             {\"thought\": \"Tests pass\", \"answer\": \"Виправив add у src/lib.rs (було a - b), тести проходять.\"}\n",
+        );
     }
     if plan {
         s.push_str("\nThe task is complex: in the first thought write a short numbered plan, then follow it.\n");
@@ -502,6 +523,7 @@ mod tests {
     use crate::memory::MemoryStore;
     use chrono::Local;
     use std::path::Path;
+    use std::time::Duration;
 
     struct Script(Vec<&'static str>);
 
@@ -519,6 +541,7 @@ mod tests {
             sandbox: dir.join("files"),
             tasks_path: dir.join("tasks.json"),
             now: Local::now(),
+            code: None,
         }
     }
 
@@ -627,6 +650,58 @@ mod tests {
             run.drive(&mut llm, &mut e, &Limits::default()),
             AgentStatus::Answered
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Сценарій розробника: тест падає → пошук → правка з підтвердженням → тести зелені.
+    #[test]
+    fn code_fix_loop_on_real_cargo_project() {
+        let dir = tmp("code");
+        let proj = dir.join("calc");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[test]\nfn test_add() {\n    assert_eq!(add(2, 2), 4);\n}\n",
+        )
+        .unwrap();
+        let code = super::code::CodeConfig::new(&proj, &[], Duration::from_secs(120)).unwrap();
+        let mut mem = MemoryStore::new(64);
+        let mut e = env(&dir, &mut mem);
+        e.code = Some(&code);
+        let mut llm = Script(vec![
+            r#"{"thought": "run tests", "tool": "run", "args": {"command": "cargo test --offline"}}"#,
+            r#"{"thought": "find", "tool": "code_search", "args": {"pattern": "fn add"}}"#,
+            r#"{"thought": "read", "tool": "code_read", "args": {"path": "src/lib.rs", "start": 1, "end": 3}}"#,
+            r#"{"thought": "fix", "tool": "code_edit", "args": {"path": "src/lib.rs", "old": "    a - b", "new": "    a + b"}}"#,
+            r#"{"thought": "check", "tool": "run", "args": {"command": "cargo test --offline"}}"#,
+            r#"{"thought": "ok", "answer": "Виправлено"}"#,
+        ]);
+        let mut run = AgentRun::new("c".into(), "s".into(), "fix test");
+        let lim = Limits::default();
+        assert_eq!(
+            run.drive(&mut llm, &mut e, &lim),
+            AgentStatus::NeedsConfirmation
+        );
+        let obs = |i: usize, run: &AgentRun| run.steps[i].observation.clone().unwrap_or_default();
+        assert!(obs(0, &run).contains("код виходу 101"), "{}", obs(0, &run));
+        assert!(obs(0, &run).contains("test_add"), "{}", obs(0, &run));
+        assert_eq!(
+            obs(1, &run),
+            "src/lib.rs:1: pub fn add(a: i32, b: i32) -> i32 {"
+        );
+        let p = run.pending_action().unwrap();
+        assert!(p.description.contains("-     a - b") && p.description.contains("+     a + b"));
+        run.resolve_pending(&mut e, true).unwrap();
+        assert_eq!(run.drive(&mut llm, &mut e, &lim), AgentStatus::Answered);
+        assert!(obs(4, &run).contains("код виходу 0"), "{}", obs(4, &run));
+        assert!(std::fs::read_to_string(proj.join("src/lib.rs"))
+            .unwrap()
+            .contains("a + b"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

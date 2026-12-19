@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::calc;
+use super::code::CodeConfig;
 use super::tasks::TaskStore;
 use crate::memory::{embed_text, MemoryStore};
 use crate::tensor::cosine;
@@ -33,6 +34,8 @@ pub struct ToolSpec {
     pub dangerous: bool,
     /// Потребує доступу до інтернету (--web).
     pub web: bool,
+    /// Працює з проєктом коду (--agent-workspace).
+    pub code: bool,
 }
 
 const SPECS: &[ToolSpec] = &[
@@ -42,6 +45,7 @@ const SPECS: &[ToolSpec] = &[
         description: "evaluate arithmetic: + - * / % ^, parentheses, sqrt, abs, ln, log, sin, cos, round(x, digits), min, max, pi, e",
         dangerous: false,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "now",
@@ -49,6 +53,7 @@ const SPECS: &[ToolSpec] = &[
         description: "current local date, time and weekday",
         dangerous: false,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "web_search",
@@ -56,6 +61,7 @@ const SPECS: &[ToolSpec] = &[
         description: "search the internet, returns titles, urls and snippets",
         dangerous: false,
         web: true,
+        code: false,
     },
     ToolSpec {
         name: "fetch",
@@ -63,6 +69,7 @@ const SPECS: &[ToolSpec] = &[
         description: "download a web page and return its text (the most relevant parts if query is given)",
         dangerous: false,
         web: true,
+        code: false,
     },
     ToolSpec {
         name: "memory_find",
@@ -70,6 +77,7 @@ const SPECS: &[ToolSpec] = &[
         description: "search long-term memory about the user",
         dangerous: false,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "memory_save",
@@ -77,6 +85,7 @@ const SPECS: &[ToolSpec] = &[
         description: "remember a fact about the user for future conversations",
         dangerous: false,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "task_add",
@@ -84,6 +93,7 @@ const SPECS: &[ToolSpec] = &[
         description: "add a task or reminder to the user's to-do list",
         dangerous: false,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "task_list",
@@ -91,6 +101,7 @@ const SPECS: &[ToolSpec] = &[
         description: "show the user's tasks with ids and deadlines",
         dangerous: false,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "task_done",
@@ -98,6 +109,7 @@ const SPECS: &[ToolSpec] = &[
         description: "mark a task as completed",
         dangerous: false,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "task_delete",
@@ -105,6 +117,7 @@ const SPECS: &[ToolSpec] = &[
         description: "delete a task (asks the user for confirmation)",
         dangerous: true,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "list_files",
@@ -112,6 +125,7 @@ const SPECS: &[ToolSpec] = &[
         description: "list files in the agent's workspace",
         dangerous: false,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "read_file",
@@ -119,6 +133,7 @@ const SPECS: &[ToolSpec] = &[
         description: "read a text file from the workspace",
         dangerous: false,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "write_file",
@@ -126,6 +141,7 @@ const SPECS: &[ToolSpec] = &[
         description: "write a text file in the workspace (overwriting asks the user for confirmation)",
         dangerous: true,
         web: false,
+        code: false,
     },
     ToolSpec {
         name: "delete_file",
@@ -133,12 +149,57 @@ const SPECS: &[ToolSpec] = &[
         description: "delete a file from the workspace (asks the user for confirmation)",
         dangerous: true,
         web: false,
+        code: false,
+    },
+    ToolSpec {
+        name: "code_tree",
+        args: r#"{"path": "src", "depth": 2}"#,
+        description: "show the project's directory tree",
+        dangerous: false,
+        web: false,
+        code: true,
+    },
+    ToolSpec {
+        name: "code_search",
+        args: r#"{"pattern": "fn parse", "path": "src (optional)", "regex": false}"#,
+        description: "find text in the project's files, returns file:line: text",
+        dangerous: false,
+        web: false,
+        code: true,
+    },
+    ToolSpec {
+        name: "code_read",
+        args: r#"{"path": "src/main.rs", "start": 1, "end": 80}"#,
+        description: "read a project file with line numbers (up to 80 lines per call)",
+        dangerous: false,
+        web: false,
+        code: true,
+    },
+    ToolSpec {
+        name: "code_edit",
+        args: r#"{"path": "src/main.rs", "old": "exact unique text to replace", "new": "replacement"}"#,
+        description: "replace a unique fragment of a project file (copy old exactly from code_read, without line numbers); empty old creates a new file; the user confirms the diff",
+        dangerous: true,
+        web: false,
+        code: true,
+    },
+    ToolSpec {
+        name: "run",
+        args: r#"{"command": "cargo test"}"#,
+        description: "run an allowed command in the project (cargo check/test/clippy, pytest, npm test, go test, git status/diff/log) and get the exit code and output",
+        dangerous: false,
+        web: false,
+        code: true,
     },
 ];
 
 /// Інструменти, доступні з цими налаштуваннями.
-pub fn specs(web: bool) -> Vec<ToolSpec> {
-    SPECS.iter().filter(|s| web || !s.web).cloned().collect()
+pub fn specs(web: bool, code: bool) -> Vec<ToolSpec> {
+    SPECS
+        .iter()
+        .filter(|s| (web || !s.web) && (code || !s.code))
+        .cloned()
+        .collect()
 }
 
 /// Результат виклику.
@@ -157,6 +218,8 @@ pub struct ToolEnv<'a> {
     pub sandbox: PathBuf,
     pub tasks_path: PathBuf,
     pub now: DateTime<Local>,
+    /// Проєкт коду (None — інструменти коду вимкнені).
+    pub code: Option<&'a CodeConfig>,
 }
 
 fn s_arg<'v>(args: &'v Value, k: &str) -> Result<&'v str> {
@@ -494,9 +557,60 @@ pub fn run_tool(
             std::fs::remove_file(&p)?;
             done(format!("видалено {rel}"))
         }
+        "code_tree" | "code_search" | "code_read" | "code_edit" | "run" => {
+            let c = env
+                .code
+                .context("інструменти коду вимкнені (запустіть сервер з --agent-workspace DIR)")?;
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let num = |k: &str| {
+                args.get(k).and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                })
+            };
+            match name {
+                "code_tree" => done(clip(
+                    &c.tree(path, num("depth").unwrap_or(2) as usize)?,
+                    MAX_OBSERVATION,
+                )),
+                "code_search" => {
+                    let re = args.get("regex").and_then(Value::as_bool).unwrap_or(false);
+                    done(clip(
+                        &c.search(s_arg(args, "pattern")?, path, re)?,
+                        MAX_OBSERVATION,
+                    ))
+                }
+                "code_read" => {
+                    let start = num("start").unwrap_or(1) as usize;
+                    let end = num("end").map(|e| e as usize);
+                    done(clip(
+                        &c.read(s_arg(args, "path")?, start, end)?,
+                        MAX_OBSERVATION,
+                    ))
+                }
+                "code_edit" => {
+                    let rel = s_arg(args, "path")?;
+                    let old = args.get("old").and_then(Value::as_str).unwrap_or("");
+                    let new = args
+                        .get("new")
+                        .and_then(Value::as_str)
+                        .context("потрібен аргумент \"new\"")?;
+                    let (p, body, diff) = c.prepare_edit(rel, old, new)?;
+                    if !confirmed {
+                        return Ok(ToolOutcome::NeedsConfirm(clip(&diff, 1500)));
+                    }
+                    if let Some(d) = p.parent() {
+                        std::fs::create_dir_all(d)?;
+                    }
+                    std::fs::write(&p, body)?;
+                    done(format!("готово. {}", clip(&diff, 600)))
+                }
+                _ => done(c.run(s_arg(args, "command")?, MAX_OBSERVATION)?),
+            }
+        }
         _ => bail!(
             "невідомий інструмент «{name}»; доступні: {}",
-            specs(env.web.is_some())
+            specs(env.web.is_some(), env.code.is_some())
                 .iter()
                 .map(|s| s.name)
                 .collect::<Vec<_>>()
@@ -517,6 +631,7 @@ mod tests {
             sandbox: dir.join("files"),
             tasks_path: dir.join("tasks.json"),
             now: Local::now(),
+            code: None,
         }
     }
 

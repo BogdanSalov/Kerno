@@ -73,6 +73,8 @@ pub struct AgentConfig {
     pub limits: Limits,
     /// Семплінг кроків агента (за замовчуванням жадібно: так виклики стабільніші).
     pub sampling: Sampling,
+    /// Проєкт коду, з яким працюють інструменти code_* і run (None — вимкнено).
+    pub code: Option<crate::agent::code::CodeConfig>,
 }
 
 impl Default for AgentConfig {
@@ -86,6 +88,7 @@ impl Default for AgentConfig {
                 top_k: 20,
                 repetition_penalty: 1.0,
             },
+            code: None,
         }
     }
 }
@@ -109,6 +112,8 @@ pub struct AgentInfo {
     pub tools: Vec<ToolSpec>,
     pub max_steps: usize,
     pub auto_approve: bool,
+    /// Тека проєкту коду, якщо інструменти коду ввімкнені.
+    pub workspace: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -414,9 +419,15 @@ impl Engine {
             }),
             agent: AgentInfo {
                 available: self.hf.is_some(),
-                tools: tools::specs(self.web.is_some()),
+                tools: tools::specs(self.web.is_some(), self.cfg.agent.code.is_some()),
                 max_steps: self.cfg.agent.limits.max_steps,
                 auto_approve: self.cfg.agent.limits.auto_approve,
+                workspace: self
+                    .cfg
+                    .agent
+                    .code
+                    .as_ref()
+                    .map(|c| c.root.display().to_string()),
             },
         }
     }
@@ -945,7 +956,7 @@ impl Engine {
         let now = chrono::Local::now();
         let tasks = TaskStore::load(&self.agent_dir(&user).join("tasks.json"));
         let due = tasks.due_soon(now.naive_local(), 24);
-        let specs = tools::specs(self.web.is_some());
+        let specs = tools::specs(self.web.is_some(), self.cfg.agent.code.is_some());
         let sess = self.session(&user);
         let recalled = sess.memory.retrieve(task, 3);
         let mut context = String::new();
@@ -962,6 +973,13 @@ impl Engine {
             for t in &due {
                 context.push_str(&format!("- {}\n", t.line(now.naive_local())));
             }
+        }
+        if let Some(c) = &self.cfg.agent.code {
+            let name = c.root.file_name().unwrap_or_default().to_string_lossy();
+            context.push_str(&format!(
+                "Code project: {name}. All code tool paths are relative to its root. Allowed commands: {}.\n",
+                c.allow.join(", ")
+            ));
         }
         let plan = route(task).complexity == Complexity::Complex;
         let system = system_prompt(&specs, &now_line(now), &context, plan);
@@ -1015,6 +1033,7 @@ impl Engine {
                 sandbox: dir.join("files"),
                 tasks_path: dir.join("tasks.json"),
                 now: chrono::Local::now(),
+                code: acfg.code.as_ref(),
             };
             if let Some(approve) = decision {
                 run.resolve_pending(&mut env, approve)?;
@@ -1086,6 +1105,7 @@ impl Engine {
     ) -> anyhow::Result<String> {
         let user = sanitize_user(user_id);
         let web = self.web.clone();
+        let code = self.cfg.agent.code.clone();
         let dir = self.agent_dir(&user);
         let mem_path = self.memory_path(&user);
         let sess = self.session(&user);
@@ -1095,6 +1115,7 @@ impl Engine {
             sandbox: dir.join("files"),
             tasks_path: dir.join("tasks.json"),
             now: chrono::Local::now(),
+            code: code.as_ref(),
         };
         let out = match run_tool(&mut env, tool, args, true)? {
             ToolOutcome::Done(s) => s,
