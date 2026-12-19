@@ -93,7 +93,7 @@ function details(r) {
   li(`Роутер: ${r.route.complexity === "Complex" ? "складний → режим міркування, без early exit" : "простий → early exit увімкнено"} (бал ${r.route.score}${r.route.reasons.length ? ": " + r.route.reasons.join("; ") : ""})`);
   li(r.recalled.length ? "Згадано з пам'яті: " + r.recalled.map(f => `«${f.text}» (${f.score.toFixed(2)}, ${f.kind === "Semantic" ? "семантична" : "епізодична"})`).join(", ") : "Із пам'яті нічого релевантного");
   if (r.memory_writes.length) li("Записано в пам'ять: " + r.memory_writes.map(w => `«${w.fact}» — ${typeof w.outcome === "string" ? ({Added:"нове", Duplicate:"вже було"})[w.outcome] : "замінило «" + w.outcome.Replaced.old + "»"}`).join(", "));
-  li(`Speculative decoding: ${s.generated_tokens} токенів за ${s.verify_passes} перевірок великою моделлю (${s.tokens_per_target_pass.toFixed(2)} ток/прохід, прийнято ${(s.draft_acceptance * 100).toFixed(0)}% пропозицій draft)`);
+  li(!s.speculative ? `Speculative decoding вимкнено: draft вгадував надто рідко, генерація напряму (${s.generated_tokens} токенів)` : `Speculative decoding: ${s.generated_tokens} токенів за ${s.verify_passes} перевірок великою моделлю (${s.tokens_per_target_pass.toFixed(2)} ток/прохід, прийнято ${(s.draft_acceptance * 100).toFixed(0)}% пропозицій draft)`);
   li(`Early exit: ${s.early_exits} токенів вийшли на середньому шарі`);
   li(`MoE: задіяно експертів по шарах ${s.experts_used.join(" ")}`);
   li(`Стан (робоча пам'ять): ${kb(s.state_bytes)} на ${fmt(s.context_tokens)} токенах контексту · ${s.millis} мс`);

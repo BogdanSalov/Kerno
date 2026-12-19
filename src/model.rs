@@ -112,6 +112,8 @@ pub struct State {
     pub pos: usize,
     /// Memory tokens (уже спроєктовані в d_model).
     pub memory: Vec<Vec<f32>>,
+    /// Кеш K/V memory tokens для кожного шару з cross-attention.
+    pub memory_kv: Vec<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>>,
 }
 
 impl State {
@@ -195,6 +197,7 @@ impl Model {
                 .collect(),
             pos: 0,
             memory: Vec::new(),
+            memory_kv: Vec::new(),
         }
     }
 
@@ -208,6 +211,11 @@ impl Model {
     /// Перетворює ембедінги фактів із пам'яті на memory tokens.
     pub fn set_memory(&self, st: &mut State, embeddings: &[Vec<f32>]) {
         st.memory = embeddings.iter().map(|e| self.mem_proj.forward(e)).collect();
+        st.memory_kv = self
+            .blocks
+            .iter()
+            .map(|b| b.cross.as_ref().filter(|_| !st.memory.is_empty()).map(|(_, ca)| ca.memory_kv(&st.memory)))
+            .collect();
     }
 
     fn head(&self, x: &[f32]) -> Vec<f32> {
@@ -241,8 +249,8 @@ impl Model {
             add_inplace(&mut x, &m);
 
             if let Some((norm, ca)) = &b.cross {
-                if !st.memory.is_empty() {
-                    let c = ca.forward(&rms_norm(&x, norm), &st.memory);
+                if let Some(Some((ks, vs))) = st.memory_kv.get(i) {
+                    let c = ca.forward_kv(&rms_norm(&x, norm), ks, vs);
                     add_inplace(&mut x, &c);
                 }
             }

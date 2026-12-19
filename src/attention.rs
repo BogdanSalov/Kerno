@@ -1,8 +1,6 @@
 //! Шари уваги: self-attention (GQA + sliding window + RoPE) і cross-attention
 //! на memory tokens із зовнішньої пам'яті.
 
-use std::collections::VecDeque;
-
 use crate::quant::Linear;
 use crate::tensor::{dot, rope, softmax_inplace, Rng};
 
@@ -19,22 +17,58 @@ pub struct AttnLayer {
     pub wo: Linear,
 }
 
-/// KV-кеш, обмежений вікном: старі позиції викидаються.
+/// KV-кеш, обмежений вікном: кільцевий буфер у двох суцільних масивах.
+/// Клонування (знімок для speculative decoding) — це просто дві копії пам'яті.
 #[derive(Clone, Default)]
 pub struct KvCache {
-    pub k: VecDeque<Vec<f32>>,
-    pub v: VecDeque<Vec<f32>>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    dim: usize,
+    cap: usize,
+    start: usize,
+    len: usize,
 }
 
 impl KvCache {
     pub fn len(&self) -> usize {
-        self.k.len()
+        self.len
     }
     pub fn is_empty(&self) -> bool {
-        self.k.is_empty()
+        self.len == 0
+    }
+    pub fn dim(&self) -> usize {
+        self.dim
     }
     pub fn bytes(&self) -> usize {
-        self.k.iter().chain(self.v.iter()).map(|x| x.len() * 4).sum()
+        2 * self.len * self.dim * 4
+    }
+    fn push(&mut self, k: &[f32], v: &[f32], window: usize) {
+        if self.cap == 0 {
+            self.dim = k.len();
+            self.cap = window.max(1);
+            self.k = vec![0.0; self.cap * self.dim];
+            self.v = vec![0.0; self.cap * self.dim];
+        }
+        let slot = (self.start + self.len) % self.cap;
+        let d = self.dim;
+        self.k[slot * d..(slot + 1) * d].copy_from_slice(k);
+        self.v[slot * d..(slot + 1) * d].copy_from_slice(v);
+        if self.len < self.cap {
+            self.len += 1;
+        } else {
+            self.start = (self.start + 1) % self.cap;
+        }
+    }
+    /// j-та за віком позиція (0 — найстаріша).
+    #[inline]
+    pub fn key(&self, j: usize) -> &[f32] {
+        let s = (self.start + j) % self.cap;
+        &self.k[s * self.dim..(s + 1) * self.dim]
+    }
+    #[inline]
+    pub fn value(&self, j: usize) -> &[f32] {
+        let s = (self.start + j) % self.cap;
+        &self.v[s * self.dim..(s + 1) * self.dim]
     }
 }
 
@@ -63,12 +97,7 @@ impl AttnLayer {
             rope(&mut k[h * hd..(h + 1) * hd], pos);
         }
         let v = self.wv.forward(x);
-        cache.k.push_back(k);
-        cache.v.push_back(v);
-        while cache.k.len() > self.window {
-            cache.k.pop_front();
-            cache.v.pop_front();
-        }
+        cache.push(&k, &v, self.window);
     }
 
     pub fn step(&self, x: &[f32], cache: &mut KvCache, pos: usize) -> Vec<f32> {
@@ -83,14 +112,15 @@ impl AttnLayer {
             let qh = &mut q[h * hd..(h + 1) * hd];
             rope(qh, pos);
             let kvh = h / group;
-            for (j, k) in cache.k.iter().enumerate() {
-                scores[j] = dot(qh, &k[kvh * hd..(kvh + 1) * hd]) * scale;
+            for (j, sc) in scores.iter_mut().enumerate() {
+                *sc = dot(qh, &cache.key(j)[kvh * hd..(kvh + 1) * hd]) * scale;
             }
             softmax_inplace(&mut scores);
             let oh = &mut out[h * hd..(h + 1) * hd];
-            for (j, v) in cache.v.iter().enumerate() {
+            for (j, &sc) in scores.iter().enumerate() {
+                let v = &cache.value(j)[kvh * hd..(kvh + 1) * hd];
                 for d in 0..hd {
-                    oh[d] += scores[j] * v[kvh * hd + d];
+                    oh[d] += sc * v[d];
                 }
             }
         }
@@ -133,14 +163,22 @@ impl CrossAttn {
         }
     }
 
+    /// K і V для memory tokens: рахуються один раз на репліку, а не на кожен токен.
+    pub fn memory_kv(&self, memory: &[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        (memory.iter().map(|m| self.wk.forward(m)).collect(), memory.iter().map(|m| self.wv.forward(m)).collect())
+    }
+
     pub fn forward(&self, x: &[f32], memory: &[Vec<f32>]) -> Vec<f32> {
-        if memory.is_empty() {
+        let (ks, vs) = self.memory_kv(memory);
+        self.forward_kv(x, &ks, &vs)
+    }
+
+    pub fn forward_kv(&self, x: &[f32], ks: &[Vec<f32>], vs: &[Vec<f32>]) -> Vec<f32> {
+        if ks.is_empty() {
             return vec![0.0; x.len()];
         }
         let hd = self.head_dim;
         let q = self.wq.forward(x);
-        let ks: Vec<Vec<f32>> = memory.iter().map(|m| self.wk.forward(m)).collect();
-        let vs: Vec<Vec<f32>> = memory.iter().map(|m| self.wv.forward(m)).collect();
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0.0; self.n_heads * hd];
         for h in 0..self.n_heads {
@@ -183,6 +221,6 @@ mod tests {
         }
         assert_eq!(c.len(), 16);
         // GQA: кеш зберігає лише n_kv_heads голів.
-        assert_eq!(c.k[0].len(), 2 * 8);
+        assert_eq!(c.dim(), 2 * 8);
     }
 }

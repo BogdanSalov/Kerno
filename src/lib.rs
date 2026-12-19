@@ -15,6 +15,7 @@
 
 pub mod adapters;
 pub mod attention;
+pub mod buf;
 pub mod checkpoint;
 pub mod memory;
 pub mod model;

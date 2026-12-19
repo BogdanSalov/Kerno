@@ -13,7 +13,7 @@ use crate::memory::{embed_text, extract_facts, ConsolidationReport, Fact, Memory
 use crate::model::{Config, Model, State};
 use crate::quant::Precision;
 use crate::router::{route, Complexity, Route};
-use crate::speculative::speculative_generate;
+use crate::speculative::{greedy_generate, speculative_generate, SpecResult};
 use crate::adapters::{AdapterMeta, AdapterStore};
 use crate::checkpoint;
 use crate::sessions::{now_ms, SessionLog, Turn};
@@ -52,6 +52,8 @@ pub struct EngineConfig {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TurnStats {
+    /// Чи працював speculative decoding у цій репліці (вимикається, якщо draft рідко вгадує).
+    pub speculative: bool,
     pub generated_tokens: usize,
     pub verify_passes: usize,
     pub draft_acceptance: f32,
@@ -89,6 +91,10 @@ struct UserSession {
     target: Arc<Model>,
     draft: Arc<Model>,
     adapter: Option<u32>,
+    /// Ковзне середнє частки прийнятих токенів draft.
+    accept_ema: f32,
+    /// Speculative decoding увімкнено (false — draft не вгадує, і він лише гальмує).
+    spec_on: bool,
     ts: State,
     ds: State,
     /// Останній згенерований токен, який ще не поданий у стан.
@@ -259,6 +265,8 @@ impl Engine {
                 target,
                 draft,
                 adapter,
+                accept_ema: 0.5,
+                spec_on: true,
                 pending: None,
             };
             self.users.insert(user.to_string(), s);
@@ -278,6 +286,8 @@ impl Engine {
             s.target = target;
             s.draft = draft;
             s.adapter = adapter;
+            s.accept_ema = 0.5;
+            s.spec_on = true;
             s.pending = None;
         }
     }
@@ -342,17 +352,32 @@ impl Engine {
         let mut tstats = target.new_stats();
         let mut dstats = draft.new_stats();
         let (ctx, last) = prompt.split_at(prompt.len() - 1);
+        let spec_on = sess.spec_on;
         for &t in ctx {
             target.step(&mut sess.ts, t, false, &mut tstats);
-            draft.step(&mut sess.ds, t, false, &mut dstats);
+            if spec_on {
+                draft.step(&mut sess.ds, t, false, &mut dstats);
+            }
         }
         let prefill_exits = tstats.early_exits;
 
         // 4. Генерація: speculative decoding; early exit лише для простих запитів.
         let max_new = if complex { cfg.max_new_complex } else { cfg.max_new_simple };
-        let res = speculative_generate(
-            target, draft, &mut sess.ts, &mut sess.ds, last[0], max_new, cfg.spec_k, !complex, sp.eos, &mut tstats, &mut dstats,
-        );
+        let res = if spec_on {
+            let r = speculative_generate(
+                target, draft, &mut sess.ts, &mut sess.ds, last[0], max_new, cfg.spec_k, !complex, sp.eos, &mut tstats, &mut dstats,
+            );
+            // Адаптивність: якщо draft вгадує рідше ніж ~30%, він більше гальмує, ніж допомагає.
+            // Тоді до кінця сесії генеруємо без нього (стан draft далі не оновлюється).
+            sess.accept_ema = 0.6 * sess.accept_ema + 0.4 * r.acceptance_rate();
+            if sess.accept_ema < 0.3 {
+                sess.spec_on = false;
+            }
+            r
+        } else {
+            let tokens = greedy_generate(target, &mut sess.ts, last[0], max_new, !complex, sp.eos, &mut tstats);
+            SpecResult { verify_passes: tokens.len(), tokens, ..Default::default() }
+        };
         // Останній токен (зокрема <eos>) ще не поданий у стан: подамо його на початку наступної репліки.
         sess.pending = res.tokens.last().copied();
         let end = res.tokens.iter().position(|&t| t == sp.eos).unwrap_or(res.tokens.len());
@@ -392,6 +417,7 @@ impl Engine {
             recalled,
             memory_writes,
             stats: TurnStats {
+                speculative: spec_on,
                 generated_tokens: res.tokens.len(),
                 verify_passes: res.verify_passes,
                 draft_acceptance: res.acceptance_rate(),
@@ -413,6 +439,8 @@ impl Engine {
         let rep = sess.memory.consolidate();
         sess.ts = sess.target.new_state();
         sess.ds = sess.draft.new_state();
+        sess.accept_ema = 0.5;
+        sess.spec_on = true;
         sess.pending = None;
         sess.memory.save(&path)?;
         Ok(rep)

@@ -79,6 +79,7 @@ fn load_from(r: &Reader, cfg: Config) -> Result<Model> {
                 s.a_log = r.vec(&format!("{q}.a_log"), di * ds)?;
                 s.d_skip = r.vec(&format!("{q}.d_skip"), di)?;
                 s.out_proj = r.linear(&format!("{q}.out_proj"), di, d)?;
+                s.refresh();
             }
             Mixer::Attn(a) => {
                 let q = format!("{p}.attn");

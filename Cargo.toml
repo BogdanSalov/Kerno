@@ -45,7 +45,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
-half = "2"
+half = { version = "2", features = ["bytemuck"] }
+rayon = "1.12.0"
+memmap2 = "0.9.12"
+bytemuck = { version = "1.25.2", features = ["derive"] }
 
 [profile.release]
 opt-level = 3

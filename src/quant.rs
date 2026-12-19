@@ -1,17 +1,25 @@
 //! Лінійний шар із вибором точності ваг:
 //! f64 (double), f32 (float), f16 і bf16 (половинна точність), int8 і int4.
 //!
-//! Активації між шарами лишаються f32. Для f64 і множення, і накопичення суми
-//! йдуть у f64; для f16/bf16/int8/int4 ваги розпаковуються «на льоту» в f32,
-//! тож у пам'яті лежать лише 16-, 8- або 4-бітні значення (плюс масштаби для int).
+//! Активації між шарами лишаються f32. Ваги можуть лежати у власній пам'яті або
+//! у файлі, відображеному через mmap ([`Buf`]).
+//!
+//! Швидкість: ядра множення написані так, щоб LLVM векторизував їх у SIMD
+//! (AVX2/AVX-512/NEON — див. `.cargo/config.toml` з `target-cpu=native`), а великі
+//! матриці рахуються паралельно по рядках через rayon.
+//!
+//! Формат int4 (як Q4_0 у llama.cpp): групи по 32 ваги, на групу 16 байтів і масштаб f32;
+//! байт j групи містить вагу j у молодшому півбайті й вагу j+16 у старшому.
 
-use half::slice::HalfFloatSliceExt;
-use half::{bf16, f16};
-use ndarray::{Array1, Array2, ArrayView1};
+use half::f16;
+use rayon::prelude::*;
 
+use crate::buf::Buf;
 use crate::tensor::Rng;
 
 pub const GROUP: usize = 32;
+/// Від скількох множень-додавань рахувати рядки паралельно.
+const PAR_MIN_WORK: usize = 1 << 18;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Precision {
@@ -27,17 +35,19 @@ pub enum Precision {
     Int4,
 }
 
+/// Сховище ваг шару.
 #[derive(Clone)]
-enum Store {
-    F64(Array2<f64>),
-    Bf16(Vec<bf16>),
-    F16(Vec<f16>),
-    /// Повна точність: щільна матриця ndarray, множення через `Array2::dot`.
-    F32(Array2<f32>),
+pub enum Weights {
+    F64(Buf<f64>),
+    F32(Buf<f32>),
+    /// Сирі біти bfloat16.
+    Bf16(Buf<u16>),
+    /// Сирі біти IEEE f16.
+    F16(Buf<u16>),
     /// Симетрична int8, один масштаб на рядок.
-    Int8 { q: Vec<i8>, scale: Vec<f32> },
-    /// Симетрична int4 у діапазоні [-8, 7], по два значення в байті, масштаб на групу з 32 ваг.
-    Int4 { q: Vec<u8>, scale: Vec<f32> },
+    Int8 { q: Buf<i8>, scale: Buf<f32> },
+    /// Симетрична int4 у [-8, 7], 16 байтів і масштаб на групу з 32 ваг.
+    Int4 { q: Buf<u8>, scale: Buf<f32> },
 }
 
 /// y = W x, де W має форму [out_dim, in_dim] (row-major).
@@ -45,7 +55,113 @@ enum Store {
 pub struct Linear {
     pub in_dim: usize,
     pub out_dim: usize,
-    store: Store,
+    pub weights: Weights,
+}
+
+// ---------- ядра (LLVM векторизує 16 незалежних акумуляторів у SIMD) ----------
+
+#[inline(always)]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0f32; 16];
+    let mut ca = a.chunks_exact(16);
+    let mut cb = b.chunks_exact(16);
+    for (x, y) in (&mut ca).zip(&mut cb) {
+        for i in 0..16 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    let mut s: f32 = acc.iter().sum();
+    for (x, y) in ca.remainder().iter().zip(cb.remainder()) {
+        s += x * y;
+    }
+    s
+}
+
+#[inline(always)]
+fn dot_i8(q: &[i8], x: &[f32]) -> f32 {
+    let mut acc = [0f32; 16];
+    let mut cq = q.chunks_exact(16);
+    let mut cx = x.chunks_exact(16);
+    for (a, b) in (&mut cq).zip(&mut cx) {
+        for i in 0..16 {
+            acc[i] += a[i] as f32 * b[i];
+        }
+    }
+    let mut s: f32 = acc.iter().sum();
+    for (a, b) in cq.remainder().iter().zip(cx.remainder()) {
+        s += *a as f32 * b;
+    }
+    s
+}
+
+#[inline(always)]
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+#[inline(always)]
+fn dot_bf16(w: &[u16], x: &[f32]) -> f32 {
+    let mut acc = [0f32; 16];
+    let mut cw = w.chunks_exact(16);
+    let mut cx = x.chunks_exact(16);
+    for (a, b) in (&mut cw).zip(&mut cx) {
+        for i in 0..16 {
+            acc[i] += bf16_to_f32(a[i]) * b[i];
+        }
+    }
+    let mut s: f32 = acc.iter().sum();
+    for (a, b) in cw.remainder().iter().zip(cx.remainder()) {
+        s += bf16_to_f32(*a) * b;
+    }
+    s
+}
+
+#[inline(always)]
+fn dot_f16(w: &[u16], x: &[f32]) -> f32 {
+    let mut acc = [0f32; 16];
+    let mut cw = w.chunks_exact(16);
+    let mut cx = x.chunks_exact(16);
+    for (a, b) in (&mut cw).zip(&mut cx) {
+        for i in 0..16 {
+            acc[i] += f16::from_bits(a[i]).to_f32() * b[i];
+        }
+    }
+    let mut s: f32 = acc.iter().sum();
+    for (a, b) in cw.remainder().iter().zip(cx.remainder()) {
+        s += f16::from_bits(*a).to_f32() * b;
+    }
+    s
+}
+
+/// Один рядок int4: Σ_g scale_g · Σ_j (q_gj - 8) · x_gj
+#[inline(always)]
+fn dot_q4(q: &[u8], scale: &[f32], x: &[f32]) -> f32 {
+    let mut total = 0f32;
+    for (g, s) in scale.iter().enumerate() {
+        let bytes = &q[g * 16..g * 16 + 16];
+        let xs = &x[g * GROUP..];
+        if xs.len() >= GROUP {
+            let (lo_x, hi_x) = (&xs[..16], &xs[16..32]);
+            let mut acc = [0f32; 16];
+            for j in 0..16 {
+                let b = bytes[j];
+                acc[j] += ((b & 0x0F) as f32 - 8.0) * lo_x[j] + ((b >> 4) as f32 - 8.0) * hi_x[j];
+            }
+            total += s * acc.iter().sum::<f32>();
+        } else {
+            // Неповна остання група.
+            let mut acc = 0f32;
+            for (k, xv) in xs.iter().enumerate() {
+                let b = bytes[k % 16];
+                let nib = if k < 16 { b & 0x0F } else { b >> 4 };
+                acc += (nib as f32 - 8.0) * xv;
+            }
+            total += s * acc;
+        }
+    }
+    total
 }
 
 impl Linear {
@@ -56,17 +172,37 @@ impl Linear {
 
     pub fn from_weights(in_dim: usize, out_dim: usize, w: Vec<f32>) -> Self {
         assert_eq!(w.len(), in_dim * out_dim);
-        Linear { in_dim, out_dim, store: Store::F32(Array2::from_shape_vec((out_dim, in_dim), w).unwrap()) }
+        Linear { in_dim, out_dim, weights: Weights::F32(w.into()) }
+    }
+
+    /// Шар із готового сховища (наприклад, з mmap). Перевіряє розміри.
+    pub fn from_raw(in_dim: usize, out_dim: usize, weights: Weights) -> anyhow::Result<Self> {
+        let n = in_dim * out_dim;
+        let groups = n.div_ceil(GROUP);
+        let ok = match &weights {
+            Weights::F64(w) => w.len() == n,
+            Weights::F32(w) => w.len() == n,
+            Weights::Bf16(w) | Weights::F16(w) => w.len() == n,
+            Weights::Int8 { q, scale } => q.len() == n && scale.len() == out_dim,
+            Weights::Int4 { q, scale } => q.len() == groups * 16 && scale.len() == groups && in_dim % GROUP == 0,
+        };
+        anyhow::ensure!(ok, "розміри ваг не відповідають шару {out_dim}×{in_dim}");
+        Ok(Linear { in_dim, out_dim, weights })
+    }
+
+    /// Порожній шар-заглушка (заповнюється завантажувачем).
+    pub fn placeholder(in_dim: usize, out_dim: usize) -> Self {
+        Linear { in_dim, out_dim, weights: Weights::F32(Vec::new().into()) }
     }
 
     pub fn precision(&self) -> Precision {
-        match self.store {
-            Store::F64(_) => Precision::F64,
-            Store::F32(_) => Precision::F32,
-            Store::Bf16(_) => Precision::Bf16,
-            Store::F16(_) => Precision::F16,
-            Store::Int8 { .. } => Precision::Int8,
-            Store::Int4 { .. } => Precision::Int4,
+        match self.weights {
+            Weights::F64(_) => Precision::F64,
+            Weights::F32(_) => Precision::F32,
+            Weights::Bf16(_) => Precision::Bf16,
+            Weights::F16(_) => Precision::F16,
+            Weights::Int8 { .. } => Precision::Int8,
+            Weights::Int4 { .. } => Precision::Int4,
         }
     }
 
@@ -74,114 +210,117 @@ impl Linear {
         self.in_dim * self.out_dim
     }
 
-    /// Скільки байтів займають ваги в пам'яті.
+    /// Скільки байтів займають ваги (у RAM або у файлі mmap).
     pub fn bytes(&self) -> usize {
-        match &self.store {
-            Store::F64(w) => w.len() * 8,
-            Store::F32(w) => w.len() * 4,
-            Store::Bf16(w) => w.len() * 2,
-            Store::F16(w) => w.len() * 2,
-            Store::Int8 { q, scale } => q.len() + scale.len() * 4,
-            Store::Int4 { q, scale } => q.len() + scale.len() * 4,
+        match &self.weights {
+            Weights::F64(w) => w.len() * 8,
+            Weights::F32(w) => w.len() * 4,
+            Weights::Bf16(w) | Weights::F16(w) => w.len() * 2,
+            Weights::Int8 { q, scale } => q.len() + scale.len() * 4,
+            Weights::Int4 { q, scale } => q.len() + scale.len() * 4,
+        }
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        match &self.weights {
+            Weights::F64(w) => w.is_mapped(),
+            Weights::F32(w) => w.is_mapped(),
+            Weights::Bf16(w) | Weights::F16(w) => w.is_mapped(),
+            Weights::Int8 { q, .. } => q.is_mapped(),
+            Weights::Int4 { q, .. } => q.is_mapped(),
         }
     }
 
     /// Ваги у вигляді f32 (для деквантизації й тестів).
     pub fn weights_f32(&self) -> Vec<f32> {
         let n = self.params();
-        (0..n).map(|i| self.weight(i)).collect()
+        match &self.weights {
+            Weights::F32(w) => w.to_vec(),
+            _ => (0..n).map(|i| self.weight(i)).collect(),
+        }
     }
 
     /// Ваги у f64 без втрат, якщо шар уже зберігається у f64.
     pub fn weights_f64(&self) -> Vec<f64> {
-        match &self.store {
-            Store::F64(w) => w.iter().copied().collect(),
+        match &self.weights {
+            Weights::F64(w) => w.to_vec(),
             _ => self.weights_f32().into_iter().map(|v| v as f64).collect(),
         }
     }
 
     #[inline]
     fn weight(&self, idx: usize) -> f32 {
-        match &self.store {
-            Store::F64(w) => w[(idx / self.in_dim, idx % self.in_dim)] as f32,
-            Store::F32(w) => w[(idx / self.in_dim, idx % self.in_dim)],
-            Store::Bf16(w) => w[idx].to_f32(),
-            Store::F16(w) => w[idx].to_f32(),
-            Store::Int8 { q, scale } => q[idx] as f32 * scale[idx / self.in_dim],
-            Store::Int4 { q, scale } => {
-                let byte = q[idx / 2];
-                let nib = if idx % 2 == 0 { byte & 0x0F } else { byte >> 4 };
-                (nib as i32 - 8) as f32 * scale[idx / GROUP]
+        match &self.weights {
+            Weights::F64(w) => w[idx] as f32,
+            Weights::F32(w) => w[idx],
+            Weights::Bf16(w) => bf16_to_f32(w[idx]),
+            Weights::F16(w) => f16::from_bits(w[idx]).to_f32(),
+            Weights::Int8 { q, scale } => q[idx] as f32 * scale[idx / self.in_dim],
+            Weights::Int4 { q, scale } => {
+                let (g, k) = (idx / GROUP, idx % GROUP);
+                let b = q[g * 16 + k % 16];
+                let nib = if k < 16 { b & 0x0F } else { b >> 4 };
+                (nib as f32 - 8.0) * scale[g]
             }
+        }
+    }
+
+    /// Обчислює рядок r множення; `row` — функція одного рядка.
+    #[inline(always)]
+    fn rows(&self, row: impl Fn(usize) -> f32 + Sync + Send) -> Vec<f32> {
+        if self.params() >= PAR_MIN_WORK {
+            (0..self.out_dim).into_par_iter().with_min_len(8).map(row).collect()
+        } else {
+            (0..self.out_dim).map(row).collect()
         }
     }
 
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
         debug_assert_eq!(x.len(), self.in_dim);
-        let mut y = vec![0.0; self.out_dim];
-        match &self.store {
-            Store::F64(w) => {
-                let x64: Array1<f64> = x.iter().map(|&v| v as f64).collect();
-                return w.dot(&x64).iter().map(|&v| v as f32).collect();
+        let n = self.in_dim;
+        match &self.weights {
+            Weights::F64(w) => {
+                let x64: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+                self.rows(|r| w[r * n..(r + 1) * n].iter().zip(&x64).map(|(a, b)| a * b).sum::<f64>() as f32)
             }
-            Store::F32(w) => {
-                return w.dot(&ArrayView1::from(x)).to_vec();
-            }
-            Store::Bf16(w) => {
-                // Пакетна розпаковка рядка (half використовує SIMD, де він доступний).
-                let mut buf = vec![0f32; self.in_dim];
-                for (r, out) in y.iter_mut().enumerate() {
-                    w[r * self.in_dim..(r + 1) * self.in_dim].convert_to_f32_slice(&mut buf);
-                    *out = buf.iter().zip(x).map(|(a, b)| a * b).sum();
-                }
-            }
-            Store::F16(w) => {
-                // Пакетна розпаковка рядка (half використовує SIMD, де він доступний).
-                let mut buf = vec![0f32; self.in_dim];
-                for (r, out) in y.iter_mut().enumerate() {
-                    w[r * self.in_dim..(r + 1) * self.in_dim].convert_to_f32_slice(&mut buf);
-                    *out = buf.iter().zip(x).map(|(a, b)| a * b).sum();
-                }
-            }
-            Store::Int8 { q, scale } => {
-                for (r, out) in y.iter_mut().enumerate() {
-                    let row = &q[r * self.in_dim..(r + 1) * self.in_dim];
-                    let s: f32 = row.iter().zip(x).map(|(a, b)| *a as f32 * b).sum();
-                    *out = s * scale[r];
-                }
-            }
-            Store::Int4 { .. } => {
-                for (r, out) in y.iter_mut().enumerate() {
-                    let base = r * self.in_dim;
-                    *out = (0..self.in_dim).map(|c| self.weight(base + c) * x[c]).sum();
-                }
+            Weights::F32(w) => self.rows(|r| dot_f32(&w[r * n..(r + 1) * n], x)),
+            Weights::Bf16(w) => self.rows(|r| dot_bf16(&w[r * n..(r + 1) * n], x)),
+            Weights::F16(w) => self.rows(|r| dot_f16(&w[r * n..(r + 1) * n], x)),
+            Weights::Int8 { q, scale } => self.rows(|r| dot_i8(&q[r * n..(r + 1) * n], x) * scale[r]),
+            Weights::Int4 { q, scale } => {
+                let gpr = n / GROUP; // груп на рядок (in_dim кратний 32)
+                self.rows(|r| dot_q4(&q[r * gpr * 16..(r + 1) * gpr * 16], &scale[r * gpr..(r + 1) * gpr], x))
             }
         }
-        y
     }
 
     /// Додає до ваг поправку (наприклад, LoRA: scale · B·A). Лише для f32/f64 —
     /// адаптер вливається до квантизації.
     pub fn add_delta(&mut self, delta: &[f32]) -> anyhow::Result<()> {
         anyhow::ensure!(delta.len() == self.params(), "розмір поправки не збігається з шаром");
-        match &mut self.store {
-            Store::F32(w) => w.iter_mut().zip(delta).for_each(|(a, d)| *a += d),
-            Store::F64(w) => w.iter_mut().zip(delta).for_each(|(a, d)| *a += *d as f64),
+        match &mut self.weights {
+            Weights::F32(w) => w.make_mut().iter_mut().zip(delta).for_each(|(a, d)| *a += d),
+            Weights::F64(w) => w.make_mut().iter_mut().zip(delta).for_each(|(a, d)| *a += *d as f64),
             _ => anyhow::bail!("адаптер можна влити лише в f32/f64-ваги (до квантизації)"),
         }
         Ok(())
     }
 
-    /// Повертає квантизовану копію шару.
+    /// Повертає копію шару з іншою точністю.
     pub fn quantized(&self, p: Precision) -> Linear {
+        if p == self.precision() {
+            return self.clone();
+        }
+        if p == Precision::Int4 && self.in_dim % GROUP != 0 {
+            // int4 вимагає рядків, кратних групі; інакше лишаємо int8.
+            return self.quantized(Precision::Int8);
+        }
         let w = self.weights_f32();
-        let store = match p {
-            Precision::F64 => Store::F64(
-                Array2::from_shape_vec((self.out_dim, self.in_dim), self.weights_f64()).unwrap(),
-            ),
-            Precision::Bf16 => Store::Bf16(w.iter().map(|&v| bf16::from_f32(v)).collect()),
-            Precision::F16 => Store::F16(w.iter().map(|&v| f16::from_f32(v)).collect()),
-            Precision::F32 => Store::F32(Array2::from_shape_vec((self.out_dim, self.in_dim), w).unwrap()),
+        let weights = match p {
+            Precision::F64 => Weights::F64(self.weights_f64().into()),
+            Precision::F32 => Weights::F32(w.into()),
+            Precision::Bf16 => Weights::Bf16(w.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect::<Vec<_>>().into()),
+            Precision::F16 => Weights::F16(w.iter().map(|&v| f16::from_f32(v).to_bits()).collect::<Vec<_>>().into()),
             Precision::Int8 => {
                 let mut q = Vec::with_capacity(w.len());
                 let mut scale = Vec::with_capacity(self.out_dim);
@@ -191,24 +330,25 @@ impl Linear {
                     scale.push(s);
                     q.extend(row.iter().map(|v| (v / s).round().clamp(-127.0, 127.0) as i8));
                 }
-                Store::Int8 { q, scale }
+                Weights::Int8 { q: q.into(), scale: scale.into() }
             }
             Precision::Int4 => {
-                let mut scale = Vec::new();
-                let mut vals = Vec::with_capacity(w.len());
-                for g in w.chunks(GROUP) {
-                    let s = best_int4_scale(g);
+                let groups = w.len().div_ceil(GROUP);
+                let mut scale = Vec::with_capacity(groups);
+                let mut q = vec![0x88u8; groups * 16];
+                for (g, vals) in w.chunks(GROUP).enumerate() {
+                    let s = best_int4_scale(vals);
                     scale.push(s);
-                    vals.extend(g.iter().map(|v| ((v / s).round().clamp(-8.0, 7.0) as i32 + 8) as u8));
+                    for (k, v) in vals.iter().enumerate() {
+                        let nib = ((v / s).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                        let b = &mut q[g * 16 + k % 16];
+                        *b = if k < 16 { (*b & 0xF0) | nib } else { (*b & 0x0F) | (nib << 4) };
+                    }
                 }
-                let q = vals
-                    .chunks(2)
-                    .map(|p| p[0] | (p.get(1).copied().unwrap_or(8) << 4))
-                    .collect();
-                Store::Int4 { q, scale }
+                Weights::Int4 { q: q.into(), scale: scale.into() }
             }
         };
-        Linear { in_dim: self.in_dim, out_dim: self.out_dim, store }
+        Linear { in_dim: self.in_dim, out_dim: self.out_dim, weights }
     }
 }
 

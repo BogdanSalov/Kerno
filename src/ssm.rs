@@ -29,6 +29,8 @@ pub struct SsmLayer {
     pub b_proj: Linear,
     pub c_proj: Linear,
     pub a_log: Vec<f32>, // [d_inner, d_state]
+    /// Кеш A = -exp(a_log), щоб не рахувати exp на кожному кроці. Оновлюється [`SsmLayer::refresh`].
+    pub a: Vec<f32>,
     pub d_skip: Vec<f32>,
     pub out_proj: Linear,
 }
@@ -59,7 +61,7 @@ impl SsmLayer {
                 dt + (-(-dt).exp_m1()).ln() // обернений softplus
             })
             .collect();
-        SsmLayer {
+        let mut layer = SsmLayer {
             d_model,
             d_inner,
             d_state,
@@ -69,10 +71,18 @@ impl SsmLayer {
             dt_bias,
             b_proj: Linear::new(d_inner, d_state, rng),
             c_proj: Linear::new(d_inner, d_state, rng),
+            a: Vec::new(),
             a_log,
             d_skip: vec![1.0; d_inner],
             out_proj: Linear::new(d_inner, d_model, rng),
-        }
+        };
+        layer.refresh();
+        layer
+    }
+
+    /// Перераховує кеші після зміни параметрів (наприклад, після завантаження ваг).
+    pub fn refresh(&mut self) {
+        self.a = self.a_log.iter().map(|v| -v.exp()).collect();
     }
 
     pub fn new_state(&self) -> SsmState {
@@ -109,7 +119,7 @@ impl SsmLayer {
             let dt = softplus(dt_lin[i] + self.dt_bias[i]);
             let mut acc = 0.0;
             for n in 0..ds {
-                let a = -self.a_log[i * ds + n].exp();
+                let a = self.a[i * ds + n];
                 let h = &mut st.h[i * ds + n];
                 *h = (dt * a).exp() * *h + dt * b[n] * u[i];
                 acc += c[n] * *h;
