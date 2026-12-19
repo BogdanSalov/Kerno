@@ -124,16 +124,20 @@ struct Args {
     /// JSON-конфіг архітектури невченої моделі (див. configs/)
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Увімкнути вихід в інтернет (пошук через SearXNG і завантаження сторінок)
+    /// Увімкнути вихід в інтернет (пошук через SearXNG і завантаження сторінок);
+    /// те саме дає `[web] enabled = true` у kerno.toml
     #[arg(long)]
     web: bool,
-    /// Адреса інстансу SearXNG
-    #[arg(
-        long,
-        default_value = "http://127.0.0.1:8888",
-        env = "KERNO_SEARXNG_URL"
-    )]
-    searxng_url: String,
+    /// Адреса SearXNG (за замовчуванням http://127.0.0.1:8888 або [web] searxng_url)
+    #[arg(long, env = "KERNO_SEARXNG_URL")]
+    searxng_url: Option<String>,
+    /// Як запускати SearXNG разом із сервером: auto (Python venv, а якщо не вийде — Docker),
+    /// venv, docker, off (не запускати, SearXNG піднято окремо)
+    #[arg(long, value_enum, env = "KERNO_SEARXNG")]
+    searxng: Option<kerno::searxng::Mode>,
+    /// Робоча тека автозапуску SearXNG: venv, вихідний код, settings.yml, журнали
+    #[arg(long, default_value = "./data/searxng")]
+    searxng_dir: PathBuf,
     /// Скільки результатів пошуку брати
     #[arg(long, default_value_t = 5)]
     web_results: usize,
@@ -143,9 +147,9 @@ struct Args {
     /// Тайм-аут запитів в інтернет, секунд
     #[arg(long, default_value_t = 10)]
     web_timeout: u64,
-    /// Мова пошуку (uk, en, all)
-    #[arg(long, default_value = "uk")]
-    web_language: String,
+    /// Мова пошуку (uk, en, all); за замовчуванням uk або [web] language
+    #[arg(long)]
+    web_language: Option<String>,
     /// Двигуни SearXNG через кому, наприклад google,wikipedia (порожньо — як в інстансі)
     #[arg(long, default_value = "")]
     web_engines: String,
@@ -651,18 +655,44 @@ async fn main() -> anyhow::Result<()> {
         ),
         _ => None,
     };
-    let web = args.web.then(|| kerno::web::WebConfig {
-        searxng_url: args.searxng_url.clone(),
+    let settings = if args.settings.is_file() {
+        let s = kerno::models::Settings::load(&args.settings)?;
+        tracing::info!("налаштування: {} (тека моделей: {})", args.settings.display(), s.models_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "не задано".into()));
+        s
+    } else {
+        kerno::models::Settings::default()
+    };
+    let searxng_url = args
+        .searxng_url
+        .clone()
+        .or_else(|| settings.web.searxng_url.clone())
+        .unwrap_or_else(|| kerno::web::WebConfig::default().searxng_url);
+    let web_language = args
+        .web_language
+        .clone()
+        .or_else(|| settings.web.language.clone())
+        .unwrap_or_else(|| kerno::web::WebConfig::default().language);
+    let web = (args.web || settings.web.enabled).then(|| kerno::web::WebConfig {
+        searxng_url: searxng_url.clone(),
         max_results: args.web_results,
         fetch_pages: args.web_pages,
         timeout: std::time::Duration::from_secs(args.web_timeout),
         allow_private: args.web_allow_private,
-        language: args.web_language.clone(),
+        language: web_language.clone(),
         engines: args.web_engines.clone(),
     });
-    if let Some(w) = &web {
+    // SearXNG піднімається у фоні й зупиняється разом із сервером (handle живе до кінця main).
+    let mut searxng = web.as_ref().map(|w| {
         tracing::info!("інтернет увімкнено: SearXNG {}", w.searxng_url);
-    }
+        let defaults = kerno::searxng::Options::default();
+        kerno::searxng::start(kerno::searxng::Options {
+            mode: args.searxng.or(settings.web.searxng).unwrap_or_default(),
+            url: w.searxng_url.clone(),
+            dir: args.searxng_dir.clone(),
+            engines: settings.web.engines.clone().unwrap_or(defaults.engines.clone()),
+            ..defaults
+        })
+    });
     // --checkpoint з теки HF-моделі теж працює: розпізнаємо її за полем architectures.
     let mut checkpoint = args.checkpoint.clone();
     let hf_dir = args.hf_model.clone().or_else(|| {
@@ -687,13 +717,6 @@ async fn main() -> anyhow::Result<()> {
         max_new: args.hf_max_new,
     };
     let hf = hf_dir.map(|dir| kerno::pipeline::HfOptions { dir, ..hf_template.clone() });
-    let settings = if args.settings.is_file() {
-        let s = kerno::models::Settings::load(&args.settings)?;
-        tracing::info!("налаштування: {} (тека моделей: {})", args.settings.display(), s.models_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "не задано".into()));
-        s
-    } else {
-        kerno::models::Settings::default()
-    };
     let base_cfg = EngineConfig {
         hf,
         web,
@@ -856,9 +879,33 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("сервер слухає http://{addr}  (чат: відкрийте цю адресу в браузері)");
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
+    if let Some(h) = searxng.as_mut() {
+        tracing::info!("зупиняю SearXNG…");
+        h.stop();
+    }
     Ok(())
+}
+
+/// Ctrl+C або SIGTERM (systemd, kill): сервер завершується акуратно й зупиняє SearXNG.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = term => {},
+    }
 }

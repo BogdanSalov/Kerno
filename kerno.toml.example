@@ -16,3 +16,13 @@ models_dir = "models"
 # Теки, всередині яких чат у kerno-gui може вибрати свій workspace для агента.
 # Без цього рядка будь-яку теку можна вибрати лише тоді, коли сервер слухає localhost.
 # workspace_roots = ["~/code"]
+
+# Інтернет-пошук. Сервер сам запускає SearXNG (метапошук: Google, Bing, DuckDuckGo, Вікіпедія)
+# і зупиняє його на виході. При першому запуску SearXNG ставиться в Python venv у data/searxng/
+# (потрібні python3 і python3-venv, 1–3 хвилини); якщо не вийде — пробується Docker.
+[web]
+enabled = true                 # те саме, що --web
+searxng = "auto"               # auto | venv | docker | off (off — SearXNG запущено окремо)
+searxng_url = "http://127.0.0.1:8888"
+engines = ["google", "bing", "duckduckgo", "wikipedia"]
+language = "uk"

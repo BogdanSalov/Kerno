@@ -33,6 +33,22 @@ pub struct Settings {
     /// Теки, всередині яких чат може вибрати свій workspace для агента.
     /// Порожньо — будь-яка тека, але лише коли сервер слухає localhost.
     pub workspace_roots: Vec<PathBuf>,
+    /// Розділ `[web]`: інтернет-пошук і автозапуск SearXNG.
+    pub web: WebSettings,
+}
+
+/// `[web]` у `kerno.toml`. Параметри командного рядка мають пріоритет.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WebSettings {
+    /// Те саме, що `--web`.
+    pub enabled: bool,
+    /// Як запускати SearXNG: auto (venv, потім Docker), venv, docker, off.
+    pub searxng: Option<crate::searxng::Mode>,
+    pub searxng_url: Option<String>,
+    /// Рушії для згенерованого settings.yml SearXNG.
+    pub engines: Option<Vec<String>>,
+    pub language: Option<String>,
 }
 
 impl Settings {
