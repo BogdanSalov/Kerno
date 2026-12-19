@@ -75,6 +75,7 @@ fn main() -> anyhow::Result<()> {
         checkpoint: None,
         draft_checkpoint: None,
         model_config: None,
+        hf: None,
         web: None,
         sessions_dir: tmp.join("sessions"),
         adapters_dir: tmp.join("adapters"),

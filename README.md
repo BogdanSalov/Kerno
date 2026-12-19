@@ -87,6 +87,7 @@ curl -s localhost:8080/api/chat -H 'content-type: application/json' \
 | `src/router.rs` | Роутер складності: складні запити вмикають режим міркування й вимикають early exit |
 | `src/quant.rs` | Точність ваг: f64, f32, bf16, f16 (крейт `half`), int8 по рядках, int4 по групах із 32 з підбором порогу відсікання, тернарні {-1,0,+1} по 2 біти; SIMD-дружні ядра + `rayon` |
 | `src/buf.rs`, `src/checkpoint.rs` | Ваги через mmap (`memmap2` + `bytemuck`) із safetensors, збереження квантизованих чекпойнтів |
+| `src/hf.rs` | Transformer-ядро для готових моделей з Hugging Face: BitNet b1.58, Falcon3-1.58bit, Llama; шаблон чату, семплінг |
 | `src/web.rs` | Пошук через SearXNG (`reqwest`), завантаження сторінок, HTML → текст (`scraper`), захист від SSRF |
 | `src/sessions.rs`, `src/adapters.rs` | Журнали сесій, фільтр якості, версії LoRA-адаптерів і відкат |
 | `src/train/` | Навчання на `candle`: BPE, претрейн, дистиляція, SFT, LoRA, тернарний STE |
@@ -94,7 +95,7 @@ curl -s localhost:8080/api/chat -H 'content-type: application/json' \
 | `src/main.rs`, `static/index.html` | Сервер axum/tokio, CLI clap, веб-чат |
 
 Бібліотеки: `half` (f16/bf16), `rayon`, `memmap2`, `bytemuck`, `safetensors`, `tokenizers`, `candle` (навчання),
-`reqwest`, `scraper`, `url`, `rand`/`rand_distr`, `serde`/`serde_json`, `axum`, `tokio`, `tower-http`, `clap`, `tracing`, `anyhow`.
+`reqwest`, `scraper`, `url`, `minijinja`, `rand`/`rand_distr`, `serde`/`serde_json`, `axum`, `tokio`, `tower-http`, `clap`, `tracing`, `anyhow`.
 
 ## Варіанти точності
 
@@ -159,8 +160,53 @@ cargo run --release -- --config configs/base.json           # архітекту
 а градієнти проходять крізь квантизацію через straight-through estimator (STE). Тест `tests/parity.rs`
 перевіряє, що candle і сервер дають однакові логіти й для цього режиму.
 
-Завантаження готових моделей BitNet з Hugging Face (bitnet-b1.58-2B-4T, Falcon3-1.58bit) поки не
-підтримується: це Transformer з іншою архітектурою, для нього потрібне окреме ядро.
+## Готові моделі з Hugging Face (BitNet b1.58, Falcon3-1.58bit, Llama)
+
+Поруч із гібридом є Transformer-ядро (`src/hf.rs`), яке запускає готові навчені моделі:
+
+| Модель | Архітектура | Що особливого |
+|---|---|---|
+| `microsoft/bitnet-b1.58-2B-4T` | `BitNetForCausalLM` | тернарні ваги, ReLU², sub-norm перед `o_proj` і `down_proj` |
+| `tiiuae/Falcon3-1B/3B/7B/10B-Instruct-1.58bit` | `LlamaForCausalLM` + `quant_method: bitnet` | тернарні ваги, SiLU |
+| будь-яка Llama-подібна модель у bf16/f16/f32 | `LlamaForCausalLM` | без квантизації (звичайний RoPE, без rope_scaling) |
+
+```bash
+pip install -U huggingface_hub
+hf download microsoft/bitnet-b1.58-2B-4T --local-dir models/bitnet-2b   # ~1.2 ГБ
+cargo run --release -- --hf-model models/bitnet-2b --system "Ти корисний помічник."
+```
+
+Сервер, чат, пам'ять, SearXNG і журнал оцінок працюють так само. Факти з пам'яті та знайдені в
+інтернеті уривки додаються текстом до запиту (у Transformer немає cross-attention на memory tokens).
+K/V попередніх реплік беруться з кешу, тож модель перераховує лише нове повідомлення.
+LoRA-донавчання, speculative decoding і early exit у цьому режимі вимкнені: вони є лише в гібриді.
+
+Як і в `transformers`, ваги шарів тернарні {-1, 0, +1} з одним масштабом на тензор, а активації перед
+кожним лінійним шаром квантизуються до int8 на токен. Тому множення цілочисельне: AVX2-ядро
+розпаковує 2-бітові коди зсувом і маскою та обробляє 32 ваги за інструкцію (без AVX2 працює
+скалярне ядро). Упаковані ваги один раз перепаковуються при завантаженні (~0.5 ГБ для 2B),
+а ембедінги й `lm_head` читаються прямо з файлу через mmap.
+
+| Параметр | За замовчуванням | Що робить |
+|---|---|---|
+| `--hf-model DIR` | | тека з `config.json`, `*.safetensors`, `tokenizer.json` (або `KERNO_HF_MODEL`; `--checkpoint` з HF-текою теж працює) |
+| `--system "…"` | немає | системний промпт |
+| `--temperature`, `--top-p`, `--top-k` | 0.6, 0.9, 40 | семплінг (`--temperature 0` — жадібно) |
+| `--repetition-penalty` | 1.1 | штраф за повтори останніх 64 токенів |
+| `--hf-max-new` | 512 | максимум токенів у відповіді |
+| `--hf-scale auto\|multiply\|divide` | auto | як читати `weight_scale` (у `transformers` BitLinear ділить на нього, AutoBitLinear множить) |
+
+Шаблон чату береться з `tokenizer_config.json` і рендериться `minijinja`, як `apply_chat_template`.
+
+Швидкість на модельному чекпойнті розміру bitnet-b1.58-2B (2.2B параметрів, випадкові ваги того ж
+формату; `cargo run --release --example hf_bench -- models/bitnet-2b`), 4 ядра Xeon з AVX2:
+генерація 11–12 токенів/с (80–90 мс/токен), prefill 40–50 токенів/с. Генерація впирається в пропускну
+здатність пам'яті: 0.5 ГБ ваг на кожен токен. На десктопі з DDR5 вона буде вищою.
+
+Правильність перевіряє `tests/hf.rs`: крихітні чекпойнти у форматі HF (BitNet, Llama + bitnet як у
+Falcon3, звичайна Llama) порівнюються з еталоном на numpy, написаним рядок у рядок за кодом
+`transformers` (`scripts/make_hf_fixture.py`). Розбіжність логітів ~1e-6. На справжніх вагах з
+Hugging Face я модель не запускав: із середовища розробки huggingface.co недоступний.
 
 ## Доступ до інтернету (SearXNG)
 

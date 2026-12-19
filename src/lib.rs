@@ -17,6 +17,7 @@ pub mod adapters;
 pub mod attention;
 pub mod buf;
 pub mod checkpoint;
+pub mod hf;
 pub mod memory;
 pub mod model;
 pub mod moe;
@@ -28,6 +29,6 @@ pub mod speculative;
 pub mod ssm;
 pub mod tensor;
 pub mod tokenizer;
-pub mod web;
 #[cfg(feature = "train")]
 pub mod train;
+pub mod web;

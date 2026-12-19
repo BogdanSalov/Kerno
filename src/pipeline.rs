@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::adapters::{AdapterMeta, AdapterStore};
 use crate::checkpoint;
+use crate::hf::{sample, HfModel, HfState, HfTokenizer, Sampling, ScaleMode};
 use crate::memory::{
     embed_text, extract_facts, ConsolidationReport, Fact, MemoryStore, Recalled, WriteOutcome,
 };
@@ -19,6 +20,7 @@ use crate::quant::Precision;
 use crate::router::{route, Complexity, Route};
 use crate::sessions::{now_ms, SessionLog, Turn};
 use crate::speculative::{greedy_generate, speculative_generate, SpecResult};
+use crate::tensor::Rng;
 use crate::tokenizer::Tokenizer;
 use crate::web::{find_urls, WebClient, WebConfig, WebResult};
 
@@ -55,6 +57,45 @@ pub struct EngineConfig {
     pub sessions_dir: PathBuf,
     /// LoRA-адаптери користувачів.
     pub adapters_dir: PathBuf,
+    /// Готова модель з Hugging Face (BitNet b1.58, Falcon3-1.58bit, Llama) замість гібрида.
+    pub hf: Option<HfOptions>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HfOptions {
+    pub dir: PathBuf,
+    pub scale: ScaleMode,
+    pub sampling: Sampling,
+    /// Системний промпт (None — без нього).
+    pub system: Option<String>,
+    /// Максимум нових токенів у відповіді.
+    pub max_new: usize,
+}
+
+/// Завантажена HF-модель з токенізатором.
+pub struct HfBundle {
+    pub model: HfModel,
+    pub tok: HfTokenizer,
+    pub opts: HfOptions,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HfInfo {
+    pub dir: String,
+    pub config: crate::hf::HfConfig,
+    pub total_params: usize,
+    pub weight_bytes: usize,
+    pub scale_mode: ScaleMode,
+    pub sampling: Sampling,
+    pub chat_template: bool,
+}
+
+struct HfSession {
+    state: HfState,
+    /// Діалог: (роль, текст). Контекст пам'яті й пошуку додається лише до поточного запиту,
+    /// тож префікс попередніх реплік не змінюється, і його K/V беруться з кешу.
+    history: Vec<(String, String)>,
+    rng: Rng,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -108,6 +149,7 @@ struct UserSession {
     ds: State,
     /// Останній згенерований токен, який ще не поданий у стан.
     pending: Option<u32>,
+    hf: Option<HfSession>,
 }
 
 pub struct Engine {
@@ -123,6 +165,7 @@ pub struct Engine {
     web: Option<Arc<WebClient>>,
     pub tokenizer: Arc<Tokenizer>,
     pub trained: bool,
+    pub hf: Option<Arc<HfBundle>>,
     users: HashMap<String, UserSession>,
 }
 
@@ -142,6 +185,8 @@ pub struct ModelInfo {
     pub draft_weight_bytes: usize,
     /// (контекст, байти стану гібрида, байти KV-кешу чистого Transformer)
     pub state_vs_transformer: Vec<(usize, usize, usize)>,
+    /// Якщо працює готова модель з Hugging Face — її параметри.
+    pub hf: Option<HfInfo>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -164,7 +209,32 @@ pub fn sanitize_user(id: &str) -> String {
 }
 
 impl Engine {
-    pub fn new(cfg: EngineConfig) -> anyhow::Result<Self> {
+    pub fn new(mut cfg: EngineConfig) -> anyhow::Result<Self> {
+        let hf = match &cfg.hf {
+            Some(o) => {
+                let t0 = Instant::now();
+                let model = HfModel::load(&o.dir, o.scale)?;
+                let tok = HfTokenizer::load(&o.dir, &model.cfg)?;
+                tracing::info!(
+                    "HF-модель {} ({}, {:.2}B параметрів, ваги {:.0} МБ) завантажена за {:.1} с",
+                    o.dir.display(),
+                    model.cfg.architecture,
+                    model.total_params() as f64 / 1e9,
+                    model.weight_bytes() as f64 / 1e6,
+                    t0.elapsed().as_secs_f32()
+                );
+                // Гібрид у цьому режимі не відповідає: беремо найменший пресет, щоб не займати пам'ять.
+                cfg.checkpoint = None;
+                cfg.draft_checkpoint = None;
+                cfg.model_config = Config::preset("tiny", crate::tokenizer::VOCAB, MEM_DIM);
+                Some(Arc::new(HfBundle {
+                    model,
+                    tok,
+                    opts: o.clone(),
+                }))
+            }
+            None => None,
+        };
         let (base, target, tokenizer) = match &cfg.checkpoint {
             Some(dir) => {
                 // Ваги відображаються з файлу (mmap); квантизована копія будується пошарово.
@@ -222,7 +292,12 @@ impl Engine {
                 d
             }
         };
-        let web = cfg.web.clone().map(WebClient::new).transpose()?.map(Arc::new);
+        let web = cfg
+            .web
+            .clone()
+            .map(WebClient::new)
+            .transpose()?
+            .map(Arc::new);
         Ok(Engine {
             web,
             sessions: SessionLog {
@@ -232,7 +307,8 @@ impl Engine {
                 root: cfg.adapters_dir.clone(),
             },
             base_f32: base.map(Arc::new),
-            trained: cfg.checkpoint.is_some(),
+            trained: cfg.checkpoint.is_some() || hf.is_some(),
+            hf,
             cfg,
             target: Arc::new(target),
             draft: Arc::new(draft),
@@ -269,6 +345,15 @@ impl Engine {
                     (c, h, t)
                 })
                 .collect(),
+            hf: self.hf.as_ref().map(|h| HfInfo {
+                dir: h.opts.dir.display().to_string(),
+                config: h.model.cfg.clone(),
+                total_params: h.model.total_params(),
+                weight_bytes: h.model.weight_bytes(),
+                scale_mode: h.model.scale_mode,
+                sampling: h.opts.sampling.clone(),
+                chat_template: h.tok.has_template(),
+            }),
         }
     }
 
@@ -318,6 +403,7 @@ impl Engine {
                 accept_ema: 0.5,
                 spec_on: true,
                 pending: None,
+                hf: None,
             };
             self.users.insert(user.to_string(), s);
         }
@@ -374,6 +460,9 @@ impl Engine {
     }
 
     pub fn chat(&mut self, user_id: &str, message: &str) -> anyhow::Result<ChatReply> {
+        if let Some(hf) = self.hf.clone() {
+            return self.chat_hf(&hf, user_id, message);
+        }
         let user = sanitize_user(user_id);
         let started = Instant::now();
         let cfg = self.cfg.clone();
@@ -402,7 +491,11 @@ impl Engine {
         let urls = find_urls(message);
         let web_result = match &web {
             Some(w) if r.needs_web || !urls.is_empty() => {
-                let query: String = message.split_whitespace().filter(|t| !t.contains("://")).collect::<Vec<_>>().join(" ");
+                let query: String = message
+                    .split_whitespace()
+                    .filter(|t| !t.contains("://"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let wr = w.research(&query, &urls, 4);
                 mem_texts.extend(wr.passages.iter().map(|p| p.text.clone()));
                 Some(wr)
@@ -551,6 +644,181 @@ impl Engine {
         })
     }
 
+    /// Репліка готової HF-моделі. Пам'ять і результати пошуку йдуть у текст запиту
+    /// (у Transformer немає cross-attention на memory tokens), а K/V спільного префікса
+    /// діалогу беруться з кешу попередньої репліки.
+    fn chat_hf(
+        &mut self,
+        hf: &HfBundle,
+        user_id: &str,
+        message: &str,
+    ) -> anyhow::Result<ChatReply> {
+        let user = sanitize_user(user_id);
+        let started = Instant::now();
+        let cfg = self.cfg.clone();
+        let path = self.memory_path(&user);
+        let log = self.sessions.clone();
+        let web = self.web.clone();
+        let seed = cfg.seed
+            ^ user
+                .bytes()
+                .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
+        let sess = self.session(&user);
+
+        let r = route(message);
+        let complex = r.complexity == Complexity::Complex;
+        let recalled = sess.memory.retrieve(message, cfg.recall_k);
+        let mut mem_texts: Vec<String> = recalled.iter().map(|f| f.text.clone()).collect();
+        let urls = find_urls(message);
+        let web_result = match &web {
+            Some(w) if r.needs_web || !urls.is_empty() => {
+                let query: String = message
+                    .split_whitespace()
+                    .filter(|t| !t.contains("://"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(w.research(&query, &urls, 4))
+            }
+            _ => None,
+        };
+        let mut context = String::new();
+        if !recalled.is_empty() {
+            context.push_str("Що відомо про користувача:\n");
+            for f in &recalled {
+                context.push_str(&format!("- {}\n", f.text));
+            }
+        }
+        if let Some(wr) = &web_result {
+            if !wr.passages.is_empty() {
+                context
+                    .push_str("Результати пошуку в інтернеті (посилайся на джерела за номером):\n");
+                for (n, p) in wr.passages.iter().enumerate() {
+                    context.push_str(&format!("[{}] {}\n{}\n", n + 1, p.url, p.text));
+                    mem_texts.push(p.text.clone());
+                }
+            }
+        }
+        let user_turn = if context.is_empty() {
+            message.to_string()
+        } else {
+            format!("{context}\nЗапит: {message}")
+        };
+
+        let hs = sess.hf.get_or_insert_with(|| HfSession {
+            state: hf.model.new_state(),
+            history: vec![],
+            rng: Rng::new(seed),
+        });
+        let max_new = hf.opts.max_new;
+        let max_ctx = hf.model.cfg.max_ctx;
+        // Якщо діалог не влазить у контекст, відкидаємо найстаріші пари реплік.
+        let mut skip = 0;
+        let ids = loop {
+            let mut msgs = Vec::new();
+            if let Some(sys) = &hf.opts.system {
+                msgs.push(("system".to_string(), sys.clone()));
+            }
+            msgs.extend(hs.history[skip..].iter().cloned());
+            msgs.push(("user".to_string(), user_turn.clone()));
+            let mut ids = hf.tok.encode(&hf.tok.render(&msgs)?)?;
+            if ids.len() + max_new <= max_ctx || skip >= hs.history.len() {
+                let keep = max_ctx.saturating_sub(max_new).max(1);
+                if ids.len() > keep {
+                    ids.drain(..ids.len() - keep);
+                }
+                break ids;
+            }
+            skip += 2;
+        };
+        hs.history.drain(..skip.min(hs.history.len()));
+        let lcp = hs
+            .state
+            .tokens
+            .iter()
+            .zip(&ids)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(ids.len() - 1);
+        let kv_dim = hf.model.kv_dim();
+        hs.state.truncate(lcp, kv_dim);
+        let t_prefill = Instant::now();
+        let mut logits = hf.model.feed(&mut hs.state, &ids[lcp..]);
+        let prefill_ms = t_prefill.elapsed().as_millis();
+        let t_gen = Instant::now();
+        let mut out = Vec::new();
+        for _ in 0..max_new {
+            let tail = hs.state.tokens.len().saturating_sub(64);
+            let t = sample(
+                &mut logits,
+                &hs.state.tokens[tail..],
+                &hf.opts.sampling,
+                &mut hs.rng,
+            );
+            if hf.tok.stop.contains(&t) || hs.state.pos() >= max_ctx {
+                break;
+            }
+            out.push(t);
+            logits = hf.model.feed(&mut hs.state, &[t]);
+        }
+        let gen_s = t_gen.elapsed().as_secs_f32();
+        tracing::info!(
+            "HF: контекст {} (з кешу {lcp}), prefill {} ток. за {prefill_ms} мс, генерація {} ток. ({:.1} ток/с)",
+            hs.state.pos(),
+            ids.len() - lcp,
+            out.len(),
+            out.len() as f32 / gen_s.max(1e-3)
+        );
+        let reply = hf.tok.decode(&out).trim().to_string();
+        hs.history.push(("user".into(), user_turn));
+        hs.history.push(("assistant".into(), reply.clone()));
+        let (state_bytes, context_tokens) = (hs.state.bytes(), hs.state.pos());
+
+        let memory_writes = extract_facts(message)
+            .into_iter()
+            .map(|(k, t, multi)| MemoryWrite {
+                outcome: sess.memory.write(&k, &t, multi),
+                fact: t,
+            })
+            .collect();
+        sess.memory.save(&path)?;
+        let ts_ms = now_ms();
+        let turn_id = format!("{ts_ms}-{context_tokens}");
+        log.append(
+            &user,
+            &Turn {
+                id: turn_id.clone(),
+                ts: ts_ms,
+                user: message.to_string(),
+                assistant: reply.clone(),
+                memory: mem_texts,
+                rating: None,
+                correction: None,
+            },
+        )?;
+        Ok(ChatReply {
+            turn_id,
+            adapter: None,
+            reply,
+            route: r,
+            reasoning_mode: complex,
+            recalled,
+            memory_writes,
+            web: web_result,
+            stats: TurnStats {
+                speculative: false,
+                generated_tokens: out.len(),
+                verify_passes: out.len(),
+                draft_acceptance: 0.0,
+                tokens_per_target_pass: 1.0,
+                early_exits: 0,
+                experts_used: vec![],
+                state_bytes,
+                context_tokens,
+                millis: started.elapsed().as_millis(),
+            },
+        })
+    }
+
     /// Кінець сесії: «сон» пам'яті й скидання робочої пам'яті (стану).
     pub fn end_session(&mut self, user_id: &str) -> anyhow::Result<ConsolidationReport> {
         let user = sanitize_user(user_id);
@@ -562,6 +830,7 @@ impl Engine {
         sess.accept_ema = 0.5;
         sess.spec_on = true;
         sess.pending = None;
+        sess.hf = None;
         sess.memory.save(&path)?;
         Ok(rep)
     }

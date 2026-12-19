@@ -93,8 +93,20 @@ pub struct WebClient {
 
 fn is_private(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.octets()[0] == 100 && (v.octets()[1] & 0xC0) == 64,
-        IpAddr::V6(v) => v.is_loopback() || v.is_unspecified() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+        IpAddr::V4(v) => {
+            v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.octets()[0] == 100 && (v.octets()[1] & 0xC0) == 64
+        }
+        IpAddr::V6(v) => {
+            v.is_loopback()
+                || v.is_unspecified()
+                || (v.segments()[0] & 0xfe00) == 0xfc00
+                || (v.segments()[0] & 0xffc0) == 0xfe80
+        }
     }
 }
 
@@ -107,12 +119,18 @@ pub fn html_to_text(html: &str) -> (String, String) {
         .map(|t| t.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
     let body_sel = Selector::parse("article, main, body").unwrap();
-    let skip = ["script", "style", "noscript", "nav", "header", "footer", "aside", "form", "svg"];
+    let skip = [
+        "script", "style", "noscript", "nav", "header", "footer", "aside", "form", "svg",
+    ];
     let mut out = String::new();
     if let Some(root) = doc.select(&body_sel).next() {
         for node in root.descendants() {
             if let Some(t) = node.value().as_text() {
-                let hidden = node.ancestors().any(|a| a.value().as_element().is_some_and(|e| skip.contains(&e.name())));
+                let hidden = node.ancestors().any(|a| {
+                    a.value()
+                        .as_element()
+                        .is_some_and(|e| skip.contains(&e.name()))
+                });
                 if !hidden {
                     let t = t.trim();
                     if !t.is_empty() {
@@ -172,17 +190,30 @@ impl WebClient {
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
-        let mut url = Url::parse(&self.cfg.searxng_url).context("неправильна адреса SearXNG")?.join("search")?;
-        url.query_pairs_mut().append_pair("q", query).append_pair("format", "json").append_pair("language", &self.cfg.language);
+        let mut url = Url::parse(&self.cfg.searxng_url)
+            .context("неправильна адреса SearXNG")?
+            .join("search")?;
+        url.query_pairs_mut()
+            .append_pair("q", query)
+            .append_pair("format", "json")
+            .append_pair("language", &self.cfg.language);
         if !self.cfg.engines.is_empty() {
-            url.query_pairs_mut().append_pair("engines", &self.cfg.engines);
+            url.query_pairs_mut()
+                .append_pair("engines", &self.cfg.engines);
         }
         let resp = self.http.get(url).send().context("SearXNG недоступний")?;
         if resp.status() == reqwest::StatusCode::FORBIDDEN {
             bail!("SearXNG відповів 403: увімкніть формат json у settings.yml (search.formats: [html, json])");
         }
-        let r: SearxResponse = resp.error_for_status()?.json().context("SearXNG повернув не JSON")?;
-        let mut hits: Vec<SearchHit> = r.results.into_iter().filter(|h| h.url.starts_with("http")).collect();
+        let r: SearxResponse = resp
+            .error_for_status()?
+            .json()
+            .context("SearXNG повернув не JSON")?;
+        let mut hits: Vec<SearchHit> = r
+            .results
+            .into_iter()
+            .filter(|h| h.url.starts_with("http"))
+            .collect();
         hits.truncate(self.cfg.max_results);
         Ok(hits)
     }
@@ -208,23 +239,48 @@ impl WebClient {
     pub fn fetch(&self, raw: &str) -> Result<(String, String)> {
         let url = self.check_url(raw)?;
         let resp = self.http.get(url).send()?.error_for_status()?;
-        let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
-        if !(ctype.is_empty() || ctype.contains("html") || ctype.contains("text") || ctype.contains("json") || ctype.contains("xml")) {
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        if !(ctype.is_empty()
+            || ctype.contains("html")
+            || ctype.contains("text")
+            || ctype.contains("json")
+            || ctype.contains("xml"))
+        {
             bail!("непідтримуваний тип вмісту {ctype}");
         }
         let mut body = String::new();
-        resp.take(MAX_PAGE_BYTES).read_to_string(&mut body).or_else(|_| Ok::<usize, std::io::Error>(0))?;
-        Ok(if ctype.contains("html") || body.trim_start().starts_with('<') { html_to_text(&body) } else { (String::new(), body) })
+        resp.take(MAX_PAGE_BYTES)
+            .read_to_string(&mut body)
+            .or_else(|_| Ok::<usize, std::io::Error>(0))?;
+        Ok(
+            if ctype.contains("html") || body.trim_start().starts_with('<') {
+                html_to_text(&body)
+            } else {
+                (String::new(), body)
+            },
+        )
     }
 
     /// Пошук + завантаження сторінок + відбір найрелевантніших уривків.
     pub fn research(&self, query: &str, extra_urls: &[String], top_passages: usize) -> WebResult {
-        let mut res = WebResult { query: query.to_string(), ..Default::default() };
+        let mut res = WebResult {
+            query: query.to_string(),
+            ..Default::default()
+        };
         let mut docs: Vec<(String, String)> = Vec::new(); // (url, текст)
         for u in extra_urls {
             match self.fetch(u) {
                 Ok((title, text)) => {
-                    res.hits.push(SearchHit { title: if title.is_empty() { u.clone() } else { title }, url: u.clone(), snippet: text.chars().take(200).collect() });
+                    res.hits.push(SearchHit {
+                        title: if title.is_empty() { u.clone() } else { title },
+                        url: u.clone(),
+                        snippet: text.chars().take(200).collect(),
+                    });
                     docs.push((u.clone(), text));
                 }
                 Err(e) => res.errors.push(format!("{u}: {e:#}")),
@@ -252,7 +308,11 @@ impl WebClient {
         let q = embed_text(query, 256);
         let mut passages: Vec<Passage> = docs
             .iter()
-            .flat_map(|(url, text)| chunk_text(text, 400).into_iter().map(move |c| (url.clone(), c)))
+            .flat_map(|(url, text)| {
+                chunk_text(text, 400)
+                    .into_iter()
+                    .map(move |c| (url.clone(), c))
+            })
             .filter(|(_, c)| c.chars().count() > 40)
             .map(|(url, text)| {
                 let score = cosine(&q, &embed_text(&text, 256));
@@ -285,7 +345,12 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let (ctype, body) = if req.starts_with("GET /search") {
                     let page = format!("http://{addr}/page");
-                    ("application/json", format!(r#"{{"results":[{{"title":"Київ — столиця","url":"{page}","content":"Київ є столицею України."}}]}}"#))
+                    (
+                        "application/json",
+                        format!(
+                            r#"{{"results":[{{"title":"Київ — столиця","url":"{page}","content":"Київ є столицею України."}}]}}"#
+                        ),
+                    )
                 } else {
                     ("text/html; charset=utf-8", "<html><head><title>Про Київ</title><script>var x=1;</script></head><body><nav>меню</nav><main><p>Київ — столиця й найбільше місто України, розташоване на річці Дніпро. Населення міста близько трьох мільйонів людей.</p></main></body></html>".to_string())
                 };
@@ -298,13 +363,24 @@ mod tests {
     #[test]
     fn search_fetch_and_rank() {
         let base = mock_server();
-        let mut cfg = WebConfig { searxng_url: base.clone(), allow_private: true, ..Default::default() };
+        let mut cfg = WebConfig {
+            searxng_url: base.clone(),
+            allow_private: true,
+            ..Default::default()
+        };
         let c = WebClient::new(cfg.clone()).unwrap();
         let r = c.research("столиця України Київ", &[], 3);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.hits.len(), 1);
-        assert!(r.passages.iter().any(|p| p.text.contains("Дніпро")), "{:?}", r.passages);
-        assert!(r.passages.iter().all(|p| !p.text.contains("var x") && !p.text.contains("меню")));
+        assert!(
+            r.passages.iter().any(|p| p.text.contains("Дніпро")),
+            "{:?}",
+            r.passages
+        );
+        assert!(r
+            .passages
+            .iter()
+            .all(|p| !p.text.contains("var x") && !p.text.contains("меню")));
 
         // Без allow_private локальні адреси не завантажуються (захист від SSRF).
         cfg.allow_private = false;
@@ -314,8 +390,13 @@ mod tests {
 
     #[test]
     fn urls_and_chunks() {
-        assert_eq!(find_urls("глянь (https://uk.wikipedia.org/wiki/Київ), будь ласка"), vec!["https://uk.wikipedia.org/wiki/Київ"]);
+        assert_eq!(
+            find_urls("глянь (https://uk.wikipedia.org/wiki/Київ), будь ласка"),
+            vec!["https://uk.wikipedia.org/wiki/Київ"]
+        );
         let text = "Речення один. ".repeat(100);
-        assert!(chunk_text(&text, 200).iter().all(|c| c.chars().count() <= 420));
+        assert!(chunk_text(&text, 200)
+            .iter()
+            .all(|c| c.chars().count() <= 420));
     }
 }

@@ -117,7 +117,11 @@ struct Args {
     #[arg(long)]
     web: bool,
     /// Адреса інстансу SearXNG
-    #[arg(long, default_value = "http://127.0.0.1:8888", env = "KERNO_SEARXNG_URL")]
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8888",
+        env = "KERNO_SEARXNG_URL"
+    )]
     searxng_url: String,
     /// Скільки результатів пошуку брати
     #[arg(long, default_value_t = 5)]
@@ -137,6 +141,29 @@ struct Args {
     /// Дозволити завантаження сторінок із локальної мережі (небезпечно, лише для тестів)
     #[arg(long)]
     web_allow_private: bool,
+    /// Готова модель з Hugging Face (тека з config.json, *.safetensors, tokenizer.json):
+    /// BitNet b1.58 (microsoft/bitnet-b1.58-2B-4T), Falcon3-*-1.58bit або звичайна Llama-подібна
+    #[arg(long, env = "KERNO_HF_MODEL")]
+    hf_model: Option<PathBuf>,
+    /// Як трактувати weight_scale упакованих тернарних ваг (auto — за config.json з перевіркою)
+    #[arg(long, value_enum, default_value = "auto")]
+    hf_scale: kerno::hf::ScaleMode,
+    /// Максимум нових токенів у відповіді HF-моделі
+    #[arg(long, default_value_t = 512)]
+    hf_max_new: usize,
+    /// Системний промпт для HF-моделі
+    #[arg(long)]
+    system: Option<String>,
+    /// Температура семплінгу HF-моделі (0 — жадібно)
+    #[arg(long, default_value_t = 0.6)]
+    temperature: f32,
+    #[arg(long, default_value_t = 0.9)]
+    top_p: f32,
+    #[arg(long, default_value_t = 40)]
+    top_k: usize,
+    /// Штраф за повтори (1.0 — вимкнено)
+    #[arg(long, default_value_t = 1.1)]
+    repetition_penalty: f32,
     /// Seed ініціалізації ваг (для невченої моделі)
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -407,7 +434,31 @@ async fn main() -> anyhow::Result<()> {
     if let Some(w) = &web {
         tracing::info!("інтернет увімкнено: SearXNG {}", w.searxng_url);
     }
+    // --checkpoint з теки HF-моделі теж працює: розпізнаємо її за полем architectures.
+    let mut checkpoint = args.checkpoint.clone();
+    let hf_dir = args.hf_model.clone().or_else(|| {
+        checkpoint
+            .as_ref()
+            .filter(|d| kerno::hf::HfModel::looks_like_hf(d))
+            .cloned()
+    });
+    if hf_dir.is_some() {
+        checkpoint = None;
+    }
+    let hf = hf_dir.map(|dir| kerno::pipeline::HfOptions {
+        dir,
+        scale: args.hf_scale,
+        sampling: kerno::hf::Sampling {
+            temperature: args.temperature,
+            top_p: args.top_p,
+            top_k: args.top_k,
+            repetition_penalty: args.repetition_penalty,
+        },
+        system: args.system.clone(),
+        max_new: args.hf_max_new,
+    });
     let engine = Engine::new(EngineConfig {
+        hf,
         web,
         model_config,
         seed: args.seed,
@@ -426,12 +477,12 @@ async fn main() -> anyhow::Result<()> {
         max_new_complex: args.max_new_complex,
         recall_k: 3,
         memory_dir: args.memory_dir.clone(),
-        checkpoint: args.checkpoint.clone(),
+        checkpoint: checkpoint.clone(),
         draft_checkpoint: args.draft_checkpoint.clone(),
         sessions_dir: args.sessions_dir.clone(),
         adapters_dir: args.adapters_dir.clone(),
     })?;
-    let lora = args.checkpoint.clone().map(|base| LoraSettings {
+    let lora = checkpoint.clone().map(|base| LoraSettings {
         base,
         sessions_dir: args.sessions_dir.clone(),
         adapters_dir: args.adapters_dir.clone(),
@@ -445,18 +496,28 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("--online-lora потребує --checkpoint: донавчати невчену модель немає сенсу");
     }
     let i = engine.info();
-    tracing::info!(
-        "модель ({}): {} параметрів, активних на токен {}, ваги {:.1} КБ (f32: {:.1} КБ)",
-        if i.trained {
-            "навчена"
-        } else {
-            "випадкові ваги"
-        },
-        i.total_params,
-        i.active_params_per_token,
-        i.weight_bytes as f64 / 1024.0,
-        i.weight_bytes_f32 as f64 / 1024.0
-    );
+    if let Some(h) = &i.hf {
+        tracing::info!(
+            "відповідає HF-модель {} ({}, {:.2}B параметрів, ваги {:.0} МБ); гібрид Kerno не використовується",
+            h.dir,
+            h.config.architecture,
+            h.total_params as f64 / 1e9,
+            h.weight_bytes as f64 / 1e6
+        );
+    } else {
+        tracing::info!(
+            "модель ({}): {} параметрів, активних на токен {}, ваги {:.1} КБ (f32: {:.1} КБ)",
+            if i.trained {
+                "навчена"
+            } else {
+                "випадкові ваги"
+            },
+            i.total_params,
+            i.active_params_per_token,
+            i.weight_bytes as f64 / 1024.0,
+            i.weight_bytes_f32 as f64 / 1024.0
+        );
+    }
 
     let app = Router::new()
         .route(

@@ -18,9 +18,34 @@ pub struct Route {
 }
 
 const WEB_WORDS: &[&str] = &[
-    "знайди", "пошукай", "загугли", "погугли", "в інтернеті", "в мережі", "новин", "сьогодні", "зараз",
-    "поточн", "останні", "останній", "свіж", "курс ", "курс валют", "погода", "прогноз", "ціна", "скільки коштує",
-    "хто виграв", "розклад", "search", "google", "news", "latest", "today", "weather", "price",
+    "знайди",
+    "пошукай",
+    "загугли",
+    "погугли",
+    "в інтернеті",
+    "в мережі",
+    "новин",
+    "сьогодні",
+    "зараз",
+    "поточн",
+    "останні",
+    "останній",
+    "свіж",
+    "курс ",
+    "курс валют",
+    "погода",
+    "прогноз",
+    "ціна",
+    "скільки коштує",
+    "хто виграв",
+    "розклад",
+    "search",
+    "google",
+    "news",
+    "latest",
+    "today",
+    "weather",
+    "price",
 ];
 
 const HARD_WORDS: &[&str] = &[
@@ -83,7 +108,11 @@ pub fn route(query: &str) -> Route {
     }
 
     let mut needs_web = false;
-    let web_hits: Vec<&str> = WEB_WORDS.iter().copied().filter(|w| q.contains(w)).collect();
+    let web_hits: Vec<&str> = WEB_WORDS
+        .iter()
+        .copied()
+        .filter(|w| q.contains(w))
+        .collect();
     if !web_hits.is_empty() {
         needs_web = true;
         reasons.push(format!("потрібен пошук: {}", web_hits.join(", ")));

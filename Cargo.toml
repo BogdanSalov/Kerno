@@ -33,6 +33,8 @@ required-features = ["train"]
 [dependencies]
 # Токенізатор, формат ваг
 tokenizers = "0.23"
+minijinja = { version = "3", features = ["json"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
 safetensors = "0.8"
 # Навчання (необов'язково)
 candle-core = { version = "0.11", optional = true }
