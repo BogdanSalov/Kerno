@@ -111,8 +111,12 @@ pub fn speculative_generate(
         };
 
         // 3. Відкат draft до прийнятого префікса.
-        if accepted < k {
-            // snaps[j] — стан після входів last, d1..d_j; це рівно прийнятий контекст.
+        if accepted < k && correction.is_none() {
+            // Прийнято <eos> посеред блоку: велика модель подала last, d1..d_{accepted-1}.
+            *ds = snaps[accepted - 1].clone();
+        } else if accepted < k {
+            // Розбіжність: велика модель подала last, d1..d_accepted.
+            // snaps[j] — стан draft після входів last, d1..d_j.
             *ds = snaps[accepted].clone();
         } else if next.is_some() {
             // Draft ще не бачив d_k як вхід.
