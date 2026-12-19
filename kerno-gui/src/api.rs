@@ -9,6 +9,11 @@ use serde_json::{json, Value};
 /// Відповіді фонових запитів.
 pub enum Event {
     Chat { idx: usize, res: Result<Value, String> },
+    /// Відповідь агента (нове завдання або продовження після підтвердження).
+    Agent { idx: usize, res: Result<Value, String> },
+    Tasks(Result<Value, String>),
+    /// Дія із задачами з бічної панелі (додати, виконати).
+    TaskAction(Result<Value, String>),
     SessionEnd(Result<Value, String>),
     MemoryCleared(Result<Value, String>),
     Facts(Result<Value, String>),
@@ -80,6 +85,22 @@ impl Client {
 
     pub fn chat(&self, user: &str, message: &str) -> Result<Value, String> {
         self.post("/api/chat", &json!({ "user_id": user, "message": message }))
+    }
+
+    pub fn agent(&self, user: &str, message: &str) -> Result<Value, String> {
+        self.post("/api/agent", &json!({ "user_id": user, "message": message }))
+    }
+
+    pub fn agent_confirm(&self, user: &str, run_id: &str, approve: bool) -> Result<Value, String> {
+        self.post("/api/agent/confirm", &json!({ "user_id": user, "run_id": run_id, "approve": approve }))
+    }
+
+    pub fn tool(&self, user: &str, tool: &str, args: Value) -> Result<Value, String> {
+        self.post("/api/agent/tool", &json!({ "user_id": user, "tool": tool, "args": args }))
+    }
+
+    pub fn tasks(&self, user: &str) -> Result<Value, String> {
+        self.get(&format!("/api/tasks?user_id={}", encode(user)))
     }
 
     pub fn end_session(&self, user: &str) -> Result<Value, String> {
@@ -221,6 +242,48 @@ pub fn diagnostics(r: &Value) -> Vec<String> {
         out.push(format!("LoRA-адаптер: v{a}"));
     }
     out
+}
+
+/// Кроки агента для показу: думка, виклик інструмента, результат.
+pub fn agent_steps(r: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in r["steps"].as_array().cloned().unwrap_or_default() {
+        let mut line = format!("{}.", s["n"].as_u64().unwrap_or(0));
+        if let Some(t) = s["thought"].as_str().filter(|t| !t.is_empty()) {
+            line.push_str(&format!(" 💭 {t}"));
+        }
+        if let Some(tool) = s["tool"].as_str() {
+            let ok = s["ok"].as_bool().unwrap_or(false);
+            line.push_str(&format!("\n   {} {tool} {}", if ok { "🔧" } else { "⚠" }, s["args"]));
+            match s["observation"].as_str() {
+                Some(o) => line.push_str(&format!("\n   → {}", clip(o, 600).replace('\n', "\n     "))),
+                None => line.push_str("\n   ⏸ чекає підтвердження"),
+            }
+        } else if s["answer"].is_null() {
+            line.push_str(&format!("\n   ⚠ ні інструмента, ні відповіді: {}", s["raw"].as_str().unwrap_or("")));
+        } else {
+            line.push_str("\n   ✅ відповідь");
+        }
+        out.push(line);
+    }
+    out
+}
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
+}
+
+/// Текст відповіді агента з позначкою, якщо він не завершив завдання.
+pub fn agent_answer(r: &Value) -> String {
+    let a = r["answer"].as_str().unwrap_or("").to_string();
+    let tag = match r["status"].as_str() {
+        Some("StepLimit") => " [ліміт кроків]",
+        Some("TimeLimit") => " [ліміт часу]",
+        Some("Error") => " [помилка]",
+        _ => "",
+    };
+    let a = if a.is_empty() { "(порожня відповідь)".to_string() } else { a };
+    format!("{a}{tag}")
 }
 
 /// Текст системного повідомлення після «Завершити сесію».

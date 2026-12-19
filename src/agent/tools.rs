@@ -1,0 +1,665 @@
+//! Інструменти агента: опис для моделі й виконання.
+//!
+//! Кожен інструмент приймає JSON-об'єкт аргументів і повертає текст (observation), який
+//! додається в контекст моделі. Небезпечні дії (перезапис чи видалення файлу, видалення задачі)
+//! без підтвердження користувача не виконуються: повертається [`ToolOutcome::NeedsConfirm`].
+
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Datelike, Local};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::calc;
+use super::tasks::TaskStore;
+use crate::memory::{embed_text, MemoryStore};
+use crate::tensor::cosine;
+use crate::web::{chunk_text, WebClient};
+
+/// Максимум символів результату інструмента, які бачить модель.
+pub const MAX_OBSERVATION: usize = 2000;
+const MAX_FILE_BYTES: usize = 256 * 1024;
+const MAX_SANDBOX_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_FILES: usize = 200;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    /// Аргументи у вигляді JSON-схеми «на пальцях», як їх бачить модель.
+    pub args: &'static str,
+    pub description: &'static str,
+    /// Може вимагати підтвердження користувача.
+    pub dangerous: bool,
+    /// Потребує доступу до інтернету (--web).
+    pub web: bool,
+}
+
+const SPECS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "calc",
+        args: r#"{"expr": "2350*17/100"}"#,
+        description: "evaluate arithmetic: + - * / % ^, parentheses, sqrt, abs, ln, log, sin, cos, round(x, digits), min, max, pi, e",
+        dangerous: false,
+        web: false,
+    },
+    ToolSpec {
+        name: "now",
+        args: "{}",
+        description: "current local date, time and weekday",
+        dangerous: false,
+        web: false,
+    },
+    ToolSpec {
+        name: "web_search",
+        args: r#"{"query": "..."}"#,
+        description: "search the internet, returns titles, urls and snippets",
+        dangerous: false,
+        web: true,
+    },
+    ToolSpec {
+        name: "fetch",
+        args: r#"{"url": "https://...", "query": "what to look for (optional)"}"#,
+        description: "download a web page and return its text (the most relevant parts if query is given)",
+        dangerous: false,
+        web: true,
+    },
+    ToolSpec {
+        name: "memory_find",
+        args: r#"{"query": "..."}"#,
+        description: "search long-term memory about the user",
+        dangerous: false,
+        web: false,
+    },
+    ToolSpec {
+        name: "memory_save",
+        args: r#"{"fact": "..."}"#,
+        description: "remember a fact about the user for future conversations",
+        dangerous: false,
+        web: false,
+    },
+    ToolSpec {
+        name: "task_add",
+        args: r#"{"title": "...", "due": "YYYY-MM-DD HH:MM | YYYY-MM-DD | +2h | +3d (optional)"}"#,
+        description: "add a task or reminder to the user's to-do list",
+        dangerous: false,
+        web: false,
+    },
+    ToolSpec {
+        name: "task_list",
+        args: r#"{"filter": "open | done | all"}"#,
+        description: "show the user's tasks with ids and deadlines",
+        dangerous: false,
+        web: false,
+    },
+    ToolSpec {
+        name: "task_done",
+        args: r#"{"id": 1}"#,
+        description: "mark a task as completed",
+        dangerous: false,
+        web: false,
+    },
+    ToolSpec {
+        name: "task_delete",
+        args: r#"{"id": 1}"#,
+        description: "delete a task (asks the user for confirmation)",
+        dangerous: true,
+        web: false,
+    },
+    ToolSpec {
+        name: "list_files",
+        args: "{}",
+        description: "list files in the agent's workspace",
+        dangerous: false,
+        web: false,
+    },
+    ToolSpec {
+        name: "read_file",
+        args: r#"{"path": "notes.md"}"#,
+        description: "read a text file from the workspace",
+        dangerous: false,
+        web: false,
+    },
+    ToolSpec {
+        name: "write_file",
+        args: r#"{"path": "notes.md", "content": "...", "append": false}"#,
+        description: "write a text file in the workspace (overwriting asks the user for confirmation)",
+        dangerous: true,
+        web: false,
+    },
+    ToolSpec {
+        name: "delete_file",
+        args: r#"{"path": "notes.md"}"#,
+        description: "delete a file from the workspace (asks the user for confirmation)",
+        dangerous: true,
+        web: false,
+    },
+];
+
+/// Інструменти, доступні з цими налаштуваннями.
+pub fn specs(web: bool) -> Vec<ToolSpec> {
+    SPECS.iter().filter(|s| web || !s.web).cloned().collect()
+}
+
+/// Результат виклику.
+#[derive(Debug)]
+pub enum ToolOutcome {
+    Done(String),
+    /// Дія небезпечна: потрібне підтвердження користувача (опис дії).
+    NeedsConfirm(String),
+}
+
+/// Усе, до чого мають доступ інструменти одного користувача.
+pub struct ToolEnv<'a> {
+    pub memory: &'a mut MemoryStore,
+    pub web: Option<&'a WebClient>,
+    /// Пісочниця для файлів: інструменти не бачать нічого поза нею.
+    pub sandbox: PathBuf,
+    pub tasks_path: PathBuf,
+    pub now: DateTime<Local>,
+}
+
+fn s_arg<'v>(args: &'v Value, k: &str) -> Result<&'v str> {
+    args.get(k)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("потрібен рядковий аргумент \"{k}\""))
+}
+
+fn id_arg(args: &Value) -> Result<u32> {
+    let v = args.get("id").context("потрібен аргумент \"id\"")?;
+    v.as_u64()
+        .or_else(|| {
+            v.as_str()
+                .and_then(|s| s.trim().trim_start_matches('#').parse().ok())
+        })
+        .map(|x| x as u32)
+        .context("\"id\" має бути числом")
+}
+
+/// Обрізає текст до `n` символів.
+pub fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(n).collect();
+        t.push_str(" …[обрізано]");
+        t
+    }
+}
+
+/// Безпечний шлях усередині пісочниці: лише відносні компоненти без «..».
+pub fn sandbox_path(root: &Path, rel: &str) -> Result<PathBuf> {
+    let rel = rel.trim().trim_start_matches("./");
+    if rel.is_empty() || rel.len() > 200 {
+        bail!("порожній або задовгий шлях");
+    }
+    let p = Path::new(rel);
+    let mut out = root.to_path_buf();
+    let mut depth = 0;
+    for c in p.components() {
+        match c {
+            Component::Normal(s) => {
+                let s = s.to_str().context("шлях має бути UTF-8")?;
+                if s.starts_with('.') {
+                    bail!("приховані файли заборонені");
+                }
+                out.push(s);
+                depth += 1;
+            }
+            _ => bail!("дозволені лише відносні шляхи всередині робочої теки (без «..» і «/»)"),
+        }
+    }
+    if depth > 4 {
+        bail!("надто глибока вкладеність тек");
+    }
+    Ok(out)
+}
+
+fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let Ok(md) = e.metadata() else { continue };
+        let p = e.path();
+        if md.is_dir() {
+            walk(&p, root, out);
+        } else if md.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .to_string();
+            out.push((rel, md.len()));
+        }
+        if out.len() > MAX_FILES * 2 {
+            return;
+        }
+    }
+}
+
+pub fn list_sandbox(root: &Path) -> Vec<(String, u64)> {
+    let mut v = Vec::new();
+    walk(root, root, &mut v);
+    v.sort();
+    v
+}
+
+const WEEKDAYS: [&str; 7] = [
+    "понеділок",
+    "вівторок",
+    "середа",
+    "четвер",
+    "п'ятниця",
+    "субота",
+    "неділя",
+];
+
+pub fn now_line(now: DateTime<Local>) -> String {
+    format!(
+        "{} ({}), часовий пояс UTC{}",
+        now.format("%Y-%m-%d %H:%M"),
+        WEEKDAYS[now.weekday().num_days_from_monday() as usize],
+        now.format("%:z")
+    )
+}
+
+/// Виконує інструмент. `confirmed` — користувач уже дозволив небезпечну дію.
+pub fn run_tool(
+    env: &mut ToolEnv,
+    name: &str,
+    args: &Value,
+    confirmed: bool,
+) -> Result<ToolOutcome> {
+    let done = |s: String| Ok(ToolOutcome::Done(s));
+    match name {
+        "calc" => {
+            let e = s_arg(args, "expr")?;
+            done(format!("{e} = {}", calc::format(calc::eval(e)?)))
+        }
+        "now" => done(now_line(env.now)),
+        "web_search" => {
+            let w = env
+                .web
+                .context("доступ до інтернету вимкнено (запустіть сервер з --web)")?;
+            let hits = w.search(s_arg(args, "query")?)?;
+            if hits.is_empty() {
+                return done("нічого не знайдено".into());
+            }
+            done(
+                hits.iter()
+                    .enumerate()
+                    .map(|(i, h)| {
+                        format!(
+                            "[{}] {}\n{}\n{}",
+                            i + 1,
+                            h.title,
+                            h.url,
+                            clip(&h.snippet, 300)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            )
+        }
+        "fetch" => {
+            let w = env
+                .web
+                .context("доступ до інтернету вимкнено (запустіть сервер з --web)")?;
+            let url = s_arg(args, "url")?;
+            let (title, text) = w.fetch(url)?;
+            let text = match args
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|q| !q.trim().is_empty())
+            {
+                Some(q) => {
+                    let qe = embed_text(q, 256);
+                    let mut chunks: Vec<(f32, usize, String)> = chunk_text(&text, 400)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, c)| (cosine(&qe, &embed_text(&c, 256)), i, c))
+                        .collect();
+                    chunks.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    chunks.truncate(4);
+                    chunks.sort_by_key(|c| c.1);
+                    chunks
+                        .into_iter()
+                        .map(|c| c.2)
+                        .collect::<Vec<_>>()
+                        .join("\n…\n")
+                }
+                None => text,
+            };
+            done(format!("{title}\n{}", clip(&text, MAX_OBSERVATION - 100)))
+        }
+        "memory_find" => {
+            let found = env.memory.retrieve(s_arg(args, "query")?, 5);
+            if found.is_empty() {
+                return done("у пам'яті нічого релевантного".into());
+            }
+            done(
+                found
+                    .iter()
+                    .map(|f| format!("- {}", f.text))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+        "memory_save" => {
+            let fact = s_arg(args, "fact")?;
+            let key = format!("agent:{}", fact.to_lowercase());
+            let o = env.memory.write(&key, &clip(fact, 300), true);
+            done(format!("збережено ({o:?})"))
+        }
+        "task_add" | "task_list" | "task_done" | "task_delete" => {
+            let mut store = TaskStore::load(&env.tasks_path);
+            let now = env.now.naive_local();
+            let out = match name {
+                "task_add" => {
+                    let due = args.get("due").and_then(Value::as_str);
+                    let t = store.add(s_arg(args, "title")?, due, env.now)?;
+                    format!("додано {}", t.line(now))
+                }
+                "task_list" => {
+                    let filter = args.get("filter").and_then(Value::as_str).unwrap_or("open");
+                    let list: Vec<_> = match filter {
+                        "done" => store.tasks.iter().filter(|t| t.done).cloned().collect(),
+                        "all" => store.tasks.clone(),
+                        _ => store.open_sorted(),
+                    };
+                    if list.is_empty() {
+                        return done("задач немає".into());
+                    }
+                    list.iter()
+                        .map(|t| t.line(now))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                "task_done" => format!(
+                    "виконано: {}",
+                    store.complete(id_arg(args)?, env.now)?.line(now)
+                ),
+                _ => {
+                    let id = id_arg(args)?;
+                    let t = store
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .with_context(|| format!("задачі #{id} немає"))?;
+                    if !confirmed {
+                        return Ok(ToolOutcome::NeedsConfirm(format!(
+                            "Видалити задачу {}",
+                            t.line(now)
+                        )));
+                    }
+                    format!("видалено {}", store.delete(id)?.line(now))
+                }
+            };
+            store.save(&env.tasks_path)?;
+            done(out)
+        }
+        "list_files" => {
+            let files = list_sandbox(&env.sandbox);
+            if files.is_empty() {
+                return done("робоча тека порожня".into());
+            }
+            done(
+                files
+                    .iter()
+                    .map(|(p, n)| format!("{p} ({n} байт)"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+        "read_file" => {
+            let p = sandbox_path(&env.sandbox, s_arg(args, "path")?)?;
+            let bytes = std::fs::read(&p).context("файл не знайдено")?;
+            done(clip(&String::from_utf8_lossy(&bytes), MAX_OBSERVATION))
+        }
+        "write_file" => {
+            let rel = s_arg(args, "path")?;
+            let p = sandbox_path(&env.sandbox, rel)?;
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .context("потрібен аргумент \"content\"")?;
+            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
+            let exists = p.is_file();
+            let old_len = if exists {
+                std::fs::metadata(&p)?.len()
+            } else {
+                0
+            };
+            let new_len = if append {
+                old_len as usize + content.len()
+            } else {
+                content.len()
+            };
+            if new_len > MAX_FILE_BYTES {
+                bail!("файл більший за {} КБ", MAX_FILE_BYTES / 1024);
+            }
+            let files = list_sandbox(&env.sandbox);
+            let total: u64 = files.iter().map(|f| f.1).sum::<u64>() - old_len + new_len as u64;
+            if total > MAX_SANDBOX_BYTES {
+                bail!(
+                    "робоча тека переповнена (ліміт {} МБ)",
+                    MAX_SANDBOX_BYTES / 1024 / 1024
+                );
+            }
+            if !exists && files.len() >= MAX_FILES {
+                bail!("забагато файлів (ліміт {MAX_FILES})");
+            }
+            if exists && !append && !confirmed {
+                return Ok(ToolOutcome::NeedsConfirm(format!(
+                    "Перезаписати файл {rel} ({old_len} байт) новим вмістом ({} байт)",
+                    content.len()
+                )));
+            }
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            if append {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)?
+                    .write_all(content.as_bytes())?;
+            } else {
+                std::fs::write(&p, content)?;
+            }
+            done(format!(
+                "{} {rel} ({new_len} байт)",
+                if append {
+                    "дописано у"
+                } else if exists {
+                    "перезаписано"
+                } else {
+                    "створено"
+                }
+            ))
+        }
+        "delete_file" => {
+            let rel = s_arg(args, "path")?;
+            let p = sandbox_path(&env.sandbox, rel)?;
+            if !p.is_file() {
+                bail!("файл {rel} не знайдено");
+            }
+            if !confirmed {
+                return Ok(ToolOutcome::NeedsConfirm(format!("Видалити файл {rel}")));
+            }
+            std::fs::remove_file(&p)?;
+            done(format!("видалено {rel}"))
+        }
+        _ => bail!(
+            "невідомий інструмент «{name}»; доступні: {}",
+            specs(env.web.is_some())
+                .iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn env<'a>(dir: &Path, mem: &'a mut MemoryStore) -> ToolEnv<'a> {
+        ToolEnv {
+            memory: mem,
+            web: None,
+            sandbox: dir.join("files"),
+            tasks_path: dir.join("tasks.json"),
+            now: Local::now(),
+        }
+    }
+
+    fn ok(o: Result<ToolOutcome>) -> String {
+        match o.unwrap() {
+            ToolOutcome::Done(s) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_rejects_escapes() {
+        let root = Path::new("/tmp/x");
+        for bad in ["../etc/passwd", "/etc/passwd", "a/../../b", ".ssh/key", ""] {
+            assert!(sandbox_path(root, bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            sandbox_path(root, "notes/a.md").unwrap(),
+            root.join("notes/a.md")
+        );
+    }
+
+    #[test]
+    fn files_tasks_and_confirmation() {
+        let dir = std::env::temp_dir().join(format!("kerno-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut mem = MemoryStore::new(64);
+        let mut e = env(&dir, &mut mem);
+
+        assert_eq!(
+            ok(run_tool(
+                &mut e,
+                "calc",
+                &json!({"expr": "2350*17/100"}),
+                false
+            )),
+            "2350*17/100 = 399.5"
+        );
+        assert!(ok(run_tool(
+            &mut e,
+            "write_file",
+            &json!({"path": "a.md", "content": "hello"}),
+            false
+        ))
+        .contains("створено"));
+        assert!(ok(run_tool(
+            &mut e,
+            "write_file",
+            &json!({"path": "a.md", "content": " world", "append": true}),
+            false
+        ))
+        .contains("дописано"));
+        assert_eq!(
+            ok(run_tool(
+                &mut e,
+                "read_file",
+                &json!({"path": "a.md"}),
+                false
+            )),
+            "hello world"
+        );
+        // перезапис і видалення — лише з підтвердженням
+        assert!(matches!(
+            run_tool(
+                &mut e,
+                "write_file",
+                &json!({"path": "a.md", "content": "x"}),
+                false
+            )
+            .unwrap(),
+            ToolOutcome::NeedsConfirm(_)
+        ));
+        assert_eq!(
+            ok(run_tool(
+                &mut e,
+                "read_file",
+                &json!({"path": "a.md"}),
+                false
+            )),
+            "hello world"
+        );
+        assert!(matches!(
+            run_tool(&mut e, "delete_file", &json!({"path": "a.md"}), false).unwrap(),
+            ToolOutcome::NeedsConfirm(_)
+        ));
+        ok(run_tool(
+            &mut e,
+            "delete_file",
+            &json!({"path": "a.md"}),
+            true,
+        ));
+        assert!(run_tool(&mut e, "read_file", &json!({"path": "a.md"}), false).is_err());
+        assert!(run_tool(
+            &mut e,
+            "read_file",
+            &json!({"path": "../tasks.json"}),
+            false
+        )
+        .is_err());
+
+        assert!(ok(run_tool(
+            &mut e,
+            "task_add",
+            &json!({"title": "Здати звіт", "due": "+2h"}),
+            false
+        ))
+        .contains("#1 Здати звіт"));
+        ok(run_tool(
+            &mut e,
+            "task_add",
+            &json!({"title": "Купити хліб"}),
+            false,
+        ));
+        let list = ok(run_tool(&mut e, "task_list", &json!({}), false));
+        assert!(list.contains("#1") && list.contains("#2"), "{list}");
+        ok(run_tool(&mut e, "task_done", &json!({"id": "#1"}), false));
+        assert!(!ok(run_tool(
+            &mut e,
+            "task_list",
+            &json!({"filter": "open"}),
+            false
+        ))
+        .contains("#1"));
+        assert!(matches!(
+            run_tool(&mut e, "task_delete", &json!({"id": 2}), false).unwrap(),
+            ToolOutcome::NeedsConfirm(_)
+        ));
+
+        ok(run_tool(
+            &mut e,
+            "memory_save",
+            &json!({"fact": "Користувач любить каву"}),
+            false,
+        ));
+        assert!(ok(run_tool(
+            &mut e,
+            "memory_find",
+            &json!({"query": "любить каву"}),
+            false
+        ))
+        .contains("каву"));
+        assert!(run_tool(&mut e, "web_search", &json!({"query": "x"}), false).is_err());
+        assert!(run_tool(&mut e, "rm", &json!({}), false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

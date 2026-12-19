@@ -14,6 +14,10 @@
 //!   GET    /api/adapters?user_id=  версії LoRA-адаптерів користувача
 //!   POST   /api/adapters/rollback  {"user_id", "version": N | 0 (база) | null (попередня)}
 //!   POST   /api/adapters/train     {"user_id"} — донавчити адаптер зараз (збірка з --features train)
+//!   POST   /api/agent              {"user_id", "message"} → кроки агента й відповідь (потрібна --hf-model)
+//!   POST   /api/agent/confirm      {"user_id", "run_id", "approve": true|false} — рішення щодо небезпечної дії
+//!   POST   /api/agent/tool         {"user_id", "tool", "args": {...}} — викликати інструмент напряму
+//!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -164,6 +168,24 @@ struct Args {
     /// Штраф за повтори (1.0 — вимкнено)
     #[arg(long, default_value_t = 1.1)]
     repetition_penalty: f32,
+    /// Тека агента: задачі й пісочниця файлів користувачів
+    #[arg(long, default_value = "./data/agent")]
+    agent_dir: PathBuf,
+    /// Максимум кроків агента (викликів моделі) на одне завдання
+    #[arg(long, default_value_t = 8)]
+    agent_max_steps: usize,
+    /// Ліміт часу на одне завдання агента, секунд
+    #[arg(long, default_value_t = 180)]
+    agent_timeout: u64,
+    /// Максимум токенів на один крок агента
+    #[arg(long, default_value_t = 256)]
+    agent_step_tokens: usize,
+    /// Температура кроків агента (0 — жадібно, найстабільніші виклики інструментів)
+    #[arg(long, default_value_t = 0.0)]
+    agent_temperature: f32,
+    /// Виконувати небезпечні дії агента (перезапис і видалення) без підтвердження
+    #[arg(long)]
+    agent_auto_approve: bool,
     /// Seed ініціалізації ваг (для невченої моделі)
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -386,6 +408,63 @@ async fn clear_memory(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+async fn agent(
+    State(AppState { engine: e, .. }): State<AppState>,
+    Json(req): Json<ChatReq>,
+) -> Result<impl IntoResponse, AppError> {
+    if req.message.trim().is_empty() {
+        return Err(anyhow::anyhow!("порожнє повідомлення").into());
+    }
+    let msg: String = req.message.chars().take(4000).collect();
+    Ok(Json(
+        blocking(e, move |e| e.agent(&req.user_id, &msg)).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ConfirmReq {
+    #[serde(default)]
+    user_id: String,
+    run_id: String,
+    approve: bool,
+}
+
+async fn agent_confirm(
+    State(AppState { engine: e, .. }): State<AppState>,
+    Json(r): Json<ConfirmReq>,
+) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(
+        blocking(e, move |e| {
+            e.agent_confirm(&r.user_id, &r.run_id, r.approve)
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ToolReq {
+    #[serde(default)]
+    user_id: String,
+    tool: String,
+    #[serde(default)]
+    args: serde_json::Value,
+}
+
+async fn agent_tool(
+    State(AppState { engine: e, .. }): State<AppState>,
+    Json(r): Json<ToolReq>,
+) -> Result<impl IntoResponse, AppError> {
+    let out = blocking(e, move |e| e.agent_tool(&r.user_id, &r.tool, &r.args)).await?;
+    Ok(Json(serde_json::json!({ "result": out })))
+}
+
+async fn tasks(
+    State(AppState { engine: e, .. }): State<AppState>,
+    Query(q): Query<UserReq>,
+) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(blocking(e, move |e| Ok(e.tasks(&q.user_id))).await?))
+}
+
 async fn info(
     State(AppState { engine: e, .. }): State<AppState>,
 ) -> Result<impl IntoResponse, AppError> {
@@ -481,6 +560,19 @@ async fn main() -> anyhow::Result<()> {
         draft_checkpoint: args.draft_checkpoint.clone(),
         sessions_dir: args.sessions_dir.clone(),
         adapters_dir: args.adapters_dir.clone(),
+        agent: kerno::pipeline::AgentConfig {
+            dir: args.agent_dir.clone(),
+            limits: kerno::agent::Limits {
+                max_steps: args.agent_max_steps.max(1),
+                max_time: std::time::Duration::from_secs(args.agent_timeout.max(1)),
+                max_step_tokens: args.agent_step_tokens.max(16),
+                auto_approve: args.agent_auto_approve,
+            },
+            sampling: kerno::hf::Sampling {
+                temperature: args.agent_temperature,
+                ..kerno::pipeline::AgentConfig::default().sampling
+            },
+        },
     })?;
     let lora = checkpoint.clone().map(|base| LoraSettings {
         base,
@@ -533,6 +625,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/adapters", get(adapters))
         .route("/api/adapters/rollback", post(rollback))
         .route("/api/adapters/train", post(train_now))
+        .route("/api/agent", post(agent))
+        .route("/api/agent/confirm", post(agent_confirm))
+        .route("/api/agent/tool", post(agent_tool))
+        .route("/api/tasks", get(tasks))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(AppState {
