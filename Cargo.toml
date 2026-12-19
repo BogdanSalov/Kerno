@@ -19,6 +19,10 @@ name = "kerno"
 path = "src/main.rs"
 
 [[bin]]
+name = "kerno-tools"
+path = "src/bin/kerno-tools.rs"
+
+[[bin]]
 name = "kerno-train"
 path = "src/bin/kerno-train.rs"
 required-features = ["train"]

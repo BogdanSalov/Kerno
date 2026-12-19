@@ -19,18 +19,37 @@ fn main() -> anyhow::Result<()> {
         Some(i) => serde_json::from_str::<Config>(&std::fs::read_to_string(&args[i + 1])?)?,
         None => Config::target(VOCAB, 256),
     };
-    let n = 128;
+    let n = if cfg.d_model >= 512 { 32 } else { 128 };
     let base = Model::new(cfg.clone(), 42);
-    println!("модель: d_model {}, шарів {}, експертів {} (top-{}), параметрів {}", cfg.d_model, cfg.n_layers, cfg.n_experts, cfg.top_k, base.total_params());
-    println!("{:<6} {:>14} {:>16}", "тип", "prefill ток/с", "генерація ток/с");
-    for p in [Precision::F32, Precision::Bf16, Precision::F16, Precision::Int8, Precision::Int4] {
+    println!(
+        "модель: d_model {}, шарів {}, експертів {} (top-{}), параметрів {}",
+        cfg.d_model,
+        cfg.n_layers,
+        cfg.n_experts,
+        cfg.top_k,
+        base.total_params()
+    );
+    println!(
+        "{:<6} {:>14} {:>16}",
+        "тип", "prefill ток/с", "генерація ток/с"
+    );
+    for p in [
+        Precision::F32,
+        Precision::Bf16,
+        Precision::F16,
+        Precision::Int8,
+        Precision::Int4,
+        Precision::Ternary,
+    ] {
         let m = base.quantized(p);
         let mut st = m.new_state();
         let mut stats = m.new_stats();
         let t0 = Instant::now();
         let mut logits = Vec::new();
         for i in 0..n {
-            logits = m.step(&mut st, (i * 31 % 256) as u32, false, &mut stats).logits;
+            logits = m
+                .step(&mut st, (i * 31 % 256) as u32, false, &mut stats)
+                .logits;
         }
         let prefill = n as f64 / t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
@@ -55,10 +74,16 @@ fn main() -> anyhow::Result<()> {
         memory_dir: tmp.join("memory"),
         checkpoint: None,
         draft_checkpoint: None,
+        model_config: None,
         sessions_dir: tmp.join("sessions"),
         adapters_dir: tmp.join("adapters"),
     })?;
-    let msgs = ["Привіт! Мене звати Богдан, я живу в Києві.", "Як мене звати?", "Поясни, чому SSM швидші за увагу?", "Дякую!"];
+    let msgs = [
+        "Привіт! Мене звати Богдан, я живу в Києві.",
+        "Як мене звати?",
+        "Поясни, чому SSM швидші за увагу?",
+        "Дякую!",
+    ];
     let t0 = Instant::now();
     let mut toks = 0;
     for m in msgs {
@@ -66,7 +91,13 @@ fn main() -> anyhow::Result<()> {
         toks += r.stats.generated_tokens + r.stats.context_tokens;
     }
     let el = t0.elapsed();
-    println!("чат: {} реплік за {:.0} мс ({:.0} мс на репліку, ~{} токенів контексту оброблено)", msgs.len(), el.as_secs_f64() * 1000.0, el.as_secs_f64() * 1000.0 / msgs.len() as f64, toks);
+    println!(
+        "чат: {} реплік за {:.0} мс ({:.0} мс на репліку, ~{} токенів контексту оброблено)",
+        msgs.len(),
+        el.as_secs_f64() * 1000.0,
+        el.as_secs_f64() * 1000.0 / msgs.len() as f64,
+        toks
+    );
     let _ = PathBuf::from(&tmp);
     std::fs::remove_dir_all(&tmp).ok();
     Ok(())

@@ -8,6 +8,9 @@
 //! (AVX2/AVX-512/NEON — див. `.cargo/config.toml` з `target-cpu=native`), а великі
 //! матриці рахуються паралельно по рядках через rayon.
 //!
+//! Тернарний формат (BitNet b1.58): кожна вага ∈ {-1, 0, +1} × масштаб рядка, 2 біти на вагу.
+//! Множення в ядрі немає: для +1 значення входу додається, для -1 віднімається (через бітові маски).
+//!
 //! Формат int4 (як Q4_0 у llama.cpp): групи по 32 ваги, на групу 16 байтів і масштаб f32;
 //! байт j групи містить вагу j у молодшому півбайті й вагу j+16 у старшому.
 
@@ -33,6 +36,58 @@ pub enum Precision {
     F16,
     Int8,
     Int4,
+    /// BitNet b1.58: {-1, 0, +1} × масштаб рядка, ~1.58 біта інформації (2 біти в пам'яті).
+    Ternary,
+}
+
+impl std::str::FromStr for Precision {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        Ok(match s.to_ascii_lowercase().as_str() {
+            "f64" | "double" => Precision::F64,
+            "f32" | "float" => Precision::F32,
+            "bf16" => Precision::Bf16,
+            "f16" | "half" => Precision::F16,
+            "int8" | "q8" => Precision::Int8,
+            "int4" | "q4" => Precision::Int4,
+            "ternary" | "t2" | "bitnet" | "1.58" => Precision::Ternary,
+            _ => anyhow::bail!("невідома точність {s}"),
+        })
+    }
+}
+
+/// Тернарний блок: 64 ваги = 16 байтів; байт j містить ваги j, j+16, j+32, j+48 (по 2 біти).
+pub const TERNARY_BLOCK: usize = 64;
+
+thread_local! {
+    static PLACEHOLDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Чи діє зараз режим заглушок.
+pub fn placeholder_active() -> bool {
+    PLACEHOLDER.with(|p| p.get())
+}
+
+/// Поки діє, `Linear::new` створює порожні заглушки без випадкових ваг.
+/// Так завантажувач будує «скелет» великої моделі, не виділяючи пам'ять під ваги.
+pub struct PlaceholderGuard(bool);
+
+impl PlaceholderGuard {
+    pub fn new() -> Self {
+        PlaceholderGuard(PLACEHOLDER.with(|p| p.replace(true)))
+    }
+}
+
+impl Default for PlaceholderGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PlaceholderGuard {
+    fn drop(&mut self) {
+        PLACEHOLDER.with(|p| p.set(self.0));
+    }
 }
 
 /// Сховище ваг шару.
@@ -45,9 +100,20 @@ pub enum Weights {
     /// Сирі біти IEEE f16.
     F16(Buf<u16>),
     /// Симетрична int8, один масштаб на рядок.
-    Int8 { q: Buf<i8>, scale: Buf<f32> },
+    Int8 {
+        q: Buf<i8>,
+        scale: Buf<f32>,
+    },
     /// Симетрична int4 у [-8, 7], 16 байтів і масштаб на групу з 32 ваг.
-    Int4 { q: Buf<u8>, scale: Buf<f32> },
+    Int4 {
+        q: Buf<u8>,
+        scale: Buf<f32>,
+    },
+    /// Тернарні ваги: 2 біти (00 = 0, 01 = +1, 10 = -1), масштаб на рядок.
+    Ternary {
+        q: Buf<u8>,
+        scale: Buf<f32>,
+    },
 }
 
 /// y = W x, де W має форму [out_dim, in_dim] (row-major).
@@ -164,15 +230,42 @@ fn dot_q4(q: &[u8], scale: &[f32], x: &[f32]) -> f32 {
     total
 }
 
+/// Тернарний рядок без множень: Σ x_j для w=+1 мінус Σ x_j для w=-1.
+/// Бітова маска (усі одиниці або нулі) обирає x_j без розгалужень, тож цикл векторизується.
+#[inline(always)]
+fn dot_ternary(q: &[u8], x: &[f32]) -> f32 {
+    let mut pos = [0f32; 16];
+    let mut neg = [0f32; 16];
+    for (bytes, xs) in q.chunks_exact(16).zip(x.chunks_exact(TERNARY_BLOCK)) {
+        for k in 0..4 {
+            let xk = &xs[k * 16..k * 16 + 16];
+            for j in 0..16 {
+                let code = (bytes[j] >> (2 * k)) as u32;
+                let xb = xk[j].to_bits();
+                pos[j] += f32::from_bits(xb & 0u32.wrapping_sub(code & 1));
+                neg[j] += f32::from_bits(xb & 0u32.wrapping_sub((code >> 1) & 1));
+            }
+        }
+    }
+    pos.iter().sum::<f32>() - neg.iter().sum::<f32>()
+}
+
 impl Linear {
     pub fn new(in_dim: usize, out_dim: usize, rng: &mut Rng) -> Self {
+        if PLACEHOLDER.with(|p| p.get()) {
+            return Self::placeholder(in_dim, out_dim);
+        }
         let std = 1.0 / (in_dim as f32).sqrt();
         Self::from_weights(in_dim, out_dim, rng.normal_vec(in_dim * out_dim, std))
     }
 
     pub fn from_weights(in_dim: usize, out_dim: usize, w: Vec<f32>) -> Self {
         assert_eq!(w.len(), in_dim * out_dim);
-        Linear { in_dim, out_dim, weights: Weights::F32(w.into()) }
+        Linear {
+            in_dim,
+            out_dim,
+            weights: Weights::F32(w.into()),
+        }
     }
 
     /// Шар із готового сховища (наприклад, з mmap). Перевіряє розміри.
@@ -184,15 +277,28 @@ impl Linear {
             Weights::F32(w) => w.len() == n,
             Weights::Bf16(w) | Weights::F16(w) => w.len() == n,
             Weights::Int8 { q, scale } => q.len() == n && scale.len() == out_dim,
-            Weights::Int4 { q, scale } => q.len() == groups * 16 && scale.len() == groups && in_dim % GROUP == 0,
+            Weights::Int4 { q, scale } => {
+                q.len() == groups * 16 && scale.len() == groups && in_dim % GROUP == 0
+            }
+            Weights::Ternary { q, scale } => {
+                in_dim % TERNARY_BLOCK == 0 && q.len() == n / 4 && scale.len() == out_dim
+            }
         };
         anyhow::ensure!(ok, "розміри ваг не відповідають шару {out_dim}×{in_dim}");
-        Ok(Linear { in_dim, out_dim, weights })
+        Ok(Linear {
+            in_dim,
+            out_dim,
+            weights,
+        })
     }
 
     /// Порожній шар-заглушка (заповнюється завантажувачем).
     pub fn placeholder(in_dim: usize, out_dim: usize) -> Self {
-        Linear { in_dim, out_dim, weights: Weights::F32(Vec::new().into()) }
+        Linear {
+            in_dim,
+            out_dim,
+            weights: Weights::F32(Vec::new().into()),
+        }
     }
 
     pub fn precision(&self) -> Precision {
@@ -203,6 +309,7 @@ impl Linear {
             Weights::F16(_) => Precision::F16,
             Weights::Int8 { .. } => Precision::Int8,
             Weights::Int4 { .. } => Precision::Int4,
+            Weights::Ternary { .. } => Precision::Ternary,
         }
     }
 
@@ -218,6 +325,7 @@ impl Linear {
             Weights::Bf16(w) | Weights::F16(w) => w.len() * 2,
             Weights::Int8 { q, scale } => q.len() + scale.len() * 4,
             Weights::Int4 { q, scale } => q.len() + scale.len() * 4,
+            Weights::Ternary { q, scale } => q.len() + scale.len() * 4,
         }
     }
 
@@ -228,6 +336,7 @@ impl Linear {
             Weights::Bf16(w) | Weights::F16(w) => w.is_mapped(),
             Weights::Int8 { q, .. } => q.is_mapped(),
             Weights::Int4 { q, .. } => q.is_mapped(),
+            Weights::Ternary { q, .. } => q.is_mapped(),
         }
     }
 
@@ -262,6 +371,18 @@ impl Linear {
                 let nib = if k < 16 { b & 0x0F } else { b >> 4 };
                 (nib as f32 - 8.0) * scale[g]
             }
+            Weights::Ternary { q, scale } => {
+                let (r, c) = (idx / self.in_dim, idx % self.in_dim);
+                let (blk, k) = (c / TERNARY_BLOCK, c % TERNARY_BLOCK);
+                let byte = q[r * self.in_dim / 4 + blk * 16 + k % 16];
+                let code = (byte >> (2 * (k / 16))) & 3;
+                let v = match code {
+                    1 => 1.0,
+                    2 => -1.0,
+                    _ => 0.0,
+                };
+                v * scale[r]
+            }
         }
     }
 
@@ -269,7 +390,11 @@ impl Linear {
     #[inline(always)]
     fn rows(&self, row: impl Fn(usize) -> f32 + Sync + Send) -> Vec<f32> {
         if self.params() >= PAR_MIN_WORK {
-            (0..self.out_dim).into_par_iter().with_min_len(8).map(row).collect()
+            (0..self.out_dim)
+                .into_par_iter()
+                .with_min_len(8)
+                .map(row)
+                .collect()
         } else {
             (0..self.out_dim).map(row).collect()
         }
@@ -281,15 +406,33 @@ impl Linear {
         match &self.weights {
             Weights::F64(w) => {
                 let x64: Vec<f64> = x.iter().map(|&v| v as f64).collect();
-                self.rows(|r| w[r * n..(r + 1) * n].iter().zip(&x64).map(|(a, b)| a * b).sum::<f64>() as f32)
+                self.rows(|r| {
+                    w[r * n..(r + 1) * n]
+                        .iter()
+                        .zip(&x64)
+                        .map(|(a, b)| a * b)
+                        .sum::<f64>() as f32
+                })
             }
             Weights::F32(w) => self.rows(|r| dot_f32(&w[r * n..(r + 1) * n], x)),
             Weights::Bf16(w) => self.rows(|r| dot_bf16(&w[r * n..(r + 1) * n], x)),
             Weights::F16(w) => self.rows(|r| dot_f16(&w[r * n..(r + 1) * n], x)),
-            Weights::Int8 { q, scale } => self.rows(|r| dot_i8(&q[r * n..(r + 1) * n], x) * scale[r]),
+            Weights::Int8 { q, scale } => {
+                self.rows(|r| dot_i8(&q[r * n..(r + 1) * n], x) * scale[r])
+            }
             Weights::Int4 { q, scale } => {
                 let gpr = n / GROUP; // груп на рядок (in_dim кратний 32)
-                self.rows(|r| dot_q4(&q[r * gpr * 16..(r + 1) * gpr * 16], &scale[r * gpr..(r + 1) * gpr], x))
+                self.rows(|r| {
+                    dot_q4(
+                        &q[r * gpr * 16..(r + 1) * gpr * 16],
+                        &scale[r * gpr..(r + 1) * gpr],
+                        x,
+                    )
+                })
+            }
+            Weights::Ternary { q, scale } => {
+                let bpr = n / 4; // байтів на рядок
+                self.rows(|r| dot_ternary(&q[r * bpr..(r + 1) * bpr], x) * scale[r])
             }
         }
     }
@@ -297,10 +440,21 @@ impl Linear {
     /// Додає до ваг поправку (наприклад, LoRA: scale · B·A). Лише для f32/f64 —
     /// адаптер вливається до квантизації.
     pub fn add_delta(&mut self, delta: &[f32]) -> anyhow::Result<()> {
-        anyhow::ensure!(delta.len() == self.params(), "розмір поправки не збігається з шаром");
+        anyhow::ensure!(
+            delta.len() == self.params(),
+            "розмір поправки не збігається з шаром"
+        );
         match &mut self.weights {
-            Weights::F32(w) => w.make_mut().iter_mut().zip(delta).for_each(|(a, d)| *a += d),
-            Weights::F64(w) => w.make_mut().iter_mut().zip(delta).for_each(|(a, d)| *a += *d as f64),
+            Weights::F32(w) => w
+                .make_mut()
+                .iter_mut()
+                .zip(delta)
+                .for_each(|(a, d)| *a += d),
+            Weights::F64(w) => w
+                .make_mut()
+                .iter_mut()
+                .zip(delta)
+                .for_each(|(a, d)| *a += *d as f64),
             _ => anyhow::bail!("адаптер можна влити лише в f32/f64-ваги (до квантизації)"),
         }
         Ok(())
@@ -311,6 +465,9 @@ impl Linear {
         if p == self.precision() {
             return self.clone();
         }
+        if p == Precision::Ternary && self.in_dim % TERNARY_BLOCK != 0 {
+            return self.quantized(Precision::Int8);
+        }
         if p == Precision::Int4 && self.in_dim % GROUP != 0 {
             // int4 вимагає рядків, кратних групі; інакше лишаємо int8.
             return self.quantized(Precision::Int8);
@@ -319,8 +476,18 @@ impl Linear {
         let weights = match p {
             Precision::F64 => Weights::F64(self.weights_f64().into()),
             Precision::F32 => Weights::F32(w.into()),
-            Precision::Bf16 => Weights::Bf16(w.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect::<Vec<_>>().into()),
-            Precision::F16 => Weights::F16(w.iter().map(|&v| f16::from_f32(v).to_bits()).collect::<Vec<_>>().into()),
+            Precision::Bf16 => Weights::Bf16(
+                w.iter()
+                    .map(|&v| half::bf16::from_f32(v).to_bits())
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            Precision::F16 => Weights::F16(
+                w.iter()
+                    .map(|&v| f16::from_f32(v).to_bits())
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
             Precision::Int8 => {
                 let mut q = Vec::with_capacity(w.len());
                 let mut scale = Vec::with_capacity(self.out_dim);
@@ -328,9 +495,15 @@ impl Linear {
                     let max = row.iter().fold(0f32, |m, v| m.max(v.abs()));
                     let s = if max == 0.0 { 1.0 } else { max / 127.0 };
                     scale.push(s);
-                    q.extend(row.iter().map(|v| (v / s).round().clamp(-127.0, 127.0) as i8));
+                    q.extend(
+                        row.iter()
+                            .map(|v| (v / s).round().clamp(-127.0, 127.0) as i8),
+                    );
                 }
-                Weights::Int8 { q: q.into(), scale: scale.into() }
+                Weights::Int8 {
+                    q: q.into(),
+                    scale: scale.into(),
+                }
             }
             Precision::Int4 => {
                 let groups = w.len().div_ceil(GROUP);
@@ -342,13 +515,48 @@ impl Linear {
                     for (k, v) in vals.iter().enumerate() {
                         let nib = ((v / s).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
                         let b = &mut q[g * 16 + k % 16];
-                        *b = if k < 16 { (*b & 0xF0) | nib } else { (*b & 0x0F) | (nib << 4) };
+                        *b = if k < 16 {
+                            (*b & 0xF0) | nib
+                        } else {
+                            (*b & 0x0F) | (nib << 4)
+                        };
                     }
                 }
-                Weights::Int4 { q: q.into(), scale: scale.into() }
+                Weights::Int4 {
+                    q: q.into(),
+                    scale: scale.into(),
+                }
+            }
+            Precision::Ternary => {
+                // BitNet b1.58: масштаб = середнє |w| рядка, w_q = round(clamp(w / масштаб, -1, 1)).
+                let n = self.in_dim;
+                let mut q = vec![0u8; w.len() / 4];
+                let mut scale = Vec::with_capacity(self.out_dim);
+                for (r, row) in w.chunks(n).enumerate() {
+                    let s = (row.iter().map(|v| v.abs()).sum::<f32>() / n as f32).max(1e-8);
+                    scale.push(s);
+                    for (c, v) in row.iter().enumerate() {
+                        let t = (v / s).round().clamp(-1.0, 1.0) as i32;
+                        let code: u8 = match t {
+                            1 => 1,
+                            -1 => 2,
+                            _ => 0,
+                        };
+                        let (blk, k) = (c / TERNARY_BLOCK, c % TERNARY_BLOCK);
+                        q[r * n / 4 + blk * 16 + k % 16] |= code << (2 * (k / 16));
+                    }
+                }
+                Weights::Ternary {
+                    q: q.into(),
+                    scale: scale.into(),
+                }
             }
         };
-        Linear { in_dim: self.in_dim, out_dim: self.out_dim, weights }
+        Linear {
+            in_dim: self.in_dim,
+            out_dim: self.out_dim,
+            weights,
+        }
     }
 }
 
@@ -407,5 +615,10 @@ mod tests {
         assert_eq!(h.bytes() * 2, l.bytes());
         assert_eq!(bf.bytes() * 2, l.bytes());
         assert!(q4.bytes() * 5 < l.bytes());
+        // Тернарні: ядро без множень має збігатися з поелементним декодуванням.
+        let t = l.quantized(Precision::Ternary);
+        let dense = Linear::from_weights(64, 48, t.weights_f32());
+        assert!(rel_err(&dense.forward(&x), &t.forward(&x)) < 1e-5);
+        assert!(t.bytes() * 10 < l.bytes());
     }
 }

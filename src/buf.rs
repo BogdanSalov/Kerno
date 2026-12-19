@@ -12,7 +12,11 @@ use memmap2::Mmap;
 #[derive(Clone)]
 pub enum Buf<T: Pod> {
     Owned(Vec<T>),
-    Mapped { map: Arc<Mmap>, offset: usize, len: usize },
+    Mapped {
+        map: Arc<Mmap>,
+        offset: usize,
+        len: usize,
+    },
 }
 
 impl<T: Pod> Buf<T> {
@@ -22,10 +26,15 @@ impl<T: Pod> Buf<T> {
         let len = bytes / size;
         let ptr = unsafe { map.as_ptr().add(offset) };
         if (ptr as usize) % std::mem::align_of::<T>() == 0 {
-            Buf::Mapped { map: Arc::clone(map), offset, len }
+            Buf::Mapped {
+                map: Arc::clone(map),
+                offset,
+                len,
+            }
         } else {
             let mut v = vec![T::zeroed(); len];
-            bytemuck::cast_slice_mut::<T, u8>(&mut v).copy_from_slice(&map[offset..offset + len * size]);
+            bytemuck::cast_slice_mut::<T, u8>(&mut v)
+                .copy_from_slice(&map[offset..offset + len * size]);
             Buf::Owned(v)
         }
     }

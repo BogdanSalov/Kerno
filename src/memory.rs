@@ -74,7 +74,13 @@ pub fn embed_text(text: &str, dim: usize) -> Vec<f32> {
     let norm: String = text
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     let mut v = vec![0.0f32; dim];
     let mut add = |s: &str, w: f32| {
@@ -152,19 +158,30 @@ pub fn extract_facts(user_text: &str) -> Vec<(String, String, bool)> {
 
 impl MemoryStore {
     pub fn new(dim: usize) -> Self {
-        MemoryStore { dim, facts: Vec::new(), next_id: 1, session: 1 }
+        MemoryStore {
+            dim,
+            facts: Vec::new(),
+            next_id: 1,
+            session: 1,
+        }
     }
 
     pub fn write(&mut self, key: &str, text: &str, multi: bool) -> WriteOutcome {
         let emb = embed_text(text, self.dim);
-        if let Some(f) = self.facts.iter_mut().find(|f| f.text.eq_ignore_ascii_case(text) || cosine(&f.emb, &emb) > 0.95) {
+        if let Some(f) = self
+            .facts
+            .iter_mut()
+            .find(|f| f.text.eq_ignore_ascii_case(text) || cosine(&f.emb, &emb) > 0.95)
+        {
             f.strength = (f.strength + 0.2).min(1.0);
             return WriteOutcome::Duplicate;
         }
         let mut outcome = WriteOutcome::Added;
         if !multi {
             if let Some(i) = self.facts.iter().position(|f| f.key == key) {
-                outcome = WriteOutcome::Replaced { old: self.facts.remove(i).text };
+                outcome = WriteOutcome::Replaced {
+                    old: self.facts.remove(i).text,
+                };
             }
         }
         self.facts.push(Fact {
@@ -189,7 +206,11 @@ impl MemoryStore {
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                let boost = if f.kind == MemKind::Semantic { 1.1 } else { 1.0 };
+                let boost = if f.kind == MemKind::Semantic {
+                    1.1
+                } else {
+                    1.0
+                };
                 (cosine(&q, &f.emb) * (0.5 + 0.5 * f.strength) * boost, i)
             })
             .filter(|(s, _)| *s > 0.12)
@@ -202,7 +223,11 @@ impl MemoryStore {
                 let f = &mut self.facts[i];
                 f.hits += 1;
                 f.recent_hits += 1;
-                Recalled { text: f.text.clone(), score: s, kind: f.kind }
+                Recalled {
+                    text: f.text.clone(),
+                    score: s,
+                    kind: f.kind,
+                }
             })
             .collect()
     }
@@ -228,7 +253,8 @@ impl MemoryStore {
         // Злиття близьких фактів (залишаємо новіший).
         let mut i = 0;
         while i < self.facts.len() {
-            let dup = (i + 1..self.facts.len()).any(|j| cosine(&self.facts[i].emb, &self.facts[j].emb) > 0.9);
+            let dup = (i + 1..self.facts.len())
+                .any(|j| cosine(&self.facts[i].emb, &self.facts[j].emb) > 0.9);
             if dup {
                 self.facts.remove(i);
                 rep.merged += 1;
@@ -277,7 +303,10 @@ mod tests {
     #[test]
     fn extracts_writes_and_recalls() {
         let mut m = MemoryStore::new(256);
-        write_all(&mut m, "Привіт! Мене звати Богдан. Я живу в Києві. Я люблю Rust. Як справи?");
+        write_all(
+            &mut m,
+            "Привіт! Мене звати Богдан. Я живу в Києві. Я люблю Rust. Як справи?",
+        );
         assert_eq!(m.facts.len(), 3);
         let r = m.retrieve("Як мене звати?", 1);
         assert!(r[0].text.contains("Богдан"), "{r:?}");
@@ -307,7 +336,10 @@ mod tests {
         assert_eq!(name.kind, MemKind::Semantic);
         m.consolidate();
         m.consolidate();
-        assert!(m.facts.iter().all(|f| f.key != "learning"), "невикористаний факт має забутися");
+        assert!(
+            m.facts.iter().all(|f| f.key != "learning"),
+            "невикористаний факт має забутися"
+        );
         assert!(m.facts.iter().any(|f| f.key == "name"));
     }
 }

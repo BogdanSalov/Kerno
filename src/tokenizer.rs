@@ -10,7 +10,14 @@
 use std::path::Path;
 
 /// Службові токени BPE-словника; порядок задає їхні id (0..6).
-pub const SPECIAL_TOKENS: [&str; 6] = ["<pad>", "<bos>", "<eos>", "<|user|>", "<|assistant|>", "<think>"];
+pub const SPECIAL_TOKENS: [&str; 6] = [
+    "<pad>",
+    "<bos>",
+    "<eos>",
+    "<|user|>",
+    "<|assistant|>",
+    "<think>",
+];
 
 // Байтовий словник: 0..=255 — байти, далі службові.
 pub const BOS: u32 = 256;
@@ -45,13 +52,18 @@ pub fn encode(text: &str) -> Vec<u32> {
 
 /// Байтове декодування, пропускає службові токени; некоректний UTF-8 замінюється на �.
 pub fn decode(tokens: &[u32]) -> String {
-    let bytes: Vec<u8> = tokens.iter().filter(|&&t| t < 256).map(|&t| t as u8).collect();
+    let bytes: Vec<u8> = tokens
+        .iter()
+        .filter(|&&t| t < 256)
+        .map(|&t| t as u8)
+        .collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
 impl Tokenizer {
     pub fn from_file(path: &Path) -> anyhow::Result<Self> {
-        let tok = tokenizers::Tokenizer::from_file(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let tok = tokenizers::Tokenizer::from_file(path)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let id = |s: &str| {
             tok.token_to_id(s)
                 .ok_or_else(|| anyhow::anyhow!("у токенізаторі немає службового токена {s}"))
@@ -69,7 +81,14 @@ impl Tokenizer {
 
     pub fn specials(&self) -> Specials {
         match self {
-            Tokenizer::Bytes => Specials { pad: PAD, bos: BOS, eos: EOS, user: USER, assistant: SEP, think: THINK },
+            Tokenizer::Bytes => Specials {
+                pad: PAD,
+                bos: BOS,
+                eos: EOS,
+                user: USER,
+                assistant: SEP,
+                think: THINK,
+            },
             Tokenizer::Bpe(_, sp) => *sp,
         }
     }
@@ -85,7 +104,10 @@ impl Tokenizer {
     pub fn encode(&self, text: &str) -> Vec<u32> {
         match self {
             Tokenizer::Bytes => encode(text),
-            Tokenizer::Bpe(t, _) => t.encode(text, false).map(|e| e.get_ids().to_vec()).unwrap_or_default(),
+            Tokenizer::Bpe(t, _) => t
+                .encode(text, false)
+                .map(|e| e.get_ids().to_vec())
+                .unwrap_or_default(),
         }
     }
 

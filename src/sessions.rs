@@ -28,7 +28,10 @@ pub struct Turn {
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -43,28 +46,46 @@ impl SessionLog {
 
     pub fn append(&self, user: &str, turn: &Turn) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let mut f = OpenOptions::new().create(true).append(true).open(self.file(user))?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.file(user))?;
         writeln!(f, "{}", serde_json::to_string(turn)?)?;
         Ok(())
     }
 
     pub fn load(&self, user: &str) -> Vec<Turn> {
         std::fs::read_to_string(self.file(user))
-            .map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+            .map(|s| {
+                s.lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     /// Ставить оцінку й виправлення репліці. Повертає false, якщо репліку не знайдено.
-    pub fn feedback(&self, user: &str, id: &str, rating: Option<i8>, correction: Option<String>) -> Result<bool> {
+    pub fn feedback(
+        &self,
+        user: &str,
+        id: &str,
+        rating: Option<i8>,
+        correction: Option<String>,
+    ) -> Result<bool> {
         let mut turns = self.load(user);
-        let Some(t) = turns.iter_mut().find(|t| t.id == id) else { return Ok(false) };
+        let Some(t) = turns.iter_mut().find(|t| t.id == id) else {
+            return Ok(false);
+        };
         if rating.is_some() {
             t.rating = rating;
         }
         if let Some(c) = correction.filter(|c| !c.trim().is_empty()) {
             t.correction = Some(c);
         }
-        let body: String = turns.iter().map(|t| serde_json::to_string(t).unwrap() + "\n").collect();
+        let body: String = turns
+            .iter()
+            .map(|t| serde_json::to_string(t).unwrap() + "\n")
+            .collect();
         let tmp = self.file(user).with_extension("jsonl.tmp");
         std::fs::write(&tmp, body)?;
         std::fs::rename(tmp, self.file(user))?;
@@ -127,7 +148,11 @@ pub fn looks_ok(text: &str) -> bool {
 /// - 👍 — вчимося на відповіді моделі;
 /// - без оцінки — лише якщо `include_unrated`;
 /// - відповіді, що не проходять [`looks_ok`], і дублікати відкидаються.
-pub fn select_training_pairs(turns: &[Turn], since_ms: u64, include_unrated: bool) -> (Vec<TrainPair>, FilterReport) {
+pub fn select_training_pairs(
+    turns: &[Turn],
+    since_ms: u64,
+    include_unrated: bool,
+) -> (Vec<TrainPair>, FilterReport) {
     let mut rep = FilterReport::default();
     let mut out: Vec<TrainPair> = Vec::new();
     for t in turns.iter().filter(|t| t.ts > since_ms) {
@@ -156,7 +181,11 @@ pub fn select_training_pairs(turns: &[Turn], since_ms: u64, include_unrated: boo
             rep.duplicates += 1;
             continue;
         }
-        out.push(TrainPair { user: t.user.clone(), target, memory: t.memory.clone() });
+        out.push(TrainPair {
+            user: t.user.clone(),
+            target,
+            memory: t.memory.clone(),
+        });
     }
     rep.used = out.len();
     (out, rep)
@@ -183,16 +212,37 @@ mod tests {
         let turns = vec![
             turn("1", 10, "Вас звати Богдан.", Some(1), None),
             turn("2", 11, "Не знаю.", Some(-1), None),
-            turn("3", 12, "щось не те", Some(-1), Some("Вас звати Богдан, ви з Києва.")),
+            turn(
+                "3",
+                12,
+                "щось не те",
+                Some(-1),
+                Some("Вас звати Богдан, ви з Києва."),
+            ),
             turn("4", 13, "Добре.", None, None),
             turn("5", 14, ";;;1FǊ\u{FFFD}", Some(1), None),
-            turn("6", 15, "так так так так так так так так так так", Some(1), None),
+            turn(
+                "6",
+                15,
+                "так так так так так так так так так так",
+                Some(1),
+                None,
+            ),
             turn("7", 16, "Вас звати Богдан.", Some(1), None),
             turn("8", 5, "Старе.", Some(1), None),
         ];
         let (pairs, r) = select_training_pairs(&turns, 9, false);
         assert_eq!(pairs.len(), 2);
         assert_eq!(pairs[1].target, "Вас звати Богдан, ви з Києва.");
-        assert_eq!((r.total, r.skipped_negative, r.skipped_unrated, r.skipped_quality, r.duplicates), (7, 1, 1, 2, 1));
+        assert_eq!(
+            (
+                r.total,
+                r.skipped_negative,
+                r.skipped_unrated,
+                r.skipped_quality,
+                r.duplicates
+            ),
+            (7, 1, 1, 2, 1)
+        );
     }
 }

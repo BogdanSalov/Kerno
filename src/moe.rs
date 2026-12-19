@@ -38,6 +38,14 @@ impl Expert {
             ("expert", &mut self.w_down),
         ]
     }
+
+    fn linears(&self) -> Vec<(&'static str, &Linear)> {
+        vec![
+            ("expert", &self.w_gate),
+            ("expert", &self.w_up),
+            ("expert", &self.w_down),
+        ]
+    }
 }
 
 #[derive(Clone)]
@@ -53,7 +61,9 @@ impl MoE {
         assert!(top_k <= n_experts);
         MoE {
             router: Linear::new(d_model, n_experts, rng),
-            experts: (0..n_experts).map(|_| Expert::new(d_model, d_ff, rng)).collect(),
+            experts: (0..n_experts)
+                .map(|_| Expert::new(d_model, d_ff, rng))
+                .collect(),
             shared: Expert::new(d_model, d_ff, rng),
             top_k,
         }
@@ -79,7 +89,9 @@ impl MoE {
     }
 
     pub fn total_params(&self) -> usize {
-        self.router.params() + self.shared.params() + self.experts.iter().map(|e| e.params()).sum::<usize>()
+        self.router.params()
+            + self.shared.params()
+            + self.experts.iter().map(|e| e.params()).sum::<usize>()
     }
 
     /// Параметри, що реально працюють на один токен.
@@ -92,6 +104,15 @@ impl MoE {
         v.extend(self.shared.linears_mut());
         for e in self.experts.iter_mut() {
             v.extend(e.linears_mut());
+        }
+        v
+    }
+
+    pub fn linears(&self) -> Vec<(&'static str, &Linear)> {
+        let mut v: Vec<(&'static str, &Linear)> = vec![("router", &self.router)];
+        v.extend(self.shared.linears());
+        for e in self.experts.iter() {
+            v.extend(e.linears());
         }
         v
     }

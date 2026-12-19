@@ -16,9 +16,26 @@ pub struct Route {
 }
 
 const HARD_WORDS: &[&str] = &[
-    "чому", "поясни", "доведи", "порівняй", "порахуй", "обчисли", "розв'яжи", "розвяжи",
-    "проаналізуй", "алгоритм", "крок за кроком", "спроєктуй", "оптимізуй",
-    "why", "explain", "prove", "compare", "calculate", "solve", "step by step",
+    "чому",
+    "поясни",
+    "доведи",
+    "порівняй",
+    "порахуй",
+    "обчисли",
+    "розв'яжи",
+    "розвяжи",
+    "проаналізуй",
+    "алгоритм",
+    "крок за кроком",
+    "спроєктуй",
+    "оптимізуй",
+    "why",
+    "explain",
+    "prove",
+    "compare",
+    "calculate",
+    "solve",
+    "step by step",
 ];
 
 /// Евристичний роутер. У реальній системі тут була б мала модель-класифікатор,
@@ -33,7 +50,11 @@ pub fn route(query: &str) -> Route {
         score += 1;
         reasons.push(format!("довгий запит ({words} слів)"));
     }
-    let hits: Vec<&str> = HARD_WORDS.iter().copied().filter(|w| q.contains(w)).collect();
+    let hits: Vec<&str> = HARD_WORDS
+        .iter()
+        .copied()
+        .filter(|w| q.contains(w))
+        .collect();
     if !hits.is_empty() {
         score += 2;
         reasons.push(format!("слова-маркери: {}", hits.join(", ")));
@@ -53,8 +74,16 @@ pub fn route(query: &str) -> Route {
         reasons.push("є код".into());
     }
 
-    let complexity = if score >= 2 { Complexity::Complex } else { Complexity::Simple };
-    Route { complexity, score, reasons }
+    let complexity = if score >= 2 {
+        Complexity::Complex
+    } else {
+        Complexity::Simple
+    };
+    Route {
+        complexity,
+        score,
+        reasons,
+    }
 }
 
 #[cfg(test)]
@@ -65,7 +94,13 @@ mod tests {
     fn routes_simple_and_complex() {
         assert_eq!(route("Привіт!").complexity, Complexity::Simple);
         assert_eq!(route("Як мене звати?").complexity, Complexity::Simple);
-        assert_eq!(route("Поясни, чому небо синє").complexity, Complexity::Complex);
-        assert_eq!(route("Скільки буде 17*23+4?").complexity, Complexity::Complex);
+        assert_eq!(
+            route("Поясни, чому небо синє").complexity,
+            Complexity::Complex
+        );
+        assert_eq!(
+            route("Скільки буде 17*23+4?").complexity,
+            Complexity::Complex
+        );
     }
 }

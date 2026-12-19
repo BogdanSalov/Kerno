@@ -73,7 +73,13 @@ impl KvCache {
 }
 
 impl AttnLayer {
-    pub fn new(d_model: usize, n_heads: usize, n_kv_heads: usize, window: usize, rng: &mut Rng) -> Self {
+    pub fn new(
+        d_model: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        window: usize,
+        rng: &mut Rng,
+    ) -> Self {
         assert_eq!(d_model % n_heads, 0);
         assert_eq!(n_heads % n_kv_heads, 0);
         let head_dim = d_model / n_heads;
@@ -135,6 +141,15 @@ impl AttnLayer {
             ("attn", &mut self.wo),
         ]
     }
+
+    pub fn linears(&self) -> Vec<(&'static str, &Linear)> {
+        vec![
+            ("attn", &self.wq),
+            ("attn", &self.wk),
+            ("attn", &self.wv),
+            ("attn", &self.wo),
+        ]
+    }
 }
 
 /// Cross-attention з токена на короткий набір memory tokens (як у Flamingo/RETRO).
@@ -165,7 +180,10 @@ impl CrossAttn {
 
     /// K і V для memory tokens: рахуються один раз на репліку, а не на кожен токен.
     pub fn memory_kv(&self, memory: &[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
-        (memory.iter().map(|m| self.wk.forward(m)).collect(), memory.iter().map(|m| self.wv.forward(m)).collect())
+        (
+            memory.iter().map(|m| self.wk.forward(m)).collect(),
+            memory.iter().map(|m| self.wv.forward(m)).collect(),
+        )
     }
 
     pub fn forward(&self, x: &[f32], memory: &[Vec<f32>]) -> Vec<f32> {
@@ -183,7 +201,10 @@ impl CrossAttn {
         let mut out = vec![0.0; self.n_heads * hd];
         for h in 0..self.n_heads {
             let r = h * hd..(h + 1) * hd;
-            let mut s: Vec<f32> = ks.iter().map(|k| dot(&q[r.clone()], &k[r.clone()]) * scale).collect();
+            let mut s: Vec<f32> = ks
+                .iter()
+                .map(|k| dot(&q[r.clone()], &k[r.clone()]) * scale)
+                .collect();
             softmax_inplace(&mut s);
             for (j, v) in vs.iter().enumerate() {
                 for d in r.clone() {
@@ -201,6 +222,15 @@ impl CrossAttn {
             ("attn", &mut self.wk),
             ("attn", &mut self.wv),
             ("attn", &mut self.wo),
+        ]
+    }
+
+    pub fn linears(&self) -> Vec<(&'static str, &Linear)> {
+        vec![
+            ("attn", &self.wq),
+            ("attn", &self.wk),
+            ("attn", &self.wv),
+            ("attn", &self.wo),
         ]
     }
 }

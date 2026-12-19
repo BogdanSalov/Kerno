@@ -27,8 +27,12 @@ pub struct Batch {
 
 impl TokenDataset {
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| format!("не вдалося прочитати {}", path.display()))?;
-        let tokens: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("не вдалося прочитати {}", path.display()))?;
+        let tokens: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
         Ok(TokenDataset { tokens })
     }
 
@@ -51,9 +55,14 @@ impl TokenDataset {
     /// Випадкові вікна довжини `t`.
     pub fn sample(&self, rng: &mut StdRng, b: usize, t: usize, dev: &Device) -> Result<Batch> {
         if self.tokens.len() <= t + 1 {
-            bail!("у датасеті лише {} токенів, а seq_len = {t}", self.tokens.len());
+            bail!(
+                "у датасеті лише {} токенів, а seq_len = {t}",
+                self.tokens.len()
+            );
         }
-        let starts: Vec<usize> = (0..b).map(|_| rng.random_range(0..self.tokens.len() - t - 1)).collect();
+        let starts: Vec<usize> = (0..b)
+            .map(|_| rng.random_range(0..self.tokens.len() - t - 1))
+            .collect();
         self.make(&starts, t, dev)
     }
 
@@ -93,8 +102,16 @@ impl Dialog {
     pub fn single(user: &str, assistant: &str, memory: Vec<String>) -> Self {
         Dialog {
             messages: vec![
-                Message { role: "user".into(), content: user.into(), think: false },
-                Message { role: "assistant".into(), content: assistant.into(), think: false },
+                Message {
+                    role: "user".into(),
+                    content: user.into(),
+                    think: false,
+                },
+                Message {
+                    role: "assistant".into(),
+                    content: assistant.into(),
+                    think: false,
+                },
             ],
             memory,
         }
@@ -119,15 +136,29 @@ pub struct SftDataset {
 
 impl SftDataset {
     pub fn load(path: &Path, tok: &Tokenizer, mem_dim: usize, max_memory: usize) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("не вдалося прочитати {}", path.display()))?;
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("не вдалося прочитати {}", path.display()))?;
         let mut dialogs = Vec::new();
-        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-            dialogs.push(serde_json::from_str::<Dialog>(line).with_context(|| format!("{}:{}", path.display(), n + 1))?);
+        for (n, line) in text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+        {
+            dialogs.push(
+                serde_json::from_str::<Dialog>(line)
+                    .with_context(|| format!("{}:{}", path.display(), n + 1))?,
+            );
         }
-        Self::from_dialogs(&dialogs, tok, mem_dim, max_memory).with_context(|| path.display().to_string())
+        Self::from_dialogs(&dialogs, tok, mem_dim, max_memory)
+            .with_context(|| path.display().to_string())
     }
 
-    pub fn from_dialogs(dialogs: &[Dialog], tok: &Tokenizer, mem_dim: usize, max_memory: usize) -> Result<Self> {
+    pub fn from_dialogs(
+        dialogs: &[Dialog],
+        tok: &Tokenizer,
+        mem_dim: usize,
+        max_memory: usize,
+    ) -> Result<Self> {
         let sp = tok.specials();
         let mut examples = Vec::new();
         for (n, d) in dialogs.iter().enumerate() {
@@ -155,15 +186,27 @@ impl SftDataset {
                         ids.extend(enc);
                         ids.push(sp.eos);
                     }
-                    r => bail!("діалог {}: невідома роль {r:?} (очікується user або assistant)", n + 1),
+                    r => bail!(
+                        "діалог {}: невідома роль {r:?} (очікується user або assistant)",
+                        n + 1
+                    ),
                 }
             }
-            examples.push(SftExample { ids, mask, memory: d.memory.clone() });
+            examples.push(SftExample {
+                ids,
+                mask,
+                memory: d.memory.clone(),
+            });
         }
         if examples.is_empty() {
             bail!("немає жодного діалогу");
         }
-        Ok(SftDataset { examples, pad: sp.pad, mem_dim, max_memory })
+        Ok(SftDataset {
+            examples,
+            pad: sp.pad,
+            mem_dim,
+            max_memory,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -177,10 +220,18 @@ impl SftDataset {
     fn make(&self, idx: &[usize], t: usize, dev: &Device) -> Result<Batch> {
         let b = idx.len();
         // Обрізаємо батч до найдовшого діалогу: короткі приклади не ганяємо через сотні паддінгів.
-        let longest = idx.iter().map(|&i| self.examples[i].ids.len()).max().unwrap_or(2);
+        let longest = idx
+            .iter()
+            .map(|&i| self.examples[i].ids.len())
+            .max()
+            .unwrap_or(2);
         let t = t.min(longest.saturating_sub(1).max(1));
         let (mut inp, mut tgt, mut msk) = (Vec::new(), Vec::new(), Vec::new());
-        let m = idx.iter().map(|&i| self.examples[i].memory.len().min(self.max_memory)).max().unwrap_or(0);
+        let m = idx
+            .iter()
+            .map(|&i| self.examples[i].memory.len().min(self.max_memory))
+            .max()
+            .unwrap_or(0);
         let mut mem = vec![0f32; b * m * self.mem_dim];
         let mut mem_mask = vec![0f32; b * m];
         for (bi, &i) in idx.iter().enumerate() {
@@ -216,12 +267,20 @@ impl SftDataset {
     }
 
     pub fn sample(&self, rng: &mut StdRng, b: usize, t: usize, dev: &Device) -> Result<Batch> {
-        let idx: Vec<usize> = (0..b).map(|_| rng.random_range(0..self.examples.len())).collect();
+        let idx: Vec<usize> = (0..b)
+            .map(|_| rng.random_range(0..self.examples.len()))
+            .collect();
         self.make(&idx, t, dev)
     }
 
     /// Останні `n_examples` діалогів — фіксований валідаційний набір.
-    pub fn eval_batches(&self, n_examples: usize, b: usize, t: usize, dev: &Device) -> Result<Vec<Batch>> {
+    pub fn eval_batches(
+        &self,
+        n_examples: usize,
+        b: usize,
+        t: usize,
+        dev: &Device,
+    ) -> Result<Vec<Batch>> {
         let start = self.examples.len().saturating_sub(n_examples);
         let idx: Vec<usize> = (start..self.examples.len()).collect();
         idx.chunks(b).map(|c| self.make(c, t, dev)).collect()

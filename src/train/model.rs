@@ -12,7 +12,9 @@
 //! Імена тензорів збігаються з тими, що читає [`crate::checkpoint`].
 
 use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, Var, D};
-use candle_nn::{embedding, linear_no_bias, ops::softmax_last_dim, Embedding, Init, Linear, VarBuilder, VarMap};
+use candle_nn::{
+    embedding, linear_no_bias, ops::softmax_last_dim, Embedding, Init, Linear, VarBuilder, VarMap,
+};
 
 use crate::model::Config;
 use crate::ssm::CONV_K;
@@ -23,25 +25,48 @@ pub use crate::adapters::LoraSpec as LoraCfg;
 #[derive(Clone)]
 struct Ctx<'a> {
     vb: VarBuilder<'a>,
+    /// Тернарні ваги (BitNet b1.58) через straight-through estimator.
+    ternary: bool,
     lora: Option<(VarBuilder<'a>, &'a LoraCfg)>,
 }
 
 impl<'a> Ctx<'a> {
     fn pp(&self, s: impl ToString) -> Ctx<'a> {
         let s = s.to_string();
-        Ctx { vb: self.vb.pp(&s), lora: self.lora.as_ref().map(|(v, c)| (v.pp(&s), *c)) }
+        Ctx {
+            vb: self.vb.pp(&s),
+            ternary: self.ternary,
+            lora: self.lora.as_ref().map(|(v, c)| (v.pp(&s), *c)),
+        }
     }
 }
 
 /// Лінійний шар без зсуву з необов'язковим LoRA-адаптером.
 struct Lin {
     base: Linear,
+    ternary: bool,
     lora: Option<(Tensor, Tensor, f64)>,
+}
+
+/// BitNet b1.58: w_q = round(clamp(w / s, -1, 1)) · s, s = середнє |w| рядка.
+/// Straight-through estimator: уперед іде w_q, а градієнт проходить так, ніби квантизації немає.
+fn ternary_ste(w: &Tensor) -> Result<Tensor> {
+    let s = w.abs()?.mean_keepdim(1)?.clamp(1e-8, f64::INFINITY)?;
+    let q = w
+        .broadcast_div(&s)?
+        .round()?
+        .clamp(-1.0, 1.0)?
+        .broadcast_mul(&s)?;
+    w + (q - w)?.detach()
 }
 
 impl Module for Lin {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let y = self.base.forward(x)?;
+        let y = if self.ternary {
+            x.broadcast_matmul(&ternary_ste(self.base.weight())?.t()?)?
+        } else {
+            self.base.forward(x)?
+        };
         match &self.lora {
             Some((a, b, s)) => y + (x.broadcast_matmul(&a.t()?)?.broadcast_matmul(&b.t()?)? * *s)?,
             None => Ok(y),
@@ -56,13 +81,26 @@ fn lin(ctx: &Ctx, in_dim: usize, out_dim: usize, name: &str, kind: &str) -> Resu
             let lv = lv.pp(name);
             let r = cfg.rank;
             // B = 0 на старті: адаптер спочатку нічого не змінює.
-            let a = lv.get_with_hints((r, in_dim), "lora_a", Init::Randn { mean: 0.0, stdev: 1.0 / (in_dim as f64).sqrt() })?;
+            let a = lv.get_with_hints(
+                (r, in_dim),
+                "lora_a",
+                Init::Randn {
+                    mean: 0.0,
+                    stdev: 1.0 / (in_dim as f64).sqrt(),
+                },
+            )?;
             let b = lv.get_with_hints((out_dim, r), "lora_b", Init::Const(0.0))?;
             Some((a, b, cfg.scale()))
         }
         _ => None,
     };
-    Ok(Lin { base, lora })
+    // Як у BitNet: тернарні всі великі матриці, а роутер, голова й проєкція пам'яті — повної точності.
+    let ternary = ctx.ternary && matches!(kind, "ssm" | "expert" | "attn" | "cross");
+    Ok(Lin {
+        base,
+        ternary,
+        lora,
+    })
 }
 
 fn rms_norm(x: &Tensor, w: &Tensor) -> Result<Tensor> {
@@ -102,7 +140,10 @@ fn rope_tables(t: usize, hd: usize, dev: &Device) -> Result<(Tensor, Tensor)> {
             sin.push(theta.sin());
         }
     }
-    Ok((Tensor::from_vec(cos, (t, hd / 2), dev)?, Tensor::from_vec(sin, (t, hd / 2), dev)?))
+    Ok((
+        Tensor::from_vec(cos, (t, hd / 2), dev)?,
+        Tensor::from_vec(sin, (t, hd / 2), dev)?,
+    ))
 }
 
 struct Ssm {
@@ -127,7 +168,14 @@ impl Ssm {
             d_inner: di,
             d_state: ds,
             in_proj: lin(&ctx, d, 2 * di, "in_proj", "ssm")?,
-            conv_w: vb.get_with_hints((di, CONV_K), "conv_w", Init::Randn { mean: 0.0, stdev: 0.5 })?,
+            conv_w: vb.get_with_hints(
+                (di, CONV_K),
+                "conv_w",
+                Init::Randn {
+                    mean: 0.0,
+                    stdev: 0.5,
+                },
+            )?,
             dt_proj: lin(&ctx, di, di, "dt_proj", "ssm")?,
             // dt_bias і a_log перезаписуються S4D/Mamba-ініціалізацією в [`HybridLm::new`].
             dt_bias: vb.get_with_hints(di, "dt_bias", Init::Const(0.0))?,
@@ -148,7 +196,9 @@ impl Ssm {
         let z = uz.narrow(D::Minus1, di, di)?;
 
         // Каузальна згортка: u[t] = Σ_j w[:, j] · u_raw[t - (K-1) + j]
-        let padded = u_raw.transpose(1, 2)?.pad_with_zeros(D::Minus1, CONV_K - 1, 0)?; // [B, di, T+K-1]
+        let padded = u_raw
+            .transpose(1, 2)?
+            .pad_with_zeros(D::Minus1, CONV_K - 1, 0)?; // [B, di, T+K-1]
         let mut acc: Option<Tensor> = None;
         for j in 0..CONV_K {
             let w = self.conv_w.narrow(1, j, 1)?.reshape((1, di, 1))?;
@@ -166,7 +216,10 @@ impl Ssm {
         let a = self.a_log.exp()?.neg()?; // [di, ds]
 
         // Дискретизація для всіх кроків одразу.
-        let da = dt.unsqueeze(3)?.broadcast_mul(&a.reshape((1, 1, di, ds))?)?.exp()?; // [B, T, di, ds]
+        let da = dt
+            .unsqueeze(3)?
+            .broadcast_mul(&a.reshape((1, 1, di, ds))?)?
+            .exp()?; // [B, T, di, ds]
         let dbu = (&dt * &u)?.unsqueeze(3)?.broadcast_mul(&bm.unsqueeze(2)?)?; // [B, T, di, ds]
 
         // Послідовний скан: h_t = dA_t ⊙ h_{t-1} + dBu_t,  y_t = h_t · C_t
@@ -174,7 +227,10 @@ impl Ssm {
         let mut ys = Vec::with_capacity(t);
         for s in 0..t {
             h = ((da.i((.., s))? * &h)? + dbu.i((.., s))?)?;
-            ys.push(h.broadcast_mul(&cm.i((.., s))?.unsqueeze(1)?)?.sum(D::Minus1)?); // [B, di]
+            ys.push(
+                h.broadcast_mul(&cm.i((.., s))?.unsqueeze(1)?)?
+                    .sum(D::Minus1)?,
+            ); // [B, di]
         }
         let y = Tensor::stack(&ys, 1)?; // [B, T, di]
         let y = (y + u.broadcast_mul(&self.d_skip)?)?.mul(&z.silu()?)?;
@@ -211,7 +267,15 @@ impl Attn {
 
     fn mask(&self, t: usize, dev: &Device) -> Result<Tensor> {
         let m: Vec<f32> = (0..t)
-            .flat_map(|i| (0..t).map(move |j| if j <= i && i - j < self.window { 0.0 } else { f32::NEG_INFINITY }))
+            .flat_map(|i| {
+                (0..t).map(move |j| {
+                    if j <= i && i - j < self.window {
+                        0.0
+                    } else {
+                        f32::NEG_INFINITY
+                    }
+                })
+            })
             .collect();
         Tensor::from_vec(m, (t, t), dev)
     }
@@ -225,7 +289,11 @@ impl Attn {
         let v = heads(self.wv.forward(x)?, nkv)?;
         // GQA: голова h читає kv-голову h / group.
         let g = nh / nkv;
-        let expand = |y: Tensor| y.unsqueeze(2)?.expand((b, nkv, g, t, hd))?.reshape((b, nh, t, hd));
+        let expand = |y: Tensor| {
+            y.unsqueeze(2)?
+                .expand((b, nkv, g, t, hd))?
+                .reshape((b, nh, t, hd))
+        };
         let (k, v) = (expand(k)?, expand(v)?);
         let att = (q.matmul(&k.t()?)? / (hd as f64).sqrt())?;
         let att = softmax_last_dim(&att.broadcast_add(&self.mask(t, x.device())?)?)?;
@@ -266,9 +334,24 @@ impl Cross {
         let m = mem.dim(1)?;
         let (nh, hd) = (self.n_heads, d / self.n_heads);
         let xn = rms_norm(x, &self.norm)?;
-        let q = self.wq.forward(&xn)?.reshape((b, t, nh, hd))?.transpose(1, 2)?.contiguous()?;
-        let k = self.wk.forward(mem)?.reshape((b, m, nh, hd))?.transpose(1, 2)?.contiguous()?;
-        let v = self.wv.forward(mem)?.reshape((b, m, nh, hd))?.transpose(1, 2)?.contiguous()?;
+        let q = self
+            .wq
+            .forward(&xn)?
+            .reshape((b, t, nh, hd))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k = self
+            .wk
+            .forward(mem)?
+            .reshape((b, m, nh, hd))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let v = self
+            .wv
+            .forward(mem)?
+            .reshape((b, m, nh, hd))?
+            .transpose(1, 2)?
+            .contiguous()?;
         let s = (q.matmul(&k.t()?)? / (hd as f64).sqrt())?;
         let s = softmax_last_dim(&s.broadcast_add(&bias.reshape((b, 1, 1, m))?)?)?;
         let o = s.matmul(&v)?.transpose(1, 2)?.reshape((b, t, d))?;
@@ -291,7 +374,8 @@ impl Expert {
         })
     }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.w_down.forward(&(self.w_gate.forward(x)?.silu()? * self.w_up.forward(x)?)?)
+        self.w_down
+            .forward(&(self.w_gate.forward(x)?.silu()? * self.w_up.forward(x)?)?)
     }
 }
 
@@ -319,7 +403,10 @@ impl Moe {
         let n = x.dim(0)?;
         let ne = self.experts.len();
         let logits = self.router.forward(x)?; // [N, ne]
-        let idx = logits.arg_sort_last_dim(false)?.narrow(1, 0, self.top_k)?.contiguous()?; // [N, k]
+        let idx = logits
+            .arg_sort_last_dim(false)?
+            .narrow(1, 0, self.top_k)?
+            .contiguous()?; // [N, k]
         let gates = softmax_last_dim(&logits.gather(&idx, 1)?)?.flatten_all()?; // [N*k]
 
         let mut out = self.shared.forward(x)?;
@@ -399,20 +486,37 @@ impl HybridLm {
 
     /// Модель з LoRA-адаптерами: основні ваги — у `varmap` (їх не навчають),
     /// адаптери — в окремому `lora_map`.
-    pub fn with_lora(cfg: &Config, varmap: &VarMap, lora_map: &VarMap, lora: &LoraCfg, dtype: DType, dev: &Device) -> Result<Self> {
+    pub fn with_lora(
+        cfg: &Config,
+        varmap: &VarMap,
+        lora_map: &VarMap,
+        lora: &LoraCfg,
+        dtype: DType,
+        dev: &Device,
+    ) -> Result<Self> {
         Self::build(cfg, varmap, Some((lora_map, lora)), dtype, dev)
     }
 
-    fn build(cfg: &Config, varmap: &VarMap, lora: Option<(&VarMap, &LoraCfg)>, dtype: DType, dev: &Device) -> Result<Self> {
+    fn build(
+        cfg: &Config,
+        varmap: &VarMap,
+        lora: Option<(&VarMap, &LoraCfg)>,
+        dtype: DType,
+        dev: &Device,
+    ) -> Result<Self> {
         let root = Ctx {
             vb: VarBuilder::from_varmap(varmap, dtype, dev),
+            ternary: cfg.ternary,
             lora: lora.map(|(m, c)| (VarBuilder::from_varmap(m, dtype, dev), c)),
         };
         let mut blocks = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             let bc = root.pp(format!("blocks.{i}"));
             let (mixer, cross) = if cfg.is_attn(i) {
-                (Mixer::Attn(Attn::new(cfg, bc.pp("attn"))?), Some(Cross::new(cfg, bc.pp("cross"))?))
+                (
+                    Mixer::Attn(Attn::new(cfg, bc.pp("attn"))?),
+                    Some(Cross::new(cfg, bc.pp("cross"))?),
+                )
             } else {
                 (Mixer::Ssm(Ssm::new(cfg, bc.pp("ssm"))?), None)
             };
@@ -444,7 +548,9 @@ impl HybridLm {
         let mut seed = 0x2545_F491u64;
         let dt_bias: Vec<f32> = (0..di)
             .map(|_| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let r = (seed >> 40) as f32 / (1u64 << 24) as f32;
                 let dt = (0.001f32.ln() + r * (0.1f32.ln() - 0.001f32.ln())).exp();
                 dt + (-(-dt).exp_m1()).ln()

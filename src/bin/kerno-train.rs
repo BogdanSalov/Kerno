@@ -268,7 +268,13 @@ impl Common {
         }
     }
 
-    fn job(&self, stage: &'static str, cfg: Config, init: Option<PathBuf>, distill: Option<trainer::Distill>) -> Result<trainer::Job> {
+    fn job(
+        &self,
+        stage: &'static str,
+        cfg: Config,
+        init: Option<PathBuf>,
+        distill: Option<trainer::Distill>,
+    ) -> Result<trainer::Job> {
         Ok(trainer::Job {
             stage,
             cfg,
@@ -288,7 +294,9 @@ impl Common {
     fn config(&self) -> Result<Config> {
         let tok = Tokenizer::from_file(&self.tokenizer)?;
         let cfg = match &self.config {
-            Some(p) => serde_json::from_str(&std::fs::read_to_string(p).with_context(|| p.display().to_string())?)?,
+            Some(p) => serde_json::from_str(
+                &std::fs::read_to_string(p).with_context(|| p.display().to_string())?,
+            )?,
             None => preset_config(self.preset, tok.vocab_size(), 256),
         };
         check_vocab(&cfg, &tok)?;
@@ -306,10 +314,21 @@ fn check_vocab(cfg: &Config, tok: &Tokenizer) -> Result<()> {
     Ok(())
 }
 
-fn sample(dir: &Path, prompt: &str, chat: bool, max_new: usize, temperature: f32, seed: u64) -> Result<()> {
+fn sample(
+    dir: &Path,
+    prompt: &str,
+    chat: bool,
+    max_new: usize,
+    temperature: f32,
+    seed: u64,
+) -> Result<()> {
     let model = checkpoint::load_model(dir)?;
     let tok_path = dir.join(checkpoint::TOKENIZER_FILE);
-    let tok = if tok_path.exists() { Tokenizer::from_file(&tok_path)? } else { Tokenizer::Bytes };
+    let tok = if tok_path.exists() {
+        Tokenizer::from_file(&tok_path)?
+    } else {
+        Tokenizer::Bytes
+    };
     let sp = tok.specials();
     let mut ids = vec![sp.bos];
     if chat {
@@ -356,12 +375,27 @@ fn sample(dir: &Path, prompt: &str, chat: bool, max_new: usize, temperature: f32
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Tokenizer { files, vocab_size, min_frequency, out } => {
+        Cmd::Tokenizer {
+            files,
+            vocab_size,
+            min_frequency,
+            out,
+        } => {
             bpe::train_tokenizer(&files, vocab_size, min_frequency, &out)?;
             let tok = Tokenizer::from_file(&out)?;
-            println!("токенізатор збережено: {} (словник {})", out.display(), tok.vocab_size());
+            println!(
+                "токенізатор збережено: {} (словник {})",
+                out.display(),
+                tok.vocab_size()
+            );
         }
-        Cmd::Prepare { files, tokenizer, out_train, out_val, val_fraction } => {
+        Cmd::Prepare {
+            files,
+            tokenizer,
+            out_train,
+            out_val,
+            val_fraction,
+        } => {
             let tok = Tokenizer::from_file(&tokenizer)?;
             let s = bpe::prepare_corpus(&tok, &files, &out_train, &out_val, val_fraction)?;
             println!(
@@ -373,38 +407,95 @@ fn main() -> Result<()> {
                 out_val.display()
             );
         }
-        Cmd::InitConfig { preset, tokenizer, mem_dim, out } => {
+        Cmd::InitConfig {
+            preset,
+            tokenizer,
+            mem_dim,
+            out,
+        } => {
             let tok = Tokenizer::from_file(&tokenizer)?;
             let cfg = preset_config(preset, tok.vocab_size(), mem_dim);
             if let Some(d) = out.parent() {
                 std::fs::create_dir_all(d)?;
             }
             std::fs::write(&out, serde_json::to_string_pretty(&cfg)?)?;
-            println!("конфіг записано: {} — відредагуйте розміри перед навчанням", out.display());
+            println!(
+                "конфіг записано: {} — відредагуйте розміри перед навчанням",
+                out.display()
+            );
         }
-        Cmd::Pretrain { common, data, val, teacher, kd_alpha, kd_temperature } => {
+        Cmd::Pretrain {
+            common,
+            data,
+            val,
+            teacher,
+            kd_alpha,
+            kd_temperature,
+        } => {
             let cfg = common.config()?;
-            let distill = teacher.map(|t| trainer::Distill { teacher: t, alpha: kd_alpha, temperature: kd_temperature });
-            let job = common.job(if distill.is_some() { "distill" } else { "pretrain" }, cfg, None, distill)?;
+            let distill = teacher.map(|t| trainer::Distill {
+                teacher: t,
+                alpha: kd_alpha,
+                temperature: kd_temperature,
+            });
+            let job = common.job(
+                if distill.is_some() {
+                    "distill"
+                } else {
+                    "pretrain"
+                },
+                cfg,
+                None,
+                distill,
+            )?;
             trainer::pretrain(job, &data, val.as_deref(), common.hyper())?;
         }
-        Cmd::Sft { common, init, data, val, max_memory } => {
+        Cmd::Sft {
+            common,
+            init,
+            data,
+            val,
+            max_memory,
+        } => {
             let cfg = checkpoint::load_config(&init)?;
             check_vocab(&cfg, &Tokenizer::from_file(&common.tokenizer)?)?;
             let job = common.job("sft", cfg, Some(init), None)?;
             trainer::sft(job, &data, val.as_deref(), max_memory, common.hyper())?;
         }
         Cmd::Lora {
-            base, user, sessions_dir, adapters_dir, control, rank, alpha, targets, steps, lr, batch, seq_len,
-            max_control_increase, include_unrated, min_examples, cuda,
+            base,
+            user,
+            sessions_dir,
+            adapters_dir,
+            control,
+            rank,
+            alpha,
+            targets,
+            steps,
+            lr,
+            batch,
+            seq_len,
+            max_control_increase,
+            include_unrated,
+            min_examples,
+            cuda,
         } => {
             use kerno::train::lora::{train_session_adapter, LoraJob, LoraOutcome};
-            let mut job = LoraJob::defaults(base, kerno::pipeline::sanitize_user(&user), sessions_dir, adapters_dir);
+            let mut job = LoraJob::defaults(
+                base,
+                kerno::pipeline::sanitize_user(&user),
+                sessions_dir,
+                adapters_dir,
+            );
             job.control = control;
             job.lora = kerno::adapters::LoraSpec {
                 rank,
                 alpha,
-                targets: targets.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+                targets: targets
+                    .split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect(),
             };
             job.steps = steps;
             job.lr = lr;
@@ -419,7 +510,11 @@ fn main() -> Result<()> {
                 LoraOutcome::Trained(m) => println!(
                     "адаптер v{}: {} — {}\n{}",
                     m.version,
-                    if m.accepted { "ПРИЙНЯТО й активовано" } else { "ВІДХИЛЕНО (активна версія не змінилась)" },
+                    if m.accepted {
+                        "ПРИЙНЯТО й активовано"
+                    } else {
+                        "ВІДХИЛЕНО (активна версія не змінилась)"
+                    },
                     m.reason,
                     serde_json::to_string_pretty(&m.filter)?
                 ),
@@ -434,19 +529,40 @@ fn main() -> Result<()> {
                     "{} v{:<3} {} прикладів {:>3}  {}",
                     if Some(m.version) == active { "*" } else { " " },
                     m.version,
-                    if m.accepted { "прийнято " } else { "відхилено" },
+                    if m.accepted {
+                        "прийнято "
+                    } else {
+                        "відхилено"
+                    },
                     m.filter.used,
                     m.reason
                 );
             }
-            println!("активна: {}", active.map_or("базова модель".into(), |v| format!("v{v}")));
+            println!(
+                "активна: {}",
+                active.map_or("базова модель".into(), |v| format!("v{v}"))
+            );
         }
-        Cmd::LoraRollback { user, adapters_dir, to } => {
+        Cmd::LoraRollback {
+            user,
+            adapters_dir,
+            to,
+        } => {
             let store = kerno::adapters::AdapterStore { root: adapters_dir };
             let v = store.rollback(&kerno::pipeline::sanitize_user(&user), to)?;
-            println!("активна: {}", v.map_or("базова модель".into(), |v| format!("v{v}")));
+            println!(
+                "активна: {}",
+                v.map_or("базова модель".into(), |v| format!("v{v}"))
+            );
         }
-        Cmd::Sample { checkpoint, prompt, chat, max_new, temperature, seed } => {
+        Cmd::Sample {
+            checkpoint,
+            prompt,
+            chat,
+            max_new,
+            temperature,
+            seed,
+        } => {
             sample(&checkpoint, &prompt, chat, max_new, temperature, seed)?;
         }
     }

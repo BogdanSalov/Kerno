@@ -42,12 +42,17 @@ enum Quant {
     Bf16,
     /// IEEE half, 2 байти
     F16,
+    /// тернарні ваги BitNet b1.58 (~2 біти), ядро без множень
+    Ternary,
     Int8,
     Int4,
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "kerno", about = "Гібридна модель SSM + увага + MoE + пам'ять: сервер і чат")]
+#[command(
+    name = "kerno",
+    about = "Гібридна модель SSM + увага + MoE + пам'ять: сервер і чат"
+)]
 struct Args {
     /// Адреса, на якій слухає сервер
     #[arg(long, default_value = "127.0.0.1", env = "KERNO_HOST")]
@@ -82,6 +87,9 @@ struct Args {
     /// Точність ваг основної моделі: f64, f32, bf16, f16, int8, int4 (при int4 увага й роутер лишаються int8)
     #[arg(long, value_enum, default_value_t = Quant::Int8)]
     quant: Quant,
+    /// Потоків для обчислень (за замовчуванням — усі ядра)
+    #[arg(long)]
+    threads: Option<usize>,
     /// Draft-модель для speculative decoding
     #[arg(long, value_enum, default_value_t = DraftKind::Int4)]
     draft: DraftKind,
@@ -99,6 +107,12 @@ struct Args {
     /// Тека з навченою draft-моделлю (замість --draft)
     #[arg(long)]
     draft_checkpoint: Option<PathBuf>,
+    /// Пресет розміру невченої моделі: tiny, small, draft, base, medium, large, xl-8b
+    #[arg(long)]
+    preset: Option<String>,
+    /// JSON-конфіг архітектури невченої моделі (див. configs/)
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Seed ініціалізації ваг (для невченої моделі)
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -130,7 +144,11 @@ struct AppError(anyhow::Error);
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": self.0.to_string() }))).into_response()
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": self.0.to_string() })),
+        )
+            .into_response()
     }
 }
 
@@ -159,14 +177,19 @@ async fn blocking<T: Send + 'static>(
     f: impl FnOnce(&mut Engine) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, AppError> {
     let r = tokio::task::spawn_blocking(move || {
-        let mut e = engine.lock().map_err(|_| anyhow::anyhow!("engine lock poisoned"))?;
+        let mut e = engine
+            .lock()
+            .map_err(|_| anyhow::anyhow!("engine lock poisoned"))?;
         f(&mut e)
     })
     .await??;
     Ok(r)
 }
 
-async fn chat(State(AppState { engine: e, .. }): State<AppState>, Json(req): Json<ChatReq>) -> Result<impl IntoResponse, AppError> {
+async fn chat(
+    State(AppState { engine: e, .. }): State<AppState>,
+    Json(req): Json<ChatReq>,
+) -> Result<impl IntoResponse, AppError> {
     if req.message.trim().is_empty() {
         return Err(anyhow::anyhow!("порожнє повідомлення").into());
     }
@@ -175,14 +198,19 @@ async fn chat(State(AppState { engine: e, .. }): State<AppState>, Json(req): Jso
     Ok(Json(reply))
 }
 
-async fn end_session(State(st): State<AppState>, Json(req): Json<UserReq>) -> Result<impl IntoResponse, AppError> {
+async fn end_session(
+    State(st): State<AppState>,
+    Json(req): Json<UserReq>,
+) -> Result<impl IntoResponse, AppError> {
     let user = req.user_id.clone();
     let rep = blocking(st.engine.clone(), move |e| e.end_session(&req.user_id)).await?;
     let lora = match &st.lora {
         Some(l) if l.on_session_end => spawn_lora(st.engine.clone(), l.clone(), user),
         _ => "вимкнено".to_string(),
     };
-    Ok(Json(serde_json::json!({ "consolidation": rep, "lora": lora })))
+    Ok(Json(
+        serde_json::json!({ "consolidation": rep, "lora": lora }),
+    ))
 }
 
 /// Запускає донавчання LoRA у фоні; після нього моделі користувача перезавантажуються.
@@ -200,14 +228,25 @@ fn spawn_lora(engine: Shared, l: LoraSettings, user: String) -> String {
         job.include_unrated = l.include_unrated;
         match train_session_adapter(&job) {
             Ok(LoraOutcome::Trained(m)) => {
-                tracing::info!("LoRA {user} v{}: {} — {}", m.version, if m.accepted { "прийнято" } else { "відхилено" }, m.reason);
+                tracing::info!(
+                    "LoRA {user} v{}: {} — {}",
+                    m.version,
+                    if m.accepted {
+                        "прийнято"
+                    } else {
+                        "відхилено"
+                    },
+                    m.reason
+                );
                 if m.accepted {
                     if let Ok(mut e) = engine.lock() {
                         e.reload_user_models(&user);
                     }
                 }
             }
-            Ok(LoraOutcome::Skipped { reason }) => tracing::info!("LoRA {user}: пропущено — {reason}"),
+            Ok(LoraOutcome::Skipped { reason }) => {
+                tracing::info!("LoRA {user}: пропущено — {reason}")
+            }
             Err(err) => tracing::warn!("LoRA {user}: помилка — {err:#}"),
         }
     });
@@ -228,17 +267,28 @@ struct FeedbackReq {
     correction: Option<String>,
 }
 
-async fn feedback(State(st): State<AppState>, Json(r): Json<FeedbackReq>) -> Result<impl IntoResponse, AppError> {
+async fn feedback(
+    State(st): State<AppState>,
+    Json(r): Json<FeedbackReq>,
+) -> Result<impl IntoResponse, AppError> {
     let rating = r.rating.map(|x| x.signum());
-    let ok = blocking(st.engine, move |e| e.feedback(&r.user_id, &r.turn_id, rating, r.correction)).await?;
+    let ok = blocking(st.engine, move |e| {
+        e.feedback(&r.user_id, &r.turn_id, rating, r.correction)
+    })
+    .await?;
     if !ok {
         return Err(anyhow::anyhow!("репліку не знайдено").into());
     }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-async fn adapters(State(st): State<AppState>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
-    Ok(Json(blocking(st.engine, move |e| Ok(e.adapters_info(&q.user_id))).await?))
+async fn adapters(
+    State(st): State<AppState>,
+    Query(q): Query<UserReq>,
+) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(
+        blocking(st.engine, move |e| Ok(e.adapters_info(&q.user_id))).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -248,12 +298,21 @@ struct RollbackReq {
     version: Option<u32>,
 }
 
-async fn rollback(State(st): State<AppState>, Json(r): Json<RollbackReq>) -> Result<impl IntoResponse, AppError> {
-    let active = blocking(st.engine, move |e| e.rollback_adapter(&r.user_id, r.version)).await?;
+async fn rollback(
+    State(st): State<AppState>,
+    Json(r): Json<RollbackReq>,
+) -> Result<impl IntoResponse, AppError> {
+    let active = blocking(st.engine, move |e| {
+        e.rollback_adapter(&r.user_id, r.version)
+    })
+    .await?;
     Ok(Json(serde_json::json!({ "active": active })))
 }
 
-async fn train_now(State(st): State<AppState>, Json(r): Json<UserReq>) -> Result<impl IntoResponse, AppError> {
+async fn train_now(
+    State(st): State<AppState>,
+    Json(r): Json<UserReq>,
+) -> Result<impl IntoResponse, AppError> {
     let msg = match &st.lora {
         Some(l) => spawn_lora(st.engine.clone(), l.clone(), r.user_id),
         None => "недоступно: запустіть сервер з --checkpoint (навченою моделлю)".to_string(),
@@ -261,33 +320,66 @@ async fn train_now(State(st): State<AppState>, Json(r): Json<UserReq>) -> Result
     Ok(Json(serde_json::json!({ "lora": msg })))
 }
 
-async fn get_memory(State(AppState { engine: e, .. }): State<AppState>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
+async fn get_memory(
+    State(AppState { engine: e, .. }): State<AppState>,
+    Query(q): Query<UserReq>,
+) -> Result<impl IntoResponse, AppError> {
     Ok(Json(blocking(e, move |e| Ok(e.facts(&q.user_id))).await?))
 }
 
-async fn clear_memory(State(AppState { engine: e, .. }): State<AppState>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
+async fn clear_memory(
+    State(AppState { engine: e, .. }): State<AppState>,
+    Query(q): Query<UserReq>,
+) -> Result<impl IntoResponse, AppError> {
     blocking(e, move |e| e.clear_memory(&q.user_id)).await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-async fn info(State(AppState { engine: e, .. }): State<AppState>) -> Result<impl IntoResponse, AppError> {
+async fn info(
+    State(AppState { engine: e, .. }): State<AppState>,
+) -> Result<impl IntoResponse, AppError> {
     Ok(Json(blocking(e, |e| Ok(e.info())).await?))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tower_http=info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,tower_http=info".into()),
+        )
         .init();
     let args = Args::parse();
 
+    if let Some(n) = args.threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build_global()?;
+    }
+    let model_config = match (&args.config, &args.preset) {
+        (Some(p), _) => Some(serde_json::from_str::<kerno::model::Config>(
+            &std::fs::read_to_string(p)?,
+        )?),
+        (None, Some(name)) => Some(
+            kerno::model::Config::preset(name, kerno::tokenizer::VOCAB, kerno::pipeline::MEM_DIM)
+                .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "невідомий пресет {name}; є: {}",
+                    kerno::model::PRESETS.join(", ")
+                )
+            })?,
+        ),
+        _ => None,
+    };
     let engine = Engine::new(EngineConfig {
+        model_config,
         seed: args.seed,
         target_precision: match args.quant {
             Quant::F64 => Precision::F64,
             Quant::F32 => Precision::F32,
             Quant::Bf16 => Precision::Bf16,
             Quant::F16 => Precision::F16,
+            Quant::Ternary => Precision::Ternary,
             Quant::Int8 => Precision::Int8,
             Quant::Int4 => Precision::Int4,
         },
@@ -318,7 +410,11 @@ async fn main() -> anyhow::Result<()> {
     let i = engine.info();
     tracing::info!(
         "модель ({}): {} параметрів, активних на токен {}, ваги {:.1} КБ (f32: {:.1} КБ)",
-        if i.trained { "навчена" } else { "випадкові ваги" },
+        if i.trained {
+            "навчена"
+        } else {
+            "випадкові ваги"
+        },
         i.total_params,
         i.active_params_per_token,
         i.weight_bytes as f64 / 1024.0,
@@ -326,7 +422,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let app = Router::new()
-        .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../static/index.html")) }),
+        )
         .route("/health", get(|| async { "ok" }))
         .route("/api/info", get(info))
         .route("/api/chat", post(chat))
@@ -338,14 +437,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/adapters/train", post(train_now))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
-        .with_state(AppState { engine: Arc::new(Mutex::new(engine)), lora });
+        .with_state(AppState {
+            engine: Arc::new(Mutex::new(engine)),
+            lora,
+        });
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("сервер слухає http://{addr}  (чат: відкрийте цю адресу в браузері)");
-    axum::serve(listener, app).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
     Ok(())
 }

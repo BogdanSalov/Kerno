@@ -60,7 +60,11 @@ struct TrainState {
 }
 
 pub fn device(cuda: bool) -> Result<Device> {
-    Ok(if cuda { Device::new_cuda(0)? } else { Device::Cpu })
+    Ok(if cuda {
+        Device::new_cuda(0)?
+    } else {
+        Device::Cpu
+    })
 }
 
 fn lr_at(h: &Hyper, step: usize) -> f64 {
@@ -74,8 +78,14 @@ fn lr_at(h: &Hyper, step: usize) -> f64 {
 /// Середня CE з маскою (без маски — по всіх позиціях).
 pub fn masked_ce(logits: &Tensor, target: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
     let (b, t, v) = logits.dims3()?;
-    let lp = log_softmax(&logits.reshape((b * t, v))?.to_dtype(DType::F32)?, D::Minus1)?;
-    let nll = lp.gather(&target.reshape((b * t, 1))?, 1)?.squeeze(1)?.neg()?;
+    let lp = log_softmax(
+        &logits.reshape((b * t, v))?.to_dtype(DType::F32)?,
+        D::Minus1,
+    )?;
+    let nll = lp
+        .gather(&target.reshape((b * t, 1))?, 1)?
+        .squeeze(1)?
+        .neg()?;
     Ok(match mask {
         Some(m) => {
             let m = m.reshape(b * t)?;
@@ -88,7 +98,10 @@ pub fn masked_ce(logits: &Tensor, target: &Tensor, mask: Option<&Tensor>) -> Res
 /// KL(teacher ‖ student) з температурою, помножена на T² (Hinton et al.).
 fn kd_loss(student: &Tensor, teacher: &Tensor, temp: f64) -> Result<Tensor> {
     let (b, t, v) = student.dims3()?;
-    let s = log_softmax(&(student.reshape((b * t, v))?.to_dtype(DType::F32)? / temp)?, D::Minus1)?;
+    let s = log_softmax(
+        &(student.reshape((b * t, v))?.to_dtype(DType::F32)? / temp)?,
+        D::Minus1,
+    )?;
     let tl = (teacher.reshape((b * t, v))?.to_dtype(DType::F32)? / temp)?;
     let tp = softmax_last_dim(&tl)?;
     let tlog = log_softmax(&tl, D::Minus1)?;
@@ -109,7 +122,10 @@ fn save(varmap: &VarMap, cfg: &Config, dir: &Path, state: &TrainState) -> Result
     varmap.save(&tmp)?;
     std::fs::rename(&tmp, dir.join(WEIGHTS_FILE))?;
     std::fs::write(dir.join(CONFIG_FILE), serde_json::to_string_pretty(cfg)?)?;
-    std::fs::write(dir.join("train_state.json"), serde_json::to_string_pretty(state)?)?;
+    std::fs::write(
+        dir.join("train_state.json"),
+        serde_json::to_string_pretty(state)?,
+    )?;
     Ok(())
 }
 
@@ -117,13 +133,20 @@ fn load_frozen(dir: &Path, dtype: DType, dev: &Device) -> Result<HybridLm> {
     let cfg = checkpoint::load_config(dir)?;
     let mut vm = VarMap::new();
     let m = HybridLm::new(&cfg, &vm, dtype, dev)?;
-    vm.load(dir.join(WEIGHTS_FILE)).with_context(|| format!("вчитель {}", dir.display()))?;
+    vm.load(dir.join(WEIGHTS_FILE))
+        .with_context(|| format!("вчитель {}", dir.display()))?;
     Ok(m)
 }
 
 enum Data {
-    Pretrain { train: TokenDataset, val: Option<TokenDataset> },
-    Sft { train: SftDataset, val: Option<SftDataset> },
+    Pretrain {
+        train: TokenDataset,
+        val: Option<TokenDataset>,
+    },
+    Sft {
+        train: SftDataset,
+        val: Option<SftDataset>,
+    },
 }
 
 impl Data {
@@ -135,7 +158,9 @@ impl Data {
     }
     fn eval(&self, h: &Hyper, dev: &Device) -> Result<Vec<Batch>> {
         Ok(match self {
-            Data::Pretrain { val: Some(v), .. } => v.eval_batches(h.eval_batches, h.batch, h.seq_len, dev)?,
+            Data::Pretrain { val: Some(v), .. } => {
+                v.eval_batches(h.eval_batches, h.batch, h.seq_len, dev)?
+            }
             Data::Sft { val: Some(v), .. } => v.eval_batches(v.len(), h.batch, h.seq_len, dev)?,
             _ => Vec::new(),
         })
@@ -155,13 +180,25 @@ pub struct Job {
 }
 
 fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
-    let Job { stage, cfg, out, tokenizer, init, distill, dtype, device: dev } = job;
+    let Job {
+        stage,
+        cfg,
+        out,
+        tokenizer,
+        init,
+        distill,
+        dtype,
+        device: dev,
+    } = job;
     std::fs::create_dir_all(&out)?;
     copy_tokenizer(&tokenizer, &out)?;
 
     let mut varmap = VarMap::new();
     let model = HybridLm::new(&cfg, &varmap, dtype, &dev)?;
-    let mut state = TrainState { stage: stage.into(), ..Default::default() };
+    let mut state = TrainState {
+        stage: stage.into(),
+        ..Default::default()
+    };
     let resume_path = out.join(WEIGHTS_FILE);
     if h.resume && resume_path.exists() {
         varmap.load(&resume_path)?;
@@ -172,17 +209,33 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
                 }
             }
         }
-        eprintln!("продовжую з {} (крок {})", resume_path.display(), state.step);
+        eprintln!(
+            "продовжую з {} (крок {})",
+            resume_path.display(),
+            state.step
+        );
     } else if let Some(init) = &init {
-        varmap.load(init.join(WEIGHTS_FILE)).with_context(|| format!("початкові ваги {}", init.display()))?;
+        varmap
+            .load(init.join(WEIGHTS_FILE))
+            .with_context(|| format!("початкові ваги {}", init.display()))?;
         eprintln!("стартові ваги: {}", init.display());
     }
 
     let teacher = match &distill {
         Some(d) => {
             let t = load_frozen(&d.teacher, dtype, &dev)?;
-            anyhow::ensure!(t.cfg.vocab == cfg.vocab, "у вчителя інший vocab ({} ≠ {})", t.cfg.vocab, cfg.vocab);
-            eprintln!("дистиляція з {} (α = {}, T = {})", d.teacher.display(), d.alpha, d.temperature);
+            anyhow::ensure!(
+                t.cfg.vocab == cfg.vocab,
+                "у вчителя інший vocab ({} ≠ {})",
+                t.cfg.vocab,
+                cfg.vocab
+            );
+            eprintln!(
+                "дистиляція з {} (α = {}, T = {})",
+                d.teacher.display(),
+                d.alpha,
+                d.temperature
+            );
             Some(t)
         }
         None => None,
@@ -193,7 +246,13 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
     eprintln!("[{stage}] параметрів: {n_params}, пристрій: {dev:?}, dtype: {dtype:?}");
     let mut opt = AdamW::new(
         vars.clone(),
-        ParamsAdamW { lr: h.lr, beta1: 0.9, beta2: 0.95, eps: 1e-8, weight_decay: h.weight_decay },
+        ParamsAdamW {
+            lr: h.lr,
+            beta1: 0.9,
+            beta2: 0.95,
+            eps: 1e-8,
+            weight_decay: h.weight_decay,
+        },
     )?;
     let mut rng = StdRng::seed_from_u64(h.seed.wrapping_add(state.step as u64));
     let eval_set = data.eval(&h, &dev)?;
@@ -209,7 +268,10 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
         let ce = masked_ce(&out_f.logits, &batch.target, batch.mask.as_ref())?;
         let mut loss = ce.clone();
         if let Some(t) = &teacher {
-            let tl = t.forward(&batch.input, batch.memory.as_ref())?.logits.detach();
+            let tl = t
+                .forward(&batch.input, batch.memory.as_ref())?
+                .logits
+                .detach();
             let kd = kd_loss(&out_f.logits, &tl, distill.as_ref().unwrap().temperature)?;
             let a = distill.as_ref().unwrap().alpha;
             loss = ((loss * (1.0 - a))? + (kd * a)?)?;
@@ -227,7 +289,11 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
         let mut sq = 0f32;
         for v in &vars {
             if let Some(g) = grads.get(v) {
-                sq += g.to_dtype(DType::F32)?.sqr()?.sum_all()?.to_scalar::<f32>()?;
+                sq += g
+                    .to_dtype(DType::F32)?
+                    .sqr()?
+                    .sum_all()?
+                    .to_scalar::<f32>()?;
             }
         }
         let gnorm = sq.sqrt();
@@ -276,7 +342,10 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
                 total += masked_ce(&o.logits, &b.target, b.mask.as_ref())?.to_scalar::<f32>()?;
             }
             let val = total / eval_set.len() as f32;
-            eprintln!("[{stage}] валідація: loss {val:.4}, perplexity {:.2}", val.exp());
+            eprintln!(
+                "[{stage}] валідація: loss {val:.4}, perplexity {:.2}",
+                val.exp()
+            );
             if state.best_val.is_none_or(|b| val < b) {
                 state.best_val = Some(val);
                 save(&varmap, &cfg, &out.join("best"), &state)?;
@@ -294,15 +363,25 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
 pub fn pretrain(job: Job, train: &Path, val: Option<&Path>, h: Hyper) -> Result<()> {
     let train = TokenDataset::load(train)?;
     let val = val.map(TokenDataset::load).transpose()?;
-    eprintln!("претрейн: {} токенів у train, {} у val", train.tokens.len(), val.as_ref().map_or(0, |v| v.tokens.len()));
+    eprintln!(
+        "претрейн: {} токенів у train, {} у val",
+        train.tokens.len(),
+        val.as_ref().map_or(0, |v| v.tokens.len())
+    );
     run(job, Data::Pretrain { train, val }, h)
 }
 
 pub fn sft(job: Job, train: &Path, val: Option<&Path>, max_memory: usize, h: Hyper) -> Result<()> {
     let tok = Tokenizer::from_file(&job.tokenizer)?;
     let train = SftDataset::load(train, &tok, job.cfg.mem_dim, max_memory)?;
-    let val = val.map(|p| SftDataset::load(p, &tok, job.cfg.mem_dim, max_memory)).transpose()?;
-    eprintln!("SFT: {} діалогів у train, {} у val", train.len(), val.as_ref().map_or(0, |v| v.len()));
+    let val = val
+        .map(|p| SftDataset::load(p, &tok, job.cfg.mem_dim, max_memory))
+        .transpose()?;
+    eprintln!(
+        "SFT: {} діалогів у train, {} у val",
+        train.len(),
+        val.as_ref().map_or(0, |v| v.len())
+    );
     run(job, Data::Sft { train, val }, h)
 }
 
@@ -313,9 +392,22 @@ mod tests {
     #[test]
     fn schedule_warmup_then_cosine() {
         let h = Hyper {
-            steps: 100, batch: 1, seq_len: 1, lr: 1e-3, min_lr: 1e-4, warmup: 10, weight_decay: 0.0,
-            grad_clip: 1.0, aux_weight: 0.0, exit_weight: 0.0, log_every: 1, eval_every: 1,
-            eval_batches: 1, save_every: 1, seed: 0, resume: false,
+            steps: 100,
+            batch: 1,
+            seq_len: 1,
+            lr: 1e-3,
+            min_lr: 1e-4,
+            warmup: 10,
+            weight_decay: 0.0,
+            grad_clip: 1.0,
+            aux_weight: 0.0,
+            exit_weight: 0.0,
+            log_every: 1,
+            eval_every: 1,
+            eval_batches: 1,
+            save_every: 1,
+            seed: 0,
+            resume: false,
         };
         assert!(lr_at(&h, 0) < lr_at(&h, 9));
         assert!((lr_at(&h, 10) - 1e-3).abs() < 1e-9);

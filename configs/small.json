@@ -1,0 +1,19 @@
+{
+  "name": "target",
+  "vocab": 32000,
+  "d_model": 64,
+  "n_layers": 12,
+  "attn_every": 6,
+  "d_inner": 128,
+  "d_state": 16,
+  "n_heads": 4,
+  "n_kv_heads": 2,
+  "window": 256,
+  "n_experts": 8,
+  "top_k": 2,
+  "d_ff": 128,
+  "mem_dim": 256,
+  "early_exit_layer": 5,
+  "early_exit_threshold": 0.5,
+  "ternary": false
+}

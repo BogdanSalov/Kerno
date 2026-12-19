@@ -9,14 +9,16 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::memory::{embed_text, extract_facts, ConsolidationReport, Fact, MemoryStore, Recalled, WriteOutcome};
+use crate::adapters::{AdapterMeta, AdapterStore};
+use crate::checkpoint;
+use crate::memory::{
+    embed_text, extract_facts, ConsolidationReport, Fact, MemoryStore, Recalled, WriteOutcome,
+};
 use crate::model::{Config, Model, State};
 use crate::quant::Precision;
 use crate::router::{route, Complexity, Route};
-use crate::speculative::{greedy_generate, speculative_generate, SpecResult};
-use crate::adapters::{AdapterMeta, AdapterStore};
-use crate::checkpoint;
 use crate::sessions::{now_ms, SessionLog, Turn};
+use crate::speculative::{greedy_generate, speculative_generate, SpecResult};
 use crate::tokenizer::Tokenizer;
 
 /// Розмір ембедінгів пам'яті для невченої моделі (у навченої береться з config.json).
@@ -44,6 +46,8 @@ pub struct EngineConfig {
     pub checkpoint: Option<PathBuf>,
     /// Тека з навченою draft-моделлю (має той самий токенізатор).
     pub draft_checkpoint: Option<PathBuf>,
+    /// Архітектура для невченої моделі (без --checkpoint); None — пресет small.
+    pub model_config: Option<Config>,
     /// Журнал діалогів з оцінками (для онлайн-донавчання LoRA).
     pub sessions_dir: PathBuf,
     /// LoRA-адаптери користувачів.
@@ -106,8 +110,9 @@ pub struct Engine {
     pub target: Arc<Model>,
     pub draft: Arc<Model>,
     pub target_f32_bytes: usize,
-    /// Неквантизована базова модель: у неї вливаються адаптери.
-    base_f32: Arc<Model>,
+    /// Неквантизована базова модель (ваги з mmap): у неї вливаються адаптери.
+    /// None для невченої моделі — там адаптерів немає.
+    base_f32: Option<Arc<Model>>,
     pub sessions: SessionLog,
     pub adapters: AdapterStore,
     pub tokenizer: Arc<Tokenizer>,
@@ -140,60 +145,91 @@ pub struct AdaptersInfo {
 }
 
 pub fn sanitize_user(id: &str) -> String {
-    let s: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
-    if s.is_empty() { "default".into() } else { s }
+    let s: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if s.is_empty() {
+        "default".into()
+    } else {
+        s
+    }
 }
 
 impl Engine {
     pub fn new(cfg: EngineConfig) -> anyhow::Result<Self> {
-        let (f32_target, tokenizer, trained) = match &cfg.checkpoint {
+        let (base, target, tokenizer) = match &cfg.checkpoint {
             Some(dir) => {
-                let model = checkpoint::load_model(dir)?;
+                // Ваги відображаються з файлу (mmap); квантизована копія будується пошарово.
+                let base = checkpoint::load_model(dir)?;
                 let tok_path = dir.join(checkpoint::TOKENIZER_FILE);
-                let tok = if tok_path.exists() { Tokenizer::from_file(&tok_path)? } else { Tokenizer::Bytes };
+                let tok = if tok_path.exists() {
+                    Tokenizer::from_file(&tok_path)?
+                } else {
+                    Tokenizer::Bytes
+                };
                 anyhow::ensure!(
-                    tok.vocab_size() <= model.cfg.vocab,
+                    tok.vocab_size() <= base.cfg.vocab,
                     "словник токенізатора ({}) більший за vocab моделі ({})",
                     tok.vocab_size(),
-                    model.cfg.vocab
+                    base.cfg.vocab
                 );
-                (model, tok, true)
+                let target = base.quantized(cfg.target_precision);
+                (Some(base), target, tok)
             }
             None => {
                 let tok = Tokenizer::Bytes;
-                (Model::new(Config::target(tok.vocab_size(), MEM_DIM), cfg.seed), tok, false)
+                let mut mc = cfg
+                    .model_config
+                    .clone()
+                    .unwrap_or_else(|| Config::target(tok.vocab_size(), MEM_DIM));
+                mc.vocab = mc.vocab.max(tok.vocab_size());
+                // Поблокова ініціалізація з одразу квантизацією: великі пресети не потребують RAM під f32.
+                (
+                    None,
+                    Model::new_quantized(mc, cfg.seed, cfg.target_precision),
+                    tok,
+                )
             }
         };
-        let target_f32_bytes = f32_target.weight_bytes();
+        let target_f32_bytes = target.total_params() * 4;
         let draft = match (&cfg.draft_checkpoint, cfg.draft) {
             (Some(dir), _) => {
-                let d = checkpoint::load_model(dir)?;
+                let d = checkpoint::load_model_with(dir, Some(cfg.target_precision))?;
                 anyhow::ensure!(
-                    d.cfg.vocab == f32_target.cfg.vocab && d.cfg.mem_dim == f32_target.cfg.mem_dim,
+                    d.cfg.vocab == target.cfg.vocab && d.cfg.mem_dim == target.cfg.mem_dim,
                     "draft-модель має інший vocab або mem_dim, ніж основна"
                 );
                 d
             }
-            (None, DraftKind::Small) => {
-                Model::new(Config::draft(f32_target.cfg.vocab, f32_target.cfg.mem_dim), cfg.seed + 1)
-            }
+            (None, DraftKind::Small) => Model::new(
+                Config::draft(target.cfg.vocab, target.cfg.mem_dim),
+                cfg.seed + 1,
+            ),
             (None, DraftKind::Int4) => {
-                let mut d = f32_target.quantized(Precision::Int4);
+                let mut d = match &base {
+                    Some(b) => b.quantized(Precision::Int4),
+                    None => target.quantized(Precision::Int4),
+                };
                 d.cfg.name = "draft (int4 копія target)".into();
                 d
             }
         };
-        let target = f32_target.quantized(cfg.target_precision);
         Ok(Engine {
-            sessions: SessionLog { dir: cfg.sessions_dir.clone() },
-            adapters: AdapterStore { root: cfg.adapters_dir.clone() },
-            base_f32: Arc::new(f32_target),
+            sessions: SessionLog {
+                dir: cfg.sessions_dir.clone(),
+            },
+            adapters: AdapterStore {
+                root: cfg.adapters_dir.clone(),
+            },
+            base_f32: base.map(Arc::new),
+            trained: cfg.checkpoint.is_some(),
             cfg,
             target: Arc::new(target),
             draft: Arc::new(draft),
             target_f32_bytes,
             tokenizer: Arc::new(tokenizer),
-            trained,
             users: HashMap::new(),
         })
     }
@@ -235,20 +271,26 @@ impl Engine {
     /// Моделі користувача: якщо є активний LoRA-адаптер, він вливається в копію
     /// базових f32-ваг, а потім модель квантизується як основна.
     fn user_models(&self, user: &str) -> (Arc<Model>, Arc<Model>, Option<u32>) {
-        let mut merged = (*self.base_f32).clone();
+        let Some(base) = &self.base_f32 else {
+            return (Arc::clone(&self.target), Arc::clone(&self.draft), None);
+        };
+        let mut merged = (**base).clone();
         match self.adapters.apply_active(user, &mut merged) {
             Ok(Some(v)) => {
                 let target = Arc::new(merged.quantized(self.cfg.target_precision));
-                let draft = if self.cfg.draft_checkpoint.is_none() && self.cfg.draft == DraftKind::Int4 {
-                    Arc::new(merged.quantized(Precision::Int4))
-                } else {
-                    Arc::clone(&self.draft)
-                };
+                let draft =
+                    if self.cfg.draft_checkpoint.is_none() && self.cfg.draft == DraftKind::Int4 {
+                        Arc::new(merged.quantized(Precision::Int4))
+                    } else {
+                        Arc::clone(&self.draft)
+                    };
                 (target, draft, Some(v))
             }
             Ok(None) => (Arc::clone(&self.target), Arc::clone(&self.draft), None),
             Err(e) => {
-                tracing::warn!("адаптер користувача {user} не завантажився: {e:#}; використовую базову модель");
+                tracing::warn!(
+                    "адаптер користувача {user} не завантажився: {e:#}; використовую базову модель"
+                );
                 (Arc::clone(&self.target), Arc::clone(&self.draft), None)
             }
         }
@@ -292,17 +334,31 @@ impl Engine {
         }
     }
 
-    pub fn feedback(&mut self, user_id: &str, turn_id: &str, rating: Option<i8>, correction: Option<String>) -> anyhow::Result<bool> {
-        self.sessions.feedback(&sanitize_user(user_id), turn_id, rating, correction)
+    pub fn feedback(
+        &mut self,
+        user_id: &str,
+        turn_id: &str,
+        rating: Option<i8>,
+        correction: Option<String>,
+    ) -> anyhow::Result<bool> {
+        self.sessions
+            .feedback(&sanitize_user(user_id), turn_id, rating, correction)
     }
 
     pub fn adapters_info(&self, user_id: &str) -> AdaptersInfo {
         let user = sanitize_user(user_id);
         let st = self.adapters.state(&user);
-        AdaptersInfo { active: st.active, versions: self.adapters.list(&user) }
+        AdaptersInfo {
+            active: st.active,
+            versions: self.adapters.list(&user),
+        }
     }
 
-    pub fn rollback_adapter(&mut self, user_id: &str, to: Option<u32>) -> anyhow::Result<Option<u32>> {
+    pub fn rollback_adapter(
+        &mut self,
+        user_id: &str,
+        to: Option<u32>,
+    ) -> anyhow::Result<Option<u32>> {
         let user = sanitize_user(user_id);
         let v = self.adapters.rollback(&user, to)?;
         self.reload_user_models(&user);
@@ -331,7 +387,10 @@ impl Engine {
 
         // 2. Retrieval: факти → memory tokens для cross-attention.
         let recalled = sess.memory.retrieve(message, cfg.recall_k);
-        let embs: Vec<Vec<f32>> = recalled.iter().map(|f| embed_text(&f.text, mem_dim)).collect();
+        let embs: Vec<Vec<f32>> = recalled
+            .iter()
+            .map(|f| embed_text(&f.text, mem_dim))
+            .collect();
         target.set_memory(&mut sess.ts, &embs);
         draft.set_memory(&mut sess.ds, &embs);
 
@@ -362,10 +421,24 @@ impl Engine {
         let prefill_exits = tstats.early_exits;
 
         // 4. Генерація: speculative decoding; early exit лише для простих запитів.
-        let max_new = if complex { cfg.max_new_complex } else { cfg.max_new_simple };
+        let max_new = if complex {
+            cfg.max_new_complex
+        } else {
+            cfg.max_new_simple
+        };
         let res = if spec_on {
             let r = speculative_generate(
-                target, draft, &mut sess.ts, &mut sess.ds, last[0], max_new, cfg.spec_k, !complex, sp.eos, &mut tstats, &mut dstats,
+                target,
+                draft,
+                &mut sess.ts,
+                &mut sess.ds,
+                last[0],
+                max_new,
+                cfg.spec_k,
+                !complex,
+                sp.eos,
+                &mut tstats,
+                &mut dstats,
             );
             // Адаптивність: якщо draft вгадує рідше ніж ~30%, він більше гальмує, ніж допомагає.
             // Тоді до кінця сесії генеруємо без нього (стан draft далі не оновлюється).
@@ -375,18 +448,41 @@ impl Engine {
             }
             r
         } else {
-            let tokens = greedy_generate(target, &mut sess.ts, last[0], max_new, !complex, sp.eos, &mut tstats);
-            SpecResult { verify_passes: tokens.len(), tokens, ..Default::default() }
+            let tokens = greedy_generate(
+                target,
+                &mut sess.ts,
+                last[0],
+                max_new,
+                !complex,
+                sp.eos,
+                &mut tstats,
+            );
+            SpecResult {
+                verify_passes: tokens.len(),
+                tokens,
+                ..Default::default()
+            }
         };
         // Останній токен (зокрема <eos>) ще не поданий у стан: подамо його на початку наступної репліки.
         sess.pending = res.tokens.last().copied();
-        let end = res.tokens.iter().position(|&t| t == sp.eos).unwrap_or(res.tokens.len());
-        let reply: String = tok.decode(&res.tokens[..end]).chars().filter(|c| *c != '\u{FFFD}' && (!c.is_control() || *c == '\n')).collect();
+        let end = res
+            .tokens
+            .iter()
+            .position(|&t| t == sp.eos)
+            .unwrap_or(res.tokens.len());
+        let reply: String = tok
+            .decode(&res.tokens[..end])
+            .chars()
+            .filter(|c| *c != '\u{FFFD}' && (!c.is_control() || *c == '\n'))
+            .collect();
 
         // 5. Запис нових фактів у пам'ять і збереження на диск.
         let memory_writes = extract_facts(message)
             .into_iter()
-            .map(|(k, t, multi)| MemoryWrite { outcome: sess.memory.write(&k, &t, multi), fact: t })
+            .map(|(k, t, multi)| MemoryWrite {
+                outcome: sess.memory.write(&k, &t, multi),
+                fact: t,
+            })
             .collect();
         sess.memory.save(&path)?;
 
@@ -407,7 +503,11 @@ impl Engine {
             },
         )?;
 
-        let experts_used = tstats.expert_counts.iter().map(|l| l.iter().filter(|&&c| c > 0).count()).collect();
+        let experts_used = tstats
+            .expert_counts
+            .iter()
+            .map(|l| l.iter().filter(|&&c| c > 0).count())
+            .collect();
         Ok(ChatReply {
             turn_id,
             adapter,

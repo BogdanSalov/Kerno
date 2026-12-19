@@ -1,0 +1,19 @@
+{
+  "name": "xl-8b",
+  "vocab": 32000,
+  "d_model": 4096,
+  "n_layers": 32,
+  "attn_every": 8,
+  "d_inner": 4096,
+  "d_state": 16,
+  "n_heads": 32,
+  "n_kv_heads": 8,
+  "window": 4096,
+  "n_experts": 16,
+  "top_k": 2,
+  "d_ff": 768,
+  "mem_dim": 256,
+  "early_exit_layer": 15,
+  "early_exit_threshold": 0.5,
+  "ternary": false
+}

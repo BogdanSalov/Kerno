@@ -1,0 +1,19 @@
+{
+  "name": "medium",
+  "vocab": 32000,
+  "d_model": 1024,
+  "n_layers": 16,
+  "attn_every": 8,
+  "d_inner": 2048,
+  "d_state": 16,
+  "n_heads": 16,
+  "n_kv_heads": 4,
+  "window": 2048,
+  "n_experts": 8,
+  "top_k": 2,
+  "d_ff": 1024,
+  "mem_dim": 256,
+  "early_exit_layer": 7,
+  "early_exit_threshold": 0.5,
+  "ternary": false
+}

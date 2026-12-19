@@ -51,14 +51,23 @@ pub struct LoraJob {
 }
 
 impl LoraJob {
-    pub fn defaults(base: PathBuf, user: String, sessions_dir: PathBuf, adapters_dir: PathBuf) -> Self {
+    pub fn defaults(
+        base: PathBuf,
+        user: String,
+        sessions_dir: PathBuf,
+        adapters_dir: PathBuf,
+    ) -> Self {
         LoraJob {
             base,
             user,
             sessions_dir,
             adapters_dir,
             control: None,
-            lora: LoraCfg { rank: 8, alpha: 16.0, targets: vec!["attn".into(), "cross".into(), "ssm".into()] },
+            lora: LoraCfg {
+                rank: 8,
+                alpha: 16.0,
+                targets: vec!["attn".into(), "cross".into(), "ssm".into()],
+            },
             steps: 100,
             lr: 1e-3,
             batch: 8,
@@ -76,7 +85,9 @@ impl LoraJob {
 #[derive(Debug)]
 pub enum LoraOutcome {
     /// Замало якісних прикладів — навчання не запускалось.
-    Skipped { reason: String },
+    Skipped {
+        reason: String,
+    },
     Trained(AdapterMeta),
 }
 
@@ -90,12 +101,21 @@ fn eval_loss(model: &HybridLm, batches: &[Batch]) -> Result<f32> {
 }
 
 pub fn train_session_adapter(job: &LoraJob) -> Result<LoraOutcome> {
-    let store = AdapterStore { root: job.adapters_dir.clone() };
-    let log = SessionLog { dir: job.sessions_dir.clone() };
+    let store = AdapterStore {
+        root: job.adapters_dir.clone(),
+    };
+    let log = SessionLog {
+        dir: job.sessions_dir.clone(),
+    };
     let mut state = store.state(&job.user);
     let turns = log.load(&job.user);
-    let (pairs, filter) = select_training_pairs(&turns, state.trained_until_ms, job.include_unrated);
-    let newest = turns.iter().map(|t| t.ts).max().unwrap_or(state.trained_until_ms);
+    let (pairs, filter) =
+        select_training_pairs(&turns, state.trained_until_ms, job.include_unrated);
+    let newest = turns
+        .iter()
+        .map(|t| t.ts)
+        .max()
+        .unwrap_or(state.trained_until_ms);
     if pairs.len() < job.min_examples {
         return Ok(LoraOutcome::Skipped {
             reason: format!(
@@ -110,9 +130,14 @@ pub fn train_session_adapter(job: &LoraJob) -> Result<LoraOutcome> {
         });
     }
 
-    let dev = if job.cuda { Device::new_cuda(0)? } else { Device::Cpu };
+    let dev = if job.cuda {
+        Device::new_cuda(0)?
+    } else {
+        Device::Cpu
+    };
     let cfg = checkpoint::load_config(&job.base)?;
-    let tok = Tokenizer::from_file(&job.base.join(TOKENIZER_FILE)).context("для LoRA потрібен tokenizer.json у чекпойнті")?;
+    let tok = Tokenizer::from_file(&job.base.join(TOKENIZER_FILE))
+        .context("для LoRA потрібен tokenizer.json у чекпойнті")?;
     let mut base_map = VarMap::new();
     let mut lora_map = VarMap::new();
     let model = HybridLm::with_lora(&cfg, &base_map, &lora_map, &job.lora, DType::F32, &dev)?;
@@ -125,7 +150,10 @@ pub fn train_session_adapter(job: &LoraJob) -> Result<LoraOutcome> {
         }
     }
 
-    let dialogs: Vec<Dialog> = pairs.iter().map(|p| Dialog::single(&p.user, &p.target, p.memory.clone())).collect();
+    let dialogs: Vec<Dialog> = pairs
+        .iter()
+        .map(|p| Dialog::single(&p.user, &p.target, p.memory.clone()))
+        .collect();
     let session = SftDataset::from_dialogs(&dialogs, &tok, cfg.mem_dim, job.max_memory)?;
     let session_eval = session.eval_batches(session.len(), job.batch, job.seq_len, &dev)?;
     let control_eval = match &job.control {
@@ -137,10 +165,20 @@ pub fn train_session_adapter(job: &LoraJob) -> Result<LoraOutcome> {
     };
 
     let session_before = eval_loss(&model, &session_eval)?;
-    let control_before = control_eval.as_ref().map(|c| eval_loss(&model, c)).transpose()?;
+    let control_before = control_eval
+        .as_ref()
+        .map(|c| eval_loss(&model, c))
+        .transpose()?;
 
     let vars = lora_map.all_vars();
-    let mut opt = AdamW::new(vars, ParamsAdamW { lr: job.lr, weight_decay: 0.0, ..Default::default() })?;
+    let mut opt = AdamW::new(
+        vars,
+        ParamsAdamW {
+            lr: job.lr,
+            weight_decay: 0.0,
+            ..Default::default()
+        },
+    )?;
     let mut rng = StdRng::seed_from_u64(job.seed);
     for _ in 0..job.steps {
         let b = session.sample(&mut rng, job.batch, job.seq_len, &dev)?;
@@ -150,16 +188,31 @@ pub fn train_session_adapter(job: &LoraJob) -> Result<LoraOutcome> {
     }
 
     let session_after = eval_loss(&model, &session_eval)?;
-    let control_after = control_eval.as_ref().map(|c| eval_loss(&model, c)).transpose()?;
+    let control_after = control_eval
+        .as_ref()
+        .map(|c| eval_loss(&model, c))
+        .transpose()?;
 
     let (accepted, reason) = match (control_before, control_after) {
-        _ if !(session_after < session_before) => (false, format!("втрати на сесії не зменшились ({session_before:.4} → {session_after:.4})")),
+        _ if !(session_after < session_before) => (
+            false,
+            format!("втрати на сесії не зменшились ({session_before:.4} → {session_after:.4})"),
+        ),
         (Some(b), Some(a)) if a > b * (1.0 + job.max_control_increase) => (
             false,
-            format!("модель почала забувати загальне: контроль {b:.4} → {a:.4} (> +{:.0}%)", job.max_control_increase * 100.0),
+            format!(
+                "модель почала забувати загальне: контроль {b:.4} → {a:.4} (> +{:.0}%)",
+                job.max_control_increase * 100.0
+            ),
         ),
-        (Some(b), Some(a)) => (true, format!("сесія {session_before:.4} → {session_after:.4}, контроль {b:.4} → {a:.4}")),
-        _ => (true, format!("сесія {session_before:.4} → {session_after:.4} (контрольного набору немає)")),
+        (Some(b), Some(a)) => (
+            true,
+            format!("сесія {session_before:.4} → {session_after:.4}, контроль {b:.4} → {a:.4}"),
+        ),
+        _ => (
+            true,
+            format!("сесія {session_before:.4} → {session_after:.4} (контрольного набору немає)"),
+        ),
     };
 
     let version = store.next_version(&job.user);

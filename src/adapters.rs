@@ -75,13 +75,19 @@ impl AdapterStore {
 
     pub fn save_state(&self, user: &str, st: &AdapterState) -> Result<()> {
         std::fs::create_dir_all(self.user_dir(user))?;
-        std::fs::write(self.user_dir(user).join("state.json"), serde_json::to_string_pretty(st)?)?;
+        std::fs::write(
+            self.user_dir(user).join("state.json"),
+            serde_json::to_string_pretty(st)?,
+        )?;
         Ok(())
     }
 
     pub fn save_meta(&self, user: &str, m: &AdapterMeta) -> Result<()> {
         std::fs::create_dir_all(self.user_dir(user))?;
-        std::fs::write(self.meta_path(user, m.version), serde_json::to_string_pretty(m)?)?;
+        std::fs::write(
+            self.meta_path(user, m.version),
+            serde_json::to_string_pretty(m)?,
+        )?;
         Ok(())
     }
 
@@ -124,7 +130,10 @@ impl AdapterStore {
             },
             None => {
                 let cur = st.active.unwrap_or(0);
-                list.iter().rev().find(|m| m.accepted && m.version < cur).map(|m| m.version)
+                list.iter()
+                    .rev()
+                    .find(|m| m.accepted && m.version < cur)
+                    .map(|m| m.version)
             }
         };
         st.active = target;
@@ -134,8 +143,14 @@ impl AdapterStore {
 
     /// Вливає активний адаптер у модель (f32-ваги). Повертає версію, якщо вона є.
     pub fn apply_active(&self, user: &str, model: &mut Model) -> Result<Option<u32>> {
-        let Some(meta) = self.active_meta(user) else { return Ok(None) };
-        merge_lora(model, &self.weights_path(user, meta.version), meta.lora.scale())?;
+        let Some(meta) = self.active_meta(user) else {
+            return Ok(None);
+        };
+        merge_lora(
+            model,
+            &self.weights_path(user, meta.version),
+            meta.lora.scale(),
+        )?;
         Ok(Some(meta.version))
     }
 }
@@ -144,9 +159,18 @@ fn read_f32(st: &SafeTensors, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
     let t = st.tensor(name)?;
     let d = t.data();
     let v = match t.dtype() {
-        Dtype::F32 => d.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
-        Dtype::F16 => d.chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect(),
-        Dtype::BF16 => d.chunks_exact(2).map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32()).collect(),
+        Dtype::F32 => d
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+        Dtype::F16 => d
+            .chunks_exact(2)
+            .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+            .collect(),
+        Dtype::BF16 => d
+            .chunks_exact(2)
+            .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32())
+            .collect(),
         x => bail!("{name}: непідтримуваний тип {x:?}"),
     };
     Ok((v, t.shape().to_vec()))
@@ -158,13 +182,20 @@ pub fn merge_lora(model: &mut Model, path: &std::path::Path, scale: f64) -> Resu
     let st = SafeTensors::deserialize(&bytes)?;
     let mut n = 0;
     for name in st.names() {
-        let Some(base) = name.strip_suffix(".lora_a") else { continue };
+        let Some(base) = name.strip_suffix(".lora_a") else {
+            continue;
+        };
         let (a, sa) = read_f32(&st, name)?;
         let (b, sb) = read_f32(&st, &format!("{base}.lora_b"))?;
         let (r, in_dim, out_dim) = (sa[0], sa[1], sb[0]);
         anyhow::ensure!(sb[1] == r, "{base}: ранги A і B не збігаються");
-        let lin = model.linear_mut(base).with_context(|| format!("у моделі немає шару {base}"))?;
-        anyhow::ensure!(lin.in_dim == in_dim && lin.out_dim == out_dim, "{base}: розміри адаптера не збігаються з шаром");
+        let lin = model
+            .linear_mut(base)
+            .with_context(|| format!("у моделі немає шару {base}"))?;
+        anyhow::ensure!(
+            lin.in_dim == in_dim && lin.out_dim == out_dim,
+            "{base}: розміри адаптера не збігаються з шаром"
+        );
         let mut delta = vec![0f32; out_dim * in_dim];
         for o in 0..out_dim {
             for k in 0..r {

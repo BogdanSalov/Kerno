@@ -28,13 +28,29 @@ fn small_cfg() -> Config {
         mem_dim: 32,
         early_exit_layer: Some(1),
         early_exit_threshold: 0.9,
+        ternary: false,
     }
 }
 
 #[test]
 fn candle_and_server_logits_match() -> anyhow::Result<()> {
+    check(small_cfg(), None)
+}
+
+/// Модель, навчена з тернарними вагами (STE), на сервері з `--quant ternary` рахує те саме.
+#[test]
+fn ternary_training_matches_ternary_inference() -> anyhow::Result<()> {
+    let mut cfg = small_cfg();
+    cfg.ternary = true;
+    cfg.d_model = 64;
+    cfg.d_inner = 64;
+    cfg.d_ff = 64;
+    cfg.n_heads = 4;
+    check(cfg, Some(kerno::quant::Precision::Ternary))
+}
+
+fn check(cfg: Config, server_quant: Option<kerno::quant::Precision>) -> anyhow::Result<()> {
     let dev = Device::Cpu;
-    let cfg = small_cfg();
     let varmap = VarMap::new();
     let lm = HybridLm::new(&cfg, &varmap, DType::F32, &dev)?;
     // Увімкнемо gate пам'яті, щоб перевірити й cross-attention.
@@ -44,14 +60,32 @@ fn candle_and_server_logits_match() -> anyhow::Result<()> {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("kerno-parity-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "kerno-parity-{}-{}",
+        std::process::id(),
+        cfg.ternary
+    ));
     std::fs::create_dir_all(&dir)?;
     varmap.save(dir.join(checkpoint::WEIGHTS_FILE))?;
-    std::fs::write(dir.join(checkpoint::CONFIG_FILE), serde_json::to_string(&cfg)?)?;
-    let server = checkpoint::load_model(&dir)?;
+    std::fs::write(
+        dir.join(checkpoint::CONFIG_FILE),
+        serde_json::to_string(&cfg)?,
+    )?;
+    let mut server = checkpoint::load_model(&dir)?;
+    if let Some(p) = server_quant {
+        // Тернарними стають ті самі шари, що й під час навчання (SSM, експерти, увага);
+        // роутер, голова й проєкція пам'яті лишаються повної точності.
+        for (name, kind) in server.linear_names() {
+            if matches!(kind, "ssm" | "expert" | "attn") {
+                let l = server.linear_mut(&name).unwrap();
+                *l = l.quantized(p);
+            }
+        }
+    }
 
     // Послідовність довша за вікно уваги (6), щоб перевірити й sliding window.
     let toks: Vec<u32> = (0..14).map(|i| (i * 7 + 3) % 50).collect();
+    let tol = 1e-3;
     let facts = ["Мене звати Богдан", "Я живу в Києві"];
     let embs: Vec<Vec<f32>> = facts.iter().map(|f| embed_text(f, cfg.mem_dim)).collect();
 
@@ -66,7 +100,11 @@ fn candle_and_server_logits_match() -> anyhow::Result<()> {
             None
         };
         let input = Tensor::new(toks.as_slice(), &dev)?.unsqueeze(0)?;
-        let logits: Vec<Vec<f32>> = lm.forward(&input, mem.as_ref())?.logits.squeeze(0)?.to_vec2()?;
+        let logits: Vec<Vec<f32>> = lm
+            .forward(&input, mem.as_ref())?
+            .logits
+            .squeeze(0)?
+            .to_vec2()?;
 
         let mut st = server.new_state();
         if with_mem {
@@ -80,7 +118,10 @@ fn candle_and_server_logits_match() -> anyhow::Result<()> {
                 max_diff = max_diff.max((a - b).abs());
             }
         }
-        assert!(max_diff < 1e-3, "пам'ять={with_mem}: розбіжність логітів {max_diff}");
+        assert!(
+            max_diff < tol,
+            "пам'ять={with_mem}: розбіжність логітів {max_diff}"
+        );
         println!("пам'ять={with_mem}: max |Δ| = {max_diff:.2e}");
     }
     std::fs::remove_dir_all(&dir).ok();

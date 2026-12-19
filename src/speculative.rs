@@ -23,11 +23,19 @@ pub struct SpecResult {
 
 impl SpecResult {
     pub fn acceptance_rate(&self) -> f32 {
-        if self.proposed == 0 { 0.0 } else { self.accepted as f32 / self.proposed as f32 }
+        if self.proposed == 0 {
+            0.0
+        } else {
+            self.accepted as f32 / self.proposed as f32
+        }
     }
     /// Токенів на один прохід великої моделі (без speculative було б 1.0).
     pub fn tokens_per_pass(&self) -> f32 {
-        if self.verify_passes == 0 { 0.0 } else { self.tokens.len() as f32 / self.verify_passes as f32 }
+        if self.verify_passes == 0 {
+            0.0
+        } else {
+            self.tokens.len() as f32 / self.verify_passes as f32
+        }
     }
 }
 
@@ -156,7 +164,10 @@ mod tests {
     #[test]
     fn speculative_equals_greedy() {
         let target = Model::new(Config::target(VOCAB, 64), 7);
-        for draft in [Model::new(Config::draft(VOCAB, 64), 8), target.quantized(Precision::Int4)] {
+        for draft in [
+            Model::new(Config::draft(VOCAB, 64), 8),
+            target.quantized(Precision::Int4),
+        ] {
             let prompt = encode("Привіт, як справи?");
             let (ctx, last) = prompt.split_at(prompt.len() - 1);
             let mut s = target.new_stats();
@@ -170,7 +181,19 @@ mod tests {
             let mut ds = draft.new_state();
             prefill(&target, &mut ts, ctx, &mut s);
             prefill(&draft, &mut ds, ctx, &mut ds_stats);
-            let r = speculative_generate(&target, &draft, &mut ts, &mut ds, last[0], 40, 4, true, EOS, &mut s, &mut ds_stats);
+            let r = speculative_generate(
+                &target,
+                &draft,
+                &mut ts,
+                &mut ds,
+                last[0],
+                40,
+                4,
+                true,
+                EOS,
+                &mut s,
+                &mut ds_stats,
+            );
 
             let n = reference.len().min(r.tokens.len());
             assert_eq!(&reference[..n], &r.tokens[..n]);

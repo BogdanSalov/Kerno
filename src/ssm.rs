@@ -139,6 +139,16 @@ impl SsmLayer {
         ]
     }
 
+    pub fn linears(&self) -> Vec<(&'static str, &Linear)> {
+        vec![
+            ("ssm", &self.in_proj),
+            ("ssm", &self.dt_proj),
+            ("ssm", &self.b_proj),
+            ("ssm", &self.c_proj),
+            ("ssm", &self.out_proj),
+        ]
+    }
+
     pub fn extra_params(&self) -> usize {
         self.conv_w.len() + self.dt_bias.len() + self.a_log.len() + self.d_skip.len()
     }
