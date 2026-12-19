@@ -10,6 +10,9 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::adapters::{AdapterMeta, AdapterStore};
+use crate::agent::tasks::{Task, TaskStore};
+use crate::agent::tools::{self, now_line, run_tool, ToolEnv, ToolOutcome, ToolSpec};
+use crate::agent::{system_prompt, AgentReply, AgentRun, AgentStatus, HfLlm, Limits};
 use crate::checkpoint;
 use crate::hf::{sample, HfModel, HfState, HfTokenizer, Sampling, ScaleMode};
 use crate::memory::{
@@ -59,6 +62,53 @@ pub struct EngineConfig {
     pub adapters_dir: PathBuf,
     /// Готова модель з Hugging Face (BitNet b1.58, Falcon3-1.58bit, Llama) замість гібрида.
     pub hf: Option<HfOptions>,
+    /// Агент: робоча тека, ліміти, семплінг.
+    pub agent: AgentConfig,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    /// Тут лежать задачі й пісочниця файлів: `<dir>/<user>/tasks.json`, `<dir>/<user>/files/`.
+    pub dir: PathBuf,
+    pub limits: Limits,
+    /// Семплінг кроків агента (за замовчуванням жадібно: так виклики стабільніші).
+    pub sampling: Sampling,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        AgentConfig {
+            dir: PathBuf::from("./data/agent"),
+            limits: Limits::default(),
+            sampling: Sampling {
+                temperature: 0.0,
+                top_p: 0.9,
+                top_k: 20,
+                repetition_penalty: 1.0,
+            },
+        }
+    }
+}
+
+/// Задачі користувача для бічної панелі чату.
+#[derive(Clone, Debug, Serialize)]
+pub struct TasksInfo {
+    pub open: Vec<Task>,
+    /// Останні виконані (до 20).
+    pub done: Vec<Task>,
+    /// Прострочені й на найближчі 24 години.
+    pub reminders: Vec<Task>,
+    /// Поточний місцевий час «YYYY-MM-DD HH:MM» (щоб клієнт міг позначити прострочені).
+    pub now: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentInfo {
+    /// Агент працює лише з готовою HF-моделлю: невчена гібридна модель не вміє викликати інструменти.
+    pub available: bool,
+    pub tools: Vec<ToolSpec>,
+    pub max_steps: usize,
+    pub auto_approve: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +200,10 @@ struct UserSession {
     /// Останній згенерований токен, який ще не поданий у стан.
     pending: Option<u32>,
     hf: Option<HfSession>,
+    /// Агент: окремий кеш K/V (свій системний промпт), незавершене завдання й генератор.
+    agent_state: Option<HfState>,
+    agent_run: Option<AgentRun>,
+    agent_rng: Rng,
 }
 
 pub struct Engine {
@@ -167,6 +221,8 @@ pub struct Engine {
     pub trained: bool,
     pub hf: Option<Arc<HfBundle>>,
     users: HashMap<String, UserSession>,
+    /// Байти кожного токена HF-моделі для constrained decoding (будується при першому запуску агента).
+    agent_vocab: Option<Arc<Vec<Vec<u8>>>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -187,6 +243,7 @@ pub struct ModelInfo {
     pub state_vs_transformer: Vec<(usize, usize, usize)>,
     /// Якщо працює готова модель з Hugging Face — її параметри.
     pub hf: Option<HfInfo>,
+    pub agent: AgentInfo,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -315,6 +372,7 @@ impl Engine {
             target_f32_bytes,
             tokenizer: Arc::new(tokenizer),
             users: HashMap::new(),
+            agent_vocab: None,
         })
     }
 
@@ -354,6 +412,12 @@ impl Engine {
                 sampling: h.opts.sampling.clone(),
                 chat_template: h.tok.has_template(),
             }),
+            agent: AgentInfo {
+                available: self.hf.is_some(),
+                tools: tools::specs(self.web.is_some()),
+                max_steps: self.cfg.agent.limits.max_steps,
+                auto_approve: self.cfg.agent.limits.auto_approve,
+            },
         }
     }
 
@@ -404,6 +468,9 @@ impl Engine {
                 spec_on: true,
                 pending: None,
                 hf: None,
+                agent_state: None,
+                agent_run: None,
+                agent_rng: Rng::new(self.cfg.seed ^ 0xa9e7),
             };
             self.users.insert(user.to_string(), s);
         }
@@ -831,6 +898,8 @@ impl Engine {
         sess.spec_on = true;
         sess.pending = None;
         sess.hf = None;
+        sess.agent_state = None;
+        sess.agent_run = None;
         sess.memory.save(&path)?;
         Ok(rep)
     }
@@ -849,5 +918,204 @@ impl Engine {
         }
         self.sessions.clear(&user)?;
         Ok(())
+    }
+
+    // ------------------------------------------------------------ агент
+
+    fn agent_dir(&self, user: &str) -> PathBuf {
+        self.cfg.agent.dir.join(user)
+    }
+
+    /// Байти токенів HF-моделі (рахуються один раз).
+    fn agent_vocab(&mut self, hf: &HfBundle) -> Arc<Vec<Vec<u8>>> {
+        self.agent_vocab
+            .get_or_insert_with(|| Arc::new(hf.tok.token_bytes(hf.model.cfg.vocab)))
+            .clone()
+    }
+
+    /// Нове завдання агенту: цикл ReAct з інструментами до відповіді, ліміту або
+    /// небезпечної дії, яка чекає підтвердження (тоді див. [`Engine::agent_confirm`]).
+    pub fn agent(&mut self, user_id: &str, task: &str) -> anyhow::Result<AgentReply> {
+        let hf = self.hf.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "агент працює лише з готовою моделлю (--hf-model): невчена гібридна модель не вміє викликати інструменти"
+            )
+        })?;
+        let user = sanitize_user(user_id);
+        let now = chrono::Local::now();
+        let tasks = TaskStore::load(&self.agent_dir(&user).join("tasks.json"));
+        let due = tasks.due_soon(now.naive_local(), 24);
+        let specs = tools::specs(self.web.is_some());
+        let sess = self.session(&user);
+        let recalled = sess.memory.retrieve(task, 3);
+        let mut context = String::new();
+        if !recalled.is_empty() {
+            context.push_str("Known facts about the user:\n");
+            for f in &recalled {
+                context.push_str(&format!("- {}\n", f.text));
+            }
+        }
+        if !due.is_empty() {
+            context.push_str(
+                "User's tasks that are overdue or due within 24 hours (remind if relevant):\n",
+            );
+            for t in &due {
+                context.push_str(&format!("- {}\n", t.line(now.naive_local())));
+            }
+        }
+        let plan = route(task).complexity == Complexity::Complex;
+        let system = system_prompt(&specs, &now_line(now), &context, plan);
+        let run = AgentRun::new(format!("{}-{}", now_ms(), user), system, task);
+        self.run_agent(&hf, &user, run, None)
+    }
+
+    /// Рішення користувача щодо небезпечної дії: виконати чи ні, і продовжити завдання.
+    pub fn agent_confirm(
+        &mut self,
+        user_id: &str,
+        run_id: &str,
+        approve: bool,
+    ) -> anyhow::Result<AgentReply> {
+        let hf = self
+            .hf
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("агент працює лише з --hf-model"))?;
+        let user = sanitize_user(user_id);
+        let sess = self.session(&user);
+        match &sess.agent_run {
+            Some(r) if r.id == run_id && r.pending.is_some() => {}
+            _ => {
+                anyhow::bail!("завдання {run_id} не чекає підтвердження (можливо, сесію завершено)")
+            }
+        }
+        let run = sess.agent_run.take().unwrap();
+        self.run_agent(&hf, &user, run, Some(approve))
+    }
+
+    fn run_agent(
+        &mut self,
+        hf: &HfBundle,
+        user: &str,
+        mut run: AgentRun,
+        decision: Option<bool>,
+    ) -> anyhow::Result<AgentReply> {
+        let started = Instant::now();
+        let vocab = self.agent_vocab(hf);
+        let web = self.web.clone();
+        let acfg = self.cfg.agent.clone();
+        let dir = self.agent_dir(user);
+        let mem_path = self.memory_path(user);
+        let log = self.sessions.clone();
+        let sess = self.session(user);
+        let tokens_before = run.tokens;
+        let status = {
+            let mut env = ToolEnv {
+                memory: &mut sess.memory,
+                web: web.as_deref(),
+                sandbox: dir.join("files"),
+                tasks_path: dir.join("tasks.json"),
+                now: chrono::Local::now(),
+            };
+            if let Some(approve) = decision {
+                run.resolve_pending(&mut env, approve)?;
+            }
+            let state = sess.agent_state.get_or_insert_with(|| hf.model.new_state());
+            let mut llm = HfLlm {
+                model: &hf.model,
+                tok: &hf.tok,
+                state,
+                rng: &mut sess.agent_rng,
+                vocab: &vocab,
+                sampling: acfg.sampling.clone(),
+                max_tokens: acfg.limits.max_step_tokens,
+            };
+            run.drive(&mut llm, &mut env, &acfg.limits)
+        };
+        sess.memory.save(&mem_path)?;
+        let answer = run.answer(status);
+        let pending = run.pending_action();
+        let steps = run.steps.clone();
+        let tokens = run.tokens - tokens_before;
+        tracing::info!(
+            "агент {user}: {:?}, кроків {}, токенів {tokens}, {} мс",
+            status,
+            steps.len(),
+            started.elapsed().as_millis()
+        );
+        let mut turn_id = None;
+        if status == AgentStatus::NeedsConfirmation {
+            sess.agent_run = Some(run.clone());
+        } else {
+            let ts_ms = now_ms();
+            let id = format!("{ts_ms}-agent");
+            log.append(
+                user,
+                &Turn {
+                    id: id.clone(),
+                    ts: ts_ms,
+                    user: run.task.clone(),
+                    assistant: answer.clone(),
+                    memory: vec![],
+                    rating: None,
+                    correction: None,
+                },
+            )?;
+            turn_id = Some(id);
+        }
+        let reminders = TaskStore::load(&dir.join("tasks.json"))
+            .due_soon(chrono::Local::now().naive_local(), 24);
+        Ok(AgentReply {
+            run_id: run.id.clone(),
+            turn_id,
+            status,
+            answer,
+            steps,
+            pending,
+            reminders,
+            generated_tokens: tokens,
+            millis: started.elapsed().as_millis(),
+        })
+    }
+
+    /// Прямий виклик інструмента користувачем (без моделі): його власна дія, тож підтвердження не потрібне.
+    pub fn agent_tool(
+        &mut self,
+        user_id: &str,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> anyhow::Result<String> {
+        let user = sanitize_user(user_id);
+        let web = self.web.clone();
+        let dir = self.agent_dir(&user);
+        let mem_path = self.memory_path(&user);
+        let sess = self.session(&user);
+        let mut env = ToolEnv {
+            memory: &mut sess.memory,
+            web: web.as_deref(),
+            sandbox: dir.join("files"),
+            tasks_path: dir.join("tasks.json"),
+            now: chrono::Local::now(),
+        };
+        let out = match run_tool(&mut env, tool, args, true)? {
+            ToolOutcome::Done(s) => s,
+            ToolOutcome::NeedsConfirm(d) => d,
+        };
+        sess.memory.save(&mem_path)?;
+        Ok(out)
+    }
+
+    pub fn tasks(&self, user_id: &str) -> TasksInfo {
+        let user = sanitize_user(user_id);
+        let store = TaskStore::load(&self.agent_dir(&user).join("tasks.json"));
+        let now = chrono::Local::now().naive_local();
+        let mut done: Vec<Task> = store.tasks.iter().filter(|t| t.done).cloned().collect();
+        done.reverse();
+        done.truncate(20);
+        TasksInfo {
+            open: store.open_sorted(),
+            done,
+            reminders: store.due_soon(now, 24),
+            now: now.format(crate::agent::tasks::DUE_FMT).to_string(),
+        }
     }
 }

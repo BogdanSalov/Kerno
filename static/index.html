@@ -38,6 +38,19 @@
   .fb button { padding:2px 8px; font-size:13px; }
   .fb button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
   .fb input { flex:1; min-width:160px; padding:3px 6px; border:1px solid var(--border); border-radius:6px; background:var(--card); }
+  .steps ol { margin:4px 0; padding-left:20px; }
+  .steps li { margin-bottom:6px; }
+  .steps pre { margin:2px 0 0; padding:4px 6px; background:var(--bg); border-radius:6px; white-space:pre-wrap; max-height:160px; overflow:auto; font-size:12px; }
+  .confirm { margin-top:8px; padding:8px 10px; border:1px solid #d9a400; border-radius:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:13.5px; }
+  .confirm div { flex-basis:100%; }
+  #tasks li { list-style:none; margin-left:-18px; }
+  .due { color:var(--muted); font-size:12px; }
+  .late { color:#d33; }
+  #taskForm { display:flex; gap:4px; margin-top:6px; padding:0; border:0; }
+  #taskForm input { min-width:0; padding:3px 6px; border:1px solid var(--border); border-radius:6px; background:var(--card); }
+  #taskForm input:first-child { flex:2; } #taskForm input:nth-child(2) { flex:1; }
+  label.agent { display:flex; gap:4px; align-items:center; font-size:13.5px; }
+  header label.agent input { width:auto; margin:0; }
   @media (max-width: 800px) { aside { display:none; } }
 </style>
 </head>
@@ -46,6 +59,7 @@
   <header>
     <h1>Гібрид SSM + увага + MoE + пам'ять</h1>
     <label>Користувач <input id="user" value="default"></label>
+    <label class="agent" id="agentLabel" title="Агент думає по кроках і викликає інструменти: калькулятор, дата, задачі, файли, пам'ять, пошук"><input type="checkbox" id="agentMode"> 🛠 Агент</label>
     <button id="end" title="Консолідація пам'яті та скидання стану діалогу">Завершити сесію</button>
     <button id="clear">Стерти пам'ять</button>
   </header>
@@ -58,6 +72,9 @@
   </form>
 </main>
 <aside>
+  <h2>Задачі</h2>
+  <ul id="tasks"><li>порожньо</li></ul>
+  <form id="taskForm"><input id="taskTitle" placeholder="Нова задача"><input id="taskDue" placeholder="завтра 9:00"><button>+</button></form>
   <h2>Довготривала пам'ять</h2>
   <ul id="facts"><li>порожньо</li></ul>
   <h2>LoRA-адаптери</h2>
@@ -70,7 +87,7 @@ const $ = (id) => document.getElementById(id);
 const log = $("log");
 const user = () => $("user").value.trim() || "default";
 $("user").value = localStorage.getItem("kerno-user") || "default";
-$("user").addEventListener("change", () => { localStorage.setItem("kerno-user", user()); loadFacts(); loadAdapters(); });
+$("user").addEventListener("change", () => { localStorage.setItem("kerno-user", user()); loadFacts(); loadAdapters(); loadTasks(); });
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function add(cls, text) { const m = el("div", "msg " + cls, text); log.appendChild(m); log.scrollTop = log.scrollHeight; return m; }
@@ -144,6 +161,86 @@ function feedbackBar(turnId) {
   return bar;
 }
 
+// ---------- Агент: кроки, підтвердження небезпечних дій, задачі ----------
+const tool = (name, args) => api("/api/agent/tool", { method: "POST", body: JSON.stringify({ user_id: user(), tool: name, args }) });
+const STATUS = { StepLimit: "ліміт кроків", TimeLimit: "ліміт часу", Error: "помилка" };
+
+function stepsBox(r) {
+  const d = el("details", "steps");
+  d.open = true;
+  d.appendChild(el("summary", "", `Агент: ${r.steps.length} крок(ів) · ${r.generated_tokens} токенів · ${(r.millis / 1000).toFixed(1)} с`));
+  const ol = el("ol");
+  for (const s of r.steps) {
+    const li = el("li");
+    if (s.thought) li.appendChild(el("div", "", "💭 " + s.thought));
+    if (s.tool) li.appendChild(el("div", "", `${s.ok ? "🔧" : "⚠"} ${s.tool} ${JSON.stringify(s.args || {})}`));
+    if (!s.tool && s.answer == null) li.appendChild(el("pre", "", "⚠ ні інструмента, ні відповіді: " + s.raw));
+    else if (s.observation) li.appendChild(el("pre", "", s.observation));
+    else if (s.tool) li.appendChild(el("div", "", "⏸ чекає підтвердження"));
+    if (s.answer != null) li.appendChild(el("div", "", "✅ відповідь"));
+    ol.appendChild(li);
+  }
+  d.appendChild(ol);
+  return d;
+}
+
+function confirmBox(box, p) {
+  const c = el("div", "confirm");
+  c.appendChild(el("div", "", "⚠ Агент хоче: " + p.description + ". Дозволити?"));
+  const yes = el("button", "primary", "Дозволити"), no = el("button", "", "Відхилити");
+  const go = async (approve) => {
+    yes.disabled = no.disabled = true;
+    c.appendChild(el("span", "", "агент продовжує…"));
+    try {
+      renderAgent(box, await api("/api/agent/confirm", { method: "POST", body: JSON.stringify({ user_id: user(), run_id: p.run_id, approve }) }));
+    } catch (err) { c.appendChild(el("div", "", "Помилка: " + err.message)); }
+  };
+  yes.onclick = () => go(true);
+  no.onclick = () => go(false);
+  c.append(yes, no);
+  return c;
+}
+
+function renderAgent(box, r) {
+  box.replaceChildren(document.createTextNode(r.answer || "(порожня відповідь)"));
+  if (STATUS[r.status]) { box.appendChild(document.createTextNode(" ")); box.appendChild(el("span", "tag", STATUS[r.status])); }
+  box.appendChild(stepsBox(r));
+  if (r.pending) box.appendChild(confirmBox(box, r.pending));
+  if (r.turn_id) box.appendChild(feedbackBar(r.turn_id));
+  log.scrollTop = log.scrollHeight;
+  loadTasks();
+  loadFacts();
+}
+
+const overdue = (t) => t.due && new Date(t.due.replace(" ", "T")) < new Date();
+async function loadTasks() {
+  const t = await api("/api/tasks?user_id=" + encodeURIComponent(user())).catch(() => null);
+  const ul = $("tasks");
+  ul.replaceChildren();
+  if (!t || !t.open.length) { ul.appendChild(el("li", "", "немає відкритих задач")); return t; }
+  for (const k of t.open) {
+    const li = el("li");
+    const cb = el("input"); cb.type = "checkbox"; cb.title = "Позначити виконаною";
+    cb.onchange = async () => { await tool("task_done", { id: k.id }).catch(e => add("sys", "Помилка: " + e.message)); loadTasks(); };
+    li.append(cb, document.createTextNode(" " + k.title + " "));
+    if (k.due) li.appendChild(el("span", overdue(k) ? "due late" : "due", (overdue(k) ? "прострочено " : "до ") + k.due));
+    ul.appendChild(li);
+  }
+  return t;
+}
+$("taskForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const title = $("taskTitle").value.trim();
+  if (!title) return;
+  try {
+    await tool("task_add", { title, due: $("taskDue").value.trim() });
+    $("taskTitle").value = ""; $("taskDue").value = "";
+    loadTasks();
+  } catch (err) { add("sys", "Задачу не додано: " + err.message); }
+});
+$("agentMode").checked = localStorage.getItem("kerno-agent") === "1";
+$("agentMode").addEventListener("change", () => localStorage.setItem("kerno-agent", $("agentMode").checked ? "1" : "0"));
+
 $("f").addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = $("text").value.trim();
@@ -151,8 +248,13 @@ $("f").addEventListener("submit", async (e) => {
   $("text").value = "";
   add("user", text);
   $("send").disabled = true;
-  const pending = add("bot", "…");
+  const agentOn = $("agentMode").checked && !$("agentMode").disabled;
+  const pending = add("bot", agentOn ? "🛠 агент працює…" : "…");
   try {
+    if (agentOn) {
+      renderAgent(pending, await api("/api/agent", { method: "POST", body: JSON.stringify({ user_id: user(), message: text }) }));
+      return;
+    }
     const r = await api("/api/chat", { method: "POST", body: JSON.stringify({ user_id: user(), message: text }) });
     pending.textContent = r.reply || "(порожня відповідь)";
     if (r.web) pending.appendChild(sources(r.web));
@@ -223,6 +325,10 @@ async function loadAdapters() {
 
 async function loadInfo() {
   const i = await api("/api/info");
+  if (!i.agent || !i.agent.available) {
+    $("agentMode").disabled = true;
+    $("agentLabel").title = "Агент працює лише з готовою моделлю: запустіть сервер з --hf-model. Задачі в бічній панелі працюють і без неї.";
+  }
   const box = $("info");
   box.replaceChildren();
   const p = (t) => box.appendChild(el("div", "", t));
@@ -243,6 +349,9 @@ async function loadInfo() {
 
 loadFacts();
 loadAdapters();
+loadTasks().then(t => {
+  if (t && t.reminders.length) add("sys", "Нагадування: " + t.reminders.map(k => `${k.title} (${overdue(k) ? "прострочено, " : ""}до ${k.due})`).join("; "));
+});
 loadInfo().catch(e => $("info").textContent = "Помилка: " + e.message);
 </script>
 </body>

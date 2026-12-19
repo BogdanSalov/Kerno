@@ -10,10 +10,12 @@
 //! - [`router`]: роутер складності запиту;
 //! - [`quant`]: квантизація ваг до int8 / int4;
 //! - [`pipeline`]: повний цикл обробки запиту;
+//! - [`agent`]: агент ReAct з інструментами й constrained decoding;
 //! - [`checkpoint`]: завантаження навчених ваг;
 //! - `train` (feature `train`): BPE, модель на candle, претрейн, дистиляція, SFT.
 
 pub mod adapters;
+pub mod agent;
 pub mod attention;
 pub mod buf;
 pub mod checkpoint;

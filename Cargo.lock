@@ -2497,6 +2497,7 @@ dependencies = [
  "bytemuck",
  "candle-core",
  "candle-nn",
+ "chrono",
  "clap",
  "half",
  "memmap2",

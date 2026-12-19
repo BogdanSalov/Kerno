@@ -897,6 +897,65 @@ impl HfTokenizer {
         self.tok.decode(ids, true).unwrap_or_default()
     }
 
+    /// Байти, які дає кожен токен (для constrained decoding). Спецтокени й невідомі id —
+    /// порожні (граматика їх не пропускає). Підтримуються byte-level BPE (GPT-2, Llama 3,
+    /// BitNet, Falcon3) і SentencePiece з byte fallback (`▁`, `<0x0A>`).
+    pub fn token_bytes(&self, vocab: usize) -> Vec<Vec<u8>> {
+        let n = vocab.max(self.tok.get_vocab_size(true));
+        let special: std::collections::HashSet<u32> = self
+            .tok
+            .get_added_tokens_decoder()
+            .iter()
+            .filter(|(_, t)| t.special)
+            .map(|(id, _)| *id)
+            .collect();
+        let sentencepiece = self.tok.token_to_id("<0x0A>").is_some();
+        let decoder = byte_decoder();
+        (0..n as u32)
+            .map(|id| {
+                if special.contains(&id) {
+                    return vec![];
+                }
+                let Some(s) = self.tok.id_to_token(id) else {
+                    return vec![];
+                };
+                if let Some(h) = s.strip_prefix("<0x").and_then(|r| r.strip_suffix('>')) {
+                    if let Ok(b) = u8::from_str_radix(h, 16) {
+                        return vec![b];
+                    }
+                }
+                if sentencepiece {
+                    s.replace('\u{2581}', " ").into_bytes()
+                } else {
+                    s.chars()
+                        .map(|c| decoder.get(&c).copied())
+                        .collect::<Option<Vec<u8>>>()
+                        .unwrap_or_else(|| s.into_bytes())
+                }
+            })
+            .collect()
+    }
+}
+
+/// Обернене відображення GPT-2 `bytes_to_unicode`: символ токена → байт.
+fn byte_decoder() -> HashMap<char, u8> {
+    let mut bs: Vec<u32> = (33..=126).chain(161..=172).chain(174..=255).collect();
+    let mut cs = bs.clone();
+    let mut extra = 0;
+    for b in 0..256u32 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + extra);
+            extra += 1;
+        }
+    }
+    bs.into_iter()
+        .zip(cs)
+        .map(|(b, c)| (char::from_u32(c).unwrap(), b as u8))
+        .collect()
+}
+
+impl HfTokenizer {
     /// Рендер діалогу шаблоном чату моделі (Jinja з tokenizer_config.json).
     /// Якщо шаблон не приймає роль system, її текст додається до першого повідомлення користувача.
     pub fn render(&self, messages: &[(String, String)]) -> Result<String> {

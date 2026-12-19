@@ -24,11 +24,13 @@ struct Settings {
     user: String,
     timeout_secs: u64,
     dark: bool,
+    /// Надсилати повідомлення агенту (кроки з інструментами) замість звичайного чату.
+    agent: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { server: "http://127.0.0.1:8080".into(), user: "default".into(), timeout_secs: 300, dark: true }
+        Self { server: "http://127.0.0.1:8080".into(), user: "default".into(), timeout_secs: 300, dark: true, agent: false }
     }
 }
 
@@ -50,6 +52,10 @@ struct Bot {
     fix_text: String,
     fix_saved: bool,
     fix_focus: bool,
+    /// Відповідь агента: кроки й дія, що чекає підтвердження (run_id, опис).
+    steps: Vec<String>,
+    confirm: Option<(String, String)>,
+    confirm_busy: bool,
 }
 
 #[derive(PartialEq)]
@@ -74,6 +80,10 @@ struct App {
     facts: Option<Value>,
     adapters: Option<Value>,
     info: Option<Value>,
+    tasks: Option<Value>,
+    task_title: String,
+    task_due: String,
+    reminded: bool,
     user_edit: String,
     initial_send: Option<String>,
 }
@@ -110,6 +120,10 @@ impl App {
             facts: None,
             adapters: None,
             info: None,
+            tasks: None,
+            task_title: String::new(),
+            task_due: String::new(),
+            reminded: false,
             initial_send: cli.send,
         };
         app.refresh_all(&cc.egui_ctx);
@@ -134,6 +148,16 @@ impl App {
         api::spawn(&self.tx, ctx, move || Event::Facts(c.facts(&u)));
         let (c, u) = (self.client.clone(), self.user());
         api::spawn(&self.tx, ctx, move || Event::Adapters(c.adapters(&u)));
+        self.refresh_tasks(ctx);
+    }
+
+    fn refresh_tasks(&mut self, ctx: &egui::Context) {
+        let (c, u) = (self.client.clone(), self.user());
+        api::spawn(&self.tx, ctx, move || Event::Tasks(c.tasks(&u)));
+    }
+
+    fn agent_available(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i["agent"]["available"].as_bool() == Some(true))
     }
 
     fn send(&mut self, ctx: &egui::Context, text: String) {
@@ -146,7 +170,11 @@ impl App {
         let idx = self.log.len() - 1;
         self.busy = true;
         let (c, u) = (self.client.clone(), self.user());
-        api::spawn(&self.tx, ctx, move || Event::Chat { idx, res: c.chat(&u, &text) });
+        if self.settings.agent && self.agent_available() {
+            api::spawn(&self.tx, ctx, move || Event::Agent { idx, res: c.agent(&u, &text) });
+        } else {
+            api::spawn(&self.tx, ctx, move || Event::Chat { idx, res: c.chat(&u, &text) });
+        }
     }
 
     fn handle(&mut self, ctx: &egui::Context, ev: Event) {
@@ -170,6 +198,53 @@ impl App {
                     }
                 }
                 self.refresh_user(ctx);
+            }
+            Event::Agent { idx, res } => {
+                self.busy = false;
+                if let Some(Msg::Bot(b)) = self.log.get_mut(idx) {
+                    b.pending = false;
+                    b.confirm_busy = false;
+                    match res {
+                        Ok(r) => {
+                            b.text = api::agent_answer(&r);
+                            b.error = false;
+                            b.steps = api::agent_steps(&r);
+                            b.turn_id = r["turn_id"].as_str().map(str::to_string);
+                            b.confirm = r["pending"].as_object().map(|p| {
+                                (
+                                    p.get("run_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                                    p.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+                                )
+                            });
+                            self.conn = Conn::Ok;
+                        }
+                        Err(e) => {
+                            b.text = format!("Помилка: {e}");
+                            b.error = true;
+                            b.confirm = None;
+                        }
+                    }
+                }
+                self.refresh_user(ctx);
+            }
+            Event::Tasks(r) => {
+                if let (Ok(t), false) = (&r, self.reminded) {
+                    self.reminded = true;
+                    let items: Vec<String> = t["reminders"]
+                        .as_array()
+                        .map(|a| a.iter().map(|k| format!("{} (до {})", k["title"].as_str().unwrap_or(""), k["due"].as_str().unwrap_or(""))).collect())
+                        .unwrap_or_default();
+                    if !items.is_empty() {
+                        self.log.push(Msg::Sys(format!("Нагадування: {}", items.join("; "))));
+                    }
+                }
+                self.tasks = r.ok();
+            }
+            Event::TaskAction(r) => {
+                if let Err(e) = r {
+                    self.log.push(Msg::Sys(format!("Задачі: {e}")));
+                }
+                self.refresh_tasks(ctx);
             }
             Event::SessionEnd(res) => {
                 match res {
@@ -293,6 +368,13 @@ impl App {
                 self.refresh_user(&ctx);
             }
             ui.separator();
+            let avail = self.agent_available();
+            ui.add_enabled(avail, egui::Checkbox::new(&mut self.settings.agent, "🛠 Агент")).on_hover_text(if avail {
+                "Агент думає по кроках і викликає інструменти: калькулятор, дата, задачі, файли, пам'ять, пошук"
+            } else {
+                "Агент працює лише з готовою моделлю: запустіть сервер з --hf-model"
+            });
+            ui.separator();
             if ui.button("Завершити сесію").on_hover_text("Консолідація пам'яті та скидання стану діалогу").clicked() {
                 self.end_session(&ctx);
             }
@@ -314,6 +396,49 @@ impl App {
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.heading("Задачі");
+            let mut done_id = None;
+            match self.tasks.as_ref().and_then(|t| t["open"].as_array()).filter(|a| !a.is_empty()) {
+                Some(open) => {
+                    let now = self.tasks.as_ref().and_then(|t| t["now"].as_str()).unwrap_or("").to_string();
+                    for t in open {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut c = false;
+                            if ui.checkbox(&mut c, "").on_hover_text("Позначити виконаною").changed() {
+                                done_id = t["id"].as_u64();
+                            }
+                            ui.label(t["title"].as_str().unwrap_or(""));
+                            if let Some(d) = t["due"].as_str() {
+                                let late = !now.is_empty() && d < now.as_str();
+                                let txt = RichText::new(if late { format!("прострочено {d}") } else { format!("до {d}") }).small();
+                                ui.label(if late { txt.color(Color32::from_rgb(220, 70, 60)) } else { txt.weak() });
+                            }
+                        });
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("немає відкритих задач").weak());
+                }
+            }
+            let mut add = false;
+            ui.horizontal(|ui| {
+                let w = ui.available_width();
+                let r1 = ui.add(egui::TextEdit::singleline(&mut self.task_title).hint_text("Нова задача").desired_width(w * 0.5));
+                let r2 = ui.add(egui::TextEdit::singleline(&mut self.task_due).hint_text("завтра 9:00").desired_width(w * 0.3));
+                let enter = (r1.lost_focus() || r2.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+                add = ui.button("+").clicked() || enter;
+            });
+            if add && !self.task_title.trim().is_empty() {
+                let (c, u) = (self.client.clone(), self.user());
+                let args = serde_json::json!({ "title": std::mem::take(&mut self.task_title).trim(), "due": std::mem::take(&mut self.task_due).trim() });
+                api::spawn(&self.tx, &ctx, move || Event::TaskAction(c.tool(&u, "task_add", args)));
+            }
+            if let Some(id) = done_id {
+                let (c, u) = (self.client.clone(), self.user());
+                api::spawn(&self.tx, &ctx, move || Event::TaskAction(c.tool(&u, "task_done", serde_json::json!({ "id": id }))));
+            }
+            ui.add_space(8.0);
+            ui.separator();
             ui.heading("Довготривала пам'ять");
             match self.facts.as_ref().and_then(Value::as_array) {
                 Some(a) if !a.is_empty() => {
@@ -375,6 +500,7 @@ impl App {
     fn chat_log(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<(usize, String, Feedback)> = Vec::new();
+        let mut confirms: Vec<(usize, String, bool)> = Vec::new();
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             let width = ui.available_width();
             for (idx, m) in self.log.iter_mut().enumerate() {
@@ -403,6 +529,31 @@ impl App {
                             }
                             let text = RichText::new(b.text.as_str());
                             ui.add(egui::Label::new(if b.error { text.color(Color32::from_rgb(230, 90, 80)) } else { text }).selectable(true));
+                            if !b.steps.is_empty() {
+                                egui::CollapsingHeader::new(format!("Кроки агента ({})", b.steps.len())).id_salt(("steps", idx)).default_open(true).show(ui, |ui| {
+                                    for line in &b.steps {
+                                        ui.add(egui::Label::new(RichText::new(line.as_str()).small()).wrap().selectable(true));
+                                    }
+                                });
+                            }
+                            if let Some((run_id, desc)) = &b.confirm {
+                                egui::Frame::new().stroke(egui::Stroke::new(1.0, Color32::from_rgb(217, 164, 0))).corner_radius(8.0).inner_margin(8).show(ui, |ui| {
+                                    ui.label(format!("⚠ Агент хоче: {desc}. Дозволити?"));
+                                    ui.horizontal(|ui| {
+                                        if b.confirm_busy {
+                                            ui.spinner();
+                                            ui.label("агент продовжує…");
+                                        } else {
+                                            if ui.button(RichText::new("Дозволити").strong()).clicked() {
+                                                confirms.push((idx, run_id.clone(), true));
+                                            }
+                                            if ui.button("Відхилити").clicked() {
+                                                confirms.push((idx, run_id.clone(), false));
+                                            }
+                                        }
+                                    });
+                                });
+                            }
                             let Some(turn) = b.turn_id.clone() else { return };
                             ui.horizontal(|ui| {
                                 if ui.selectable_label(b.rating == 1, "👍").on_hover_text("Добра відповідь: використати для донавчання").clicked() {
@@ -434,6 +585,9 @@ impl App {
                                     }
                                 });
                             }
+                            if b.diag.is_empty() {
+                                return;
+                            }
                             egui::CollapsingHeader::new("Як модель обробила запит").id_salt(("diag", idx)).show(ui, |ui| {
                                 for line in &b.diag {
                                     ui.horizontal_wrapped(|ui| {
@@ -450,6 +604,14 @@ impl App {
         });
         for (idx, turn, what) in actions {
             self.send_feedback(&ctx, idx, turn, what);
+        }
+        for (idx, run_id, approve) in confirms {
+            if let Some(Msg::Bot(b)) = self.log.get_mut(idx) {
+                b.confirm_busy = true;
+            }
+            self.busy = true;
+            let (c, u) = (self.client.clone(), self.user());
+            api::spawn(&self.tx, &ctx, move || Event::Agent { idx, res: c.agent_confirm(&u, &run_id, approve) });
         }
     }
 
