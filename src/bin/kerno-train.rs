@@ -111,6 +111,62 @@ enum Cmd {
         #[arg(long, default_value_t = 4)]
         max_memory: usize,
     },
+    /// Онлайн-донавчання: LoRA-адаптер на журналі діалогів користувача (з фільтром якості й контролем)
+    Lora {
+        /// Чекпойнт базової моделі
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long, default_value = "default")]
+        user: String,
+        #[arg(long, default_value = "./data/sessions")]
+        sessions_dir: PathBuf,
+        #[arg(long, default_value = "./data/adapters")]
+        adapters_dir: PathBuf,
+        /// Контрольний набір діалогів (JSONL) — захист від забування
+        #[arg(long)]
+        control: Option<PathBuf>,
+        #[arg(long, default_value_t = 8)]
+        rank: usize,
+        #[arg(long, default_value_t = 16.0)]
+        alpha: f64,
+        /// Групи шарів через кому: attn, cross, ssm, expert, router, head, mem
+        #[arg(long, default_value = "attn,cross,ssm")]
+        targets: String,
+        #[arg(long, default_value_t = 100)]
+        steps: usize,
+        #[arg(long, default_value_t = 1e-3)]
+        lr: f64,
+        #[arg(long, default_value_t = 8)]
+        batch: usize,
+        #[arg(long, default_value_t = 256)]
+        seq_len: usize,
+        /// Допустиме відносне зростання втрат на контрольному наборі
+        #[arg(long, default_value_t = 0.02)]
+        max_control_increase: f32,
+        /// Вчитися й на відповідях без оцінки
+        #[arg(long)]
+        include_unrated: bool,
+        #[arg(long, default_value_t = 4)]
+        min_examples: usize,
+        #[arg(long)]
+        cuda: bool,
+    },
+    /// Показати версії LoRA-адаптерів користувача
+    LoraList {
+        #[arg(long, default_value = "default")]
+        user: String,
+        #[arg(long, default_value = "./data/adapters")]
+        adapters_dir: PathBuf,
+    },
+    /// Відкотити LoRA-адаптер: до вказаної версії, 0 — до базової моделі, без --to — до попередньої
+    LoraRollback {
+        #[arg(long, default_value = "default")]
+        user: String,
+        #[arg(long, default_value = "./data/adapters")]
+        adapters_dir: PathBuf,
+        #[arg(long)]
+        to: Option<u32>,
+    },
     /// Згенерувати текст із чекпойнта (через серверну модель) — щоб перевірити навчання
     Sample {
         #[arg(long)]
@@ -337,6 +393,58 @@ fn main() -> Result<()> {
             check_vocab(&cfg, &Tokenizer::from_file(&common.tokenizer)?)?;
             let job = common.job("sft", cfg, Some(init), None)?;
             trainer::sft(job, &data, val.as_deref(), max_memory, common.hyper())?;
+        }
+        Cmd::Lora {
+            base, user, sessions_dir, adapters_dir, control, rank, alpha, targets, steps, lr, batch, seq_len,
+            max_control_increase, include_unrated, min_examples, cuda,
+        } => {
+            use kerno::train::lora::{train_session_adapter, LoraJob, LoraOutcome};
+            let mut job = LoraJob::defaults(base, kerno::pipeline::sanitize_user(&user), sessions_dir, adapters_dir);
+            job.control = control;
+            job.lora = kerno::adapters::LoraSpec {
+                rank,
+                alpha,
+                targets: targets.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+            };
+            job.steps = steps;
+            job.lr = lr;
+            job.batch = batch;
+            job.seq_len = seq_len;
+            job.max_control_increase = max_control_increase;
+            job.include_unrated = include_unrated;
+            job.min_examples = min_examples;
+            job.cuda = cuda;
+            match train_session_adapter(&job)? {
+                LoraOutcome::Skipped { reason } => println!("пропущено: {reason}"),
+                LoraOutcome::Trained(m) => println!(
+                    "адаптер v{}: {} — {}\n{}",
+                    m.version,
+                    if m.accepted { "ПРИЙНЯТО й активовано" } else { "ВІДХИЛЕНО (активна версія не змінилась)" },
+                    m.reason,
+                    serde_json::to_string_pretty(&m.filter)?
+                ),
+            }
+        }
+        Cmd::LoraList { user, adapters_dir } => {
+            let store = kerno::adapters::AdapterStore { root: adapters_dir };
+            let user = kerno::pipeline::sanitize_user(&user);
+            let active = store.state(&user).active;
+            for m in store.list(&user) {
+                println!(
+                    "{} v{:<3} {} прикладів {:>3}  {}",
+                    if Some(m.version) == active { "*" } else { " " },
+                    m.version,
+                    if m.accepted { "прийнято " } else { "відхилено" },
+                    m.filter.used,
+                    m.reason
+                );
+            }
+            println!("активна: {}", active.map_or("базова модель".into(), |v| format!("v{v}")));
+        }
+        Cmd::LoraRollback { user, adapters_dir, to } => {
+            let store = kerno::adapters::AdapterStore { root: adapters_dir };
+            let v = store.rollback(&kerno::pipeline::sanitize_user(&user), to)?;
+            println!("активна: {}", v.map_or("базова модель".into(), |v| format!("v{v}")));
         }
         Cmd::Sample { checkpoint, prompt, chat, max_new, temperature, seed } => {
             sample(&checkpoint, &prompt, chat, max_new, temperature, seed)?;

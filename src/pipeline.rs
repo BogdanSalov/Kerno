@@ -14,7 +14,9 @@ use crate::model::{Config, Model, State};
 use crate::quant::Precision;
 use crate::router::{route, Complexity, Route};
 use crate::speculative::speculative_generate;
+use crate::adapters::{AdapterMeta, AdapterStore};
 use crate::checkpoint;
+use crate::sessions::{now_ms, SessionLog, Turn};
 use crate::tokenizer::Tokenizer;
 
 /// Розмір ембедінгів пам'яті для невченої моделі (у навченої береться з config.json).
@@ -42,6 +44,10 @@ pub struct EngineConfig {
     pub checkpoint: Option<PathBuf>,
     /// Тека з навченою draft-моделлю (має той самий токенізатор).
     pub draft_checkpoint: Option<PathBuf>,
+    /// Журнал діалогів з оцінками (для онлайн-донавчання LoRA).
+    pub sessions_dir: PathBuf,
+    /// LoRA-адаптери користувачів.
+    pub adapters_dir: PathBuf,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -65,6 +71,10 @@ pub struct MemoryWrite {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ChatReply {
+    /// Id репліки в журналі (для 👍/👎 і виправлень).
+    pub turn_id: String,
+    /// Активна версія LoRA-адаптера користувача.
+    pub adapter: Option<u32>,
     pub reply: String,
     pub route: Route,
     pub reasoning_mode: bool,
@@ -75,6 +85,10 @@ pub struct ChatReply {
 
 struct UserSession {
     memory: MemoryStore,
+    /// Моделі користувача: базові або з влитим LoRA-адаптером.
+    target: Arc<Model>,
+    draft: Arc<Model>,
+    adapter: Option<u32>,
     ts: State,
     ds: State,
     /// Останній згенерований токен, який ще не поданий у стан.
@@ -86,6 +100,10 @@ pub struct Engine {
     pub target: Arc<Model>,
     pub draft: Arc<Model>,
     pub target_f32_bytes: usize,
+    /// Неквантизована базова модель: у неї вливаються адаптери.
+    base_f32: Arc<Model>,
+    pub sessions: SessionLog,
+    pub adapters: AdapterStore,
     pub tokenizer: Arc<Tokenizer>,
     pub trained: bool,
     users: HashMap<String, UserSession>,
@@ -109,7 +127,13 @@ pub struct ModelInfo {
     pub state_vs_transformer: Vec<(usize, usize, usize)>,
 }
 
-fn sanitize_user(id: &str) -> String {
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptersInfo {
+    pub active: Option<u32>,
+    pub versions: Vec<AdapterMeta>,
+}
+
+pub fn sanitize_user(id: &str) -> String {
     let s: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
     if s.is_empty() { "default".into() } else { s }
 }
@@ -155,6 +179,9 @@ impl Engine {
         };
         let target = f32_target.quantized(cfg.target_precision);
         Ok(Engine {
+            sessions: SessionLog { dir: cfg.sessions_dir.clone() },
+            adapters: AdapterStore { root: cfg.adapters_dir.clone() },
+            base_f32: Arc::new(f32_target),
             cfg,
             target: Arc::new(target),
             draft: Arc::new(draft),
@@ -199,13 +226,77 @@ impl Engine {
         self.cfg.memory_dir.join(format!("{user}.json"))
     }
 
+    /// Моделі користувача: якщо є активний LoRA-адаптер, він вливається в копію
+    /// базових f32-ваг, а потім модель квантизується як основна.
+    fn user_models(&self, user: &str) -> (Arc<Model>, Arc<Model>, Option<u32>) {
+        let mut merged = (*self.base_f32).clone();
+        match self.adapters.apply_active(user, &mut merged) {
+            Ok(Some(v)) => {
+                let target = Arc::new(merged.quantized(self.cfg.target_precision));
+                let draft = if self.cfg.draft_checkpoint.is_none() && self.cfg.draft == DraftKind::Int4 {
+                    Arc::new(merged.quantized(Precision::Int4))
+                } else {
+                    Arc::clone(&self.draft)
+                };
+                (target, draft, Some(v))
+            }
+            Ok(None) => (Arc::clone(&self.target), Arc::clone(&self.draft), None),
+            Err(e) => {
+                tracing::warn!("адаптер користувача {user} не завантажився: {e:#}; використовую базову модель");
+                (Arc::clone(&self.target), Arc::clone(&self.draft), None)
+            }
+        }
+    }
+
     fn session(&mut self, user: &str) -> &mut UserSession {
         if !self.users.contains_key(user) {
             let memory = MemoryStore::load_or_new(&self.memory_path(user), self.target.cfg.mem_dim);
-            let s = UserSession { memory, ts: self.target.new_state(), ds: self.draft.new_state(), pending: None };
+            let (target, draft, adapter) = self.user_models(user);
+            let s = UserSession {
+                memory,
+                ts: target.new_state(),
+                ds: draft.new_state(),
+                target,
+                draft,
+                adapter,
+                pending: None,
+            };
             self.users.insert(user.to_string(), s);
         }
         self.users.get_mut(user).unwrap()
+    }
+
+    /// Перезавантажує моделі користувача після навчання чи відкату адаптера.
+    /// Пам'ять зберігається, робочий стан діалогу скидається.
+    pub fn reload_user_models(&mut self, user_id: &str) {
+        let user = sanitize_user(user_id);
+        if self.users.contains_key(&user) {
+            let (target, draft, adapter) = self.user_models(&user);
+            let s = self.users.get_mut(&user).unwrap();
+            s.ts = target.new_state();
+            s.ds = draft.new_state();
+            s.target = target;
+            s.draft = draft;
+            s.adapter = adapter;
+            s.pending = None;
+        }
+    }
+
+    pub fn feedback(&mut self, user_id: &str, turn_id: &str, rating: Option<i8>, correction: Option<String>) -> anyhow::Result<bool> {
+        self.sessions.feedback(&sanitize_user(user_id), turn_id, rating, correction)
+    }
+
+    pub fn adapters_info(&self, user_id: &str) -> AdaptersInfo {
+        let user = sanitize_user(user_id);
+        let st = self.adapters.state(&user);
+        AdaptersInfo { active: st.active, versions: self.adapters.list(&user) }
+    }
+
+    pub fn rollback_adapter(&mut self, user_id: &str, to: Option<u32>) -> anyhow::Result<Option<u32>> {
+        let user = sanitize_user(user_id);
+        let v = self.adapters.rollback(&user, to)?;
+        self.reload_user_models(&user);
+        Ok(v)
     }
 
     pub fn chat(&mut self, user_id: &str, message: &str) -> anyhow::Result<ChatReply> {
@@ -213,15 +304,16 @@ impl Engine {
         let started = Instant::now();
         let cfg = self.cfg.clone();
         let path = self.memory_path(&user);
-        // Позичаємо моделі окремо від сесії.
-        let target_arc = Arc::clone(&self.target);
-        let draft_arc = Arc::clone(&self.draft);
-        let (target, draft) = (&*target_arc, &*draft_arc);
         let tok = Arc::clone(&self.tokenizer);
+        let log = self.sessions.clone();
         let sp = tok.specials();
-        let mem_dim = target.cfg.mem_dim;
         let user_ids = tok.encode(message);
         let sess = self.session(&user);
+        // Моделі користувача (базові або з LoRA) — окремі Arc, щоб не тримати позику сесії.
+        let target_arc = Arc::clone(&sess.target);
+        let draft_arc = Arc::clone(&sess.draft);
+        let (target, draft) = (&*target_arc, &*draft_arc);
+        let mem_dim = target.cfg.mem_dim;
 
         // 1. Роутер складності.
         let r = route(message);
@@ -273,8 +365,27 @@ impl Engine {
             .collect();
         sess.memory.save(&path)?;
 
+        // 6. Журнал для онлайн-донавчання (оцінки й виправлення додаються пізніше).
+        let ts_ms = now_ms();
+        let turn_id = format!("{ts_ms}-{}", sess.ts.pos);
+        let adapter = sess.adapter;
+        log.append(
+            &user,
+            &Turn {
+                id: turn_id.clone(),
+                ts: ts_ms,
+                user: message.to_string(),
+                assistant: reply.clone(),
+                memory: recalled.iter().map(|r| r.text.clone()).collect(),
+                rating: None,
+                correction: None,
+            },
+        )?;
+
         let experts_used = tstats.expert_counts.iter().map(|l| l.iter().filter(|&&c| c > 0).count()).collect();
         Ok(ChatReply {
+            turn_id,
+            adapter,
             reply,
             route: r,
             reasoning_mode: complex,
@@ -298,11 +409,10 @@ impl Engine {
     pub fn end_session(&mut self, user_id: &str) -> anyhow::Result<ConsolidationReport> {
         let user = sanitize_user(user_id);
         let path = self.memory_path(&user);
-        let (ts, ds) = (self.target.new_state(), self.draft.new_state());
         let sess = self.session(&user);
         let rep = sess.memory.consolidate();
-        sess.ts = ts;
-        sess.ds = ds;
+        sess.ts = sess.target.new_state();
+        sess.ds = sess.draft.new_state();
         sess.pending = None;
         sess.memory.save(&path)?;
         Ok(rep)
@@ -320,6 +430,7 @@ impl Engine {
         if path.exists() {
             std::fs::remove_file(path)?;
         }
+        self.sessions.clear(&user)?;
         Ok(())
     }
 }

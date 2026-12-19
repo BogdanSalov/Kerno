@@ -73,19 +73,32 @@ impl TokenDataset {
     }
 }
 
-#[derive(Deserialize)]
-struct Message {
-    role: String,
-    content: String,
+#[derive(Deserialize, Clone)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
     #[serde(default)]
-    think: bool,
+    pub think: bool,
 }
 
-#[derive(Deserialize)]
-struct Dialog {
-    messages: Vec<Message>,
+#[derive(Deserialize, Clone)]
+pub struct Dialog {
+    pub messages: Vec<Message>,
     #[serde(default)]
-    memory: Vec<String>,
+    pub memory: Vec<String>,
+}
+
+impl Dialog {
+    /// Одна пара «питання → відповідь».
+    pub fn single(user: &str, assistant: &str, memory: Vec<String>) -> Self {
+        Dialog {
+            messages: vec![
+                Message { role: "user".into(), content: user.into(), think: false },
+                Message { role: "assistant".into(), content: assistant.into(), think: false },
+            ],
+            memory,
+        }
+    }
 }
 
 struct SftExample {
@@ -106,11 +119,18 @@ pub struct SftDataset {
 
 impl SftDataset {
     pub fn load(path: &Path, tok: &Tokenizer, mem_dim: usize, max_memory: usize) -> Result<Self> {
-        let sp = tok.specials();
         let text = std::fs::read_to_string(path).with_context(|| format!("не вдалося прочитати {}", path.display()))?;
-        let mut examples = Vec::new();
+        let mut dialogs = Vec::new();
         for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-            let d: Dialog = serde_json::from_str(line).with_context(|| format!("{}:{}", path.display(), n + 1))?;
+            dialogs.push(serde_json::from_str::<Dialog>(line).with_context(|| format!("{}:{}", path.display(), n + 1))?);
+        }
+        Self::from_dialogs(&dialogs, tok, mem_dim, max_memory).with_context(|| path.display().to_string())
+    }
+
+    pub fn from_dialogs(dialogs: &[Dialog], tok: &Tokenizer, mem_dim: usize, max_memory: usize) -> Result<Self> {
+        let sp = tok.specials();
+        let mut examples = Vec::new();
+        for (n, d) in dialogs.iter().enumerate() {
             let mut ids = vec![sp.bos];
             let mut mask = vec![0.0];
             for m in &d.messages {
@@ -135,13 +155,13 @@ impl SftDataset {
                         ids.extend(enc);
                         ids.push(sp.eos);
                     }
-                    r => bail!("{}:{}: невідома роль {r:?} (очікується user або assistant)", path.display(), n + 1),
+                    r => bail!("діалог {}: невідома роль {r:?} (очікується user або assistant)", n + 1),
                 }
             }
-            examples.push(SftExample { ids, mask, memory: d.memory });
+            examples.push(SftExample { ids, mask, memory: d.memory.clone() });
         }
         if examples.is_empty() {
-            bail!("у {} немає жодного діалогу", path.display());
+            bail!("немає жодного діалогу");
         }
         Ok(SftDataset { examples, pad: sp.pad, mem_dim, max_memory })
     }
@@ -156,6 +176,9 @@ impl SftDataset {
 
     fn make(&self, idx: &[usize], t: usize, dev: &Device) -> Result<Batch> {
         let b = idx.len();
+        // Обрізаємо батч до найдовшого діалогу: короткі приклади не ганяємо через сотні паддінгів.
+        let longest = idx.iter().map(|&i| self.examples[i].ids.len()).max().unwrap_or(2);
+        let t = t.min(longest.saturating_sub(1).max(1));
         let (mut inp, mut tgt, mut msk) = (Vec::new(), Vec::new(), Vec::new());
         let m = idx.iter().map(|&i| self.examples[i].memory.len().min(self.max_memory)).max().unwrap_or(0);
         let mut mem = vec![0f32; b * m * self.mem_dim];

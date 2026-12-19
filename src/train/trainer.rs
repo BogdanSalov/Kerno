@@ -72,7 +72,7 @@ fn lr_at(h: &Hyper, step: usize) -> f64 {
 }
 
 /// Середня CE з маскою (без маски — по всіх позиціях).
-fn cross_entropy(logits: &Tensor, target: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
+pub fn masked_ce(logits: &Tensor, target: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
     let (b, t, v) = logits.dims3()?;
     let lp = log_softmax(&logits.reshape((b * t, v))?.to_dtype(DType::F32)?, D::Minus1)?;
     let nll = lp.gather(&target.reshape((b * t, 1))?, 1)?.squeeze(1)?.neg()?;
@@ -206,7 +206,7 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
         opt.set_learning_rate(lr);
         let batch = data.sample(&mut rng, &h, &dev)?;
         let out_f = model.forward(&batch.input, batch.memory.as_ref())?;
-        let ce = cross_entropy(&out_f.logits, &batch.target, batch.mask.as_ref())?;
+        let ce = masked_ce(&out_f.logits, &batch.target, batch.mask.as_ref())?;
         let mut loss = ce.clone();
         if let Some(t) = &teacher {
             let tl = t.forward(&batch.input, batch.memory.as_ref())?.logits.detach();
@@ -216,7 +216,7 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
         }
         let mut exit_ce = None;
         if let Some(el) = &out_f.exit_logits {
-            let e = cross_entropy(el, &batch.target, batch.mask.as_ref())?;
+            let e = masked_ce(el, &batch.target, batch.mask.as_ref())?;
             loss = (loss + (&e * h.exit_weight)?)?;
             exit_ce = Some(e);
         }
@@ -273,7 +273,7 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
             let mut total = 0f32;
             for b in &eval_set {
                 let o = model.forward(&b.input, b.memory.as_ref())?;
-                total += cross_entropy(&o.logits, &b.target, b.mask.as_ref())?.to_scalar::<f32>()?;
+                total += masked_ce(&o.logits, &b.target, b.mask.as_ref())?.to_scalar::<f32>()?;
             }
             let val = total / eval_set.len() as f32;
             eprintln!("[{stage}] валідація: loss {val:.4}, perplexity {:.2}", val.exp());

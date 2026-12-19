@@ -34,6 +34,10 @@
   table { border-collapse:collapse; width:100%; }
   td, th { text-align:right; padding:2px 4px; border-bottom:1px solid var(--border); }
   td:first-child, th:first-child { text-align:left; }
+  .fb { display:flex; gap:6px; margin-top:8px; align-items:center; flex-wrap:wrap; font-size:13px; }
+  .fb button { padding:2px 8px; font-size:13px; }
+  .fb button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .fb input { flex:1; min-width:160px; padding:3px 6px; border:1px solid var(--border); border-radius:6px; background:var(--card); }
   @media (max-width: 800px) { aside { display:none; } }
 </style>
 </head>
@@ -56,6 +60,8 @@
 <aside>
   <h2>Довготривала пам'ять</h2>
   <ul id="facts"><li>порожньо</li></ul>
+  <h2>LoRA-адаптери</h2>
+  <div id="adapters">немає</div>
   <h2>Модель</h2>
   <div id="info">завантаження…</div>
 </aside>
@@ -64,7 +70,7 @@ const $ = (id) => document.getElementById(id);
 const log = $("log");
 const user = () => $("user").value.trim() || "default";
 $("user").value = localStorage.getItem("kerno-user") || "default";
-$("user").addEventListener("change", () => { localStorage.setItem("kerno-user", user()); loadFacts(); });
+$("user").addEventListener("change", () => { localStorage.setItem("kerno-user", user()); loadFacts(); loadAdapters(); });
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function add(cls, text) { const m = el("div", "msg " + cls, text); log.appendChild(m); log.scrollTop = log.scrollHeight; return m; }
@@ -95,6 +101,29 @@ function details(r) {
   return d;
 }
 
+// 👍/👎 і виправлення відповіді: з них онлайн-LoRA вчиться після сесії.
+function feedbackBar(turnId) {
+  const bar = el("div", "fb");
+  const send = (body) => api("/api/feedback", { method: "POST", body: JSON.stringify({ user_id: user(), turn_id: turnId, ...body }) });
+  const up = el("button", "", "👍"), down = el("button", "", "👎"), fix = el("button", "", "Виправити");
+  up.title = "Добра відповідь: використати для донавчання";
+  down.title = "Погана відповідь: не вчитися на ній";
+  up.onclick = async () => { await send({ rating: 1 }); up.classList.add("on"); down.classList.remove("on"); };
+  down.onclick = async () => { await send({ rating: -1 }); down.classList.add("on"); up.classList.remove("on"); };
+  fix.onclick = () => {
+    if (bar.querySelector("input")) return;
+    const inp = el("input"); inp.placeholder = "Як мала б звучати відповідь… (Enter — зберегти)";
+    inp.onkeydown = async (e) => {
+      if (e.key !== "Enter" || !inp.value.trim()) return;
+      await send({ correction: inp.value.trim() });
+      bar.replaceChildren(el("span", "", "Виправлення збережено, модель врахує його під час донавчання."));
+    };
+    bar.appendChild(inp); inp.focus();
+  };
+  bar.append(up, down, fix);
+  return bar;
+}
+
 $("f").addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = $("text").value.trim();
@@ -106,6 +135,7 @@ $("f").addEventListener("submit", async (e) => {
   try {
     const r = await api("/api/chat", { method: "POST", body: JSON.stringify({ user_id: user(), message: text }) });
     pending.textContent = r.reply || "(порожня відповідь)";
+    pending.appendChild(feedbackBar(r.turn_id));
     pending.appendChild(details(r));
     loadFacts();
   } catch (err) {
@@ -121,9 +151,11 @@ $("text").addEventListener("keydown", (e) => {
 
 $("end").addEventListener("click", async () => {
   try {
-    const r = await api("/api/session/end", { method: "POST", body: JSON.stringify({ user_id: user() }) });
-    add("sys", `Сесію завершено. Консолідація: у семантичну пам'ять ${r.promoted}, злито ${r.merged}, забуто ${r.forgotten}, залишилось фактів ${r.total}. Стан діалогу скинуто.`);
+    const j = await api("/api/session/end", { method: "POST", body: JSON.stringify({ user_id: user() }) });
+    const r = j.consolidation;
+    add("sys", `Сесію завершено. Консолідація: у семантичну пам'ять ${r.promoted}, злито ${r.merged}, забуто ${r.forgotten}, залишилось фактів ${r.total}. Стан діалогу скинуто. Донавчання LoRA: ${j.lora}.`);
     loadFacts();
+    setTimeout(loadAdapters, 3000);
   } catch (err) { add("sys", "Помилка: " + err.message); }
 });
 $("clear").addEventListener("click", async () => {
@@ -143,6 +175,29 @@ async function loadFacts() {
     li.appendChild(document.createTextNode(`${f.text} (сила ${f.strength.toFixed(2)})`));
     ul.appendChild(li);
   }
+}
+
+async function loadAdapters() {
+  const a = await api("/api/adapters?user_id=" + encodeURIComponent(user())).catch(() => null);
+  const box = $("adapters");
+  box.replaceChildren();
+  if (!a || !a.versions.length) { box.textContent = "ще не навчено (потрібна навчена модель і оцінки відповідей)"; return; }
+  box.appendChild(el("div", "", "Активна: " + (a.active ? "v" + a.active : "базова модель")));
+  const ul = el("ul");
+  for (const m of a.versions.slice().reverse()) {
+    const li = el("li");
+    li.appendChild(el("span", "tag", (m.accepted ? "✓ " : "✗ ") + "v" + m.version));
+    li.appendChild(document.createTextNode(`${m.filter.used} прикл. · ${m.reason}`));
+    ul.appendChild(li);
+  }
+  box.appendChild(ul);
+  const rb = el("button", "", "Відкотити до попередньої");
+  rb.onclick = async () => {
+    const r = await api("/api/adapters/rollback", { method: "POST", body: JSON.stringify({ user_id: user(), version: null }) });
+    add("sys", "Адаптер відкочено. Активна: " + (r.active ? "v" + r.active : "базова модель") + ".");
+    loadAdapters();
+  };
+  box.appendChild(rb);
 }
 
 async function loadInfo() {
@@ -166,6 +221,7 @@ async function loadInfo() {
 }
 
 loadFacts();
+loadAdapters();
 loadInfo().catch(e => $("info").textContent = "Помилка: " + e.message);
 </script>
 </body>

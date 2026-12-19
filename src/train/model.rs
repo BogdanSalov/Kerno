@@ -17,6 +17,54 @@ use candle_nn::{embedding, linear_no_bias, ops::softmax_last_dim, Embedding, Ini
 use crate::model::Config;
 use crate::ssm::CONV_K;
 
+pub use crate::adapters::LoraSpec as LoraCfg;
+
+/// Контекст побудови: основні ваги + (необов'язково) окремий VarMap для LoRA-адаптерів.
+#[derive(Clone)]
+struct Ctx<'a> {
+    vb: VarBuilder<'a>,
+    lora: Option<(VarBuilder<'a>, &'a LoraCfg)>,
+}
+
+impl<'a> Ctx<'a> {
+    fn pp(&self, s: impl ToString) -> Ctx<'a> {
+        let s = s.to_string();
+        Ctx { vb: self.vb.pp(&s), lora: self.lora.as_ref().map(|(v, c)| (v.pp(&s), *c)) }
+    }
+}
+
+/// Лінійний шар без зсуву з необов'язковим LoRA-адаптером.
+struct Lin {
+    base: Linear,
+    lora: Option<(Tensor, Tensor, f64)>,
+}
+
+impl Module for Lin {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let y = self.base.forward(x)?;
+        match &self.lora {
+            Some((a, b, s)) => y + (x.broadcast_matmul(&a.t()?)?.broadcast_matmul(&b.t()?)? * *s)?,
+            None => Ok(y),
+        }
+    }
+}
+
+fn lin(ctx: &Ctx, in_dim: usize, out_dim: usize, name: &str, kind: &str) -> Result<Lin> {
+    let base = linear_no_bias(in_dim, out_dim, ctx.vb.pp(name))?;
+    let lora = match &ctx.lora {
+        Some((lv, cfg)) if cfg.targets.iter().any(|t| t == kind) => {
+            let lv = lv.pp(name);
+            let r = cfg.rank;
+            // B = 0 на старті: адаптер спочатку нічого не змінює.
+            let a = lv.get_with_hints((r, in_dim), "lora_a", Init::Randn { mean: 0.0, stdev: 1.0 / (in_dim as f64).sqrt() })?;
+            let b = lv.get_with_hints((out_dim, r), "lora_b", Init::Const(0.0))?;
+            Some((a, b, cfg.scale()))
+        }
+        _ => None,
+    };
+    Ok(Lin { base, lora })
+}
+
 fn rms_norm(x: &Tensor, w: &Tensor) -> Result<Tensor> {
     let ms = x.sqr()?.mean_keepdim(D::Minus1)?;
     x.broadcast_div(&(ms + 1e-6)?.sqrt()?)?.broadcast_mul(w)
@@ -60,33 +108,34 @@ fn rope_tables(t: usize, hd: usize, dev: &Device) -> Result<(Tensor, Tensor)> {
 struct Ssm {
     d_inner: usize,
     d_state: usize,
-    in_proj: Linear,
+    in_proj: Lin,
     conv_w: Tensor,
-    dt_proj: Linear,
+    dt_proj: Lin,
     dt_bias: Tensor,
-    b_proj: Linear,
-    c_proj: Linear,
+    b_proj: Lin,
+    c_proj: Lin,
     a_log: Tensor,
     d_skip: Tensor,
-    out_proj: Linear,
+    out_proj: Lin,
 }
 
 impl Ssm {
-    fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, ctx: Ctx) -> Result<Self> {
+        let vb = &ctx.vb;
         let (d, di, ds) = (cfg.d_model, cfg.d_inner, cfg.d_state);
         Ok(Ssm {
             d_inner: di,
             d_state: ds,
-            in_proj: linear_no_bias(d, 2 * di, vb.pp("in_proj"))?,
+            in_proj: lin(&ctx, d, 2 * di, "in_proj", "ssm")?,
             conv_w: vb.get_with_hints((di, CONV_K), "conv_w", Init::Randn { mean: 0.0, stdev: 0.5 })?,
-            dt_proj: linear_no_bias(di, di, vb.pp("dt_proj"))?,
+            dt_proj: lin(&ctx, di, di, "dt_proj", "ssm")?,
             // dt_bias і a_log перезаписуються S4D/Mamba-ініціалізацією в [`HybridLm::new`].
             dt_bias: vb.get_with_hints(di, "dt_bias", Init::Const(0.0))?,
-            b_proj: linear_no_bias(di, ds, vb.pp("b_proj"))?,
-            c_proj: linear_no_bias(di, ds, vb.pp("c_proj"))?,
+            b_proj: lin(&ctx, di, ds, "b_proj", "ssm")?,
+            c_proj: lin(&ctx, di, ds, "c_proj", "ssm")?,
             a_log: vb.get_with_hints((di, ds), "a_log", Init::Const(0.0))?,
             d_skip: vb.get_with_hints(di, "d_skip", Init::Const(1.0))?,
-            out_proj: linear_no_bias(di, d, vb.pp("out_proj"))?,
+            out_proj: lin(&ctx, di, d, "out_proj", "ssm")?,
         })
     }
 
@@ -138,14 +187,14 @@ struct Attn {
     n_kv: usize,
     hd: usize,
     window: usize,
-    wq: Linear,
-    wk: Linear,
-    wv: Linear,
-    wo: Linear,
+    wq: Lin,
+    wk: Lin,
+    wv: Lin,
+    wo: Lin,
 }
 
 impl Attn {
-    fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, ctx: Ctx) -> Result<Self> {
         let d = cfg.d_model;
         let hd = d / cfg.n_heads;
         Ok(Attn {
@@ -153,10 +202,10 @@ impl Attn {
             n_kv: cfg.n_kv_heads,
             hd,
             window: cfg.window,
-            wq: linear_no_bias(d, cfg.n_heads * hd, vb.pp("wq"))?,
-            wk: linear_no_bias(d, cfg.n_kv_heads * hd, vb.pp("wk"))?,
-            wv: linear_no_bias(d, cfg.n_kv_heads * hd, vb.pp("wv"))?,
-            wo: linear_no_bias(cfg.n_heads * hd, d, vb.pp("wo"))?,
+            wq: lin(&ctx, d, cfg.n_heads * hd, "wq", "attn")?,
+            wk: lin(&ctx, d, cfg.n_kv_heads * hd, "wk", "attn")?,
+            wv: lin(&ctx, d, cfg.n_kv_heads * hd, "wv", "attn")?,
+            wo: lin(&ctx, cfg.n_heads * hd, d, "wo", "attn")?,
         })
     }
 
@@ -188,23 +237,24 @@ impl Attn {
 struct Cross {
     norm: Tensor,
     n_heads: usize,
-    wq: Linear,
-    wk: Linear,
-    wv: Linear,
-    wo: Linear,
+    wq: Lin,
+    wk: Lin,
+    wv: Lin,
+    wo: Lin,
     gate: Tensor,
 }
 
 impl Cross {
-    fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, ctx: Ctx) -> Result<Self> {
+        let vb = &ctx.vb;
         let d = cfg.d_model;
         Ok(Cross {
-            norm: norm_weight(&vb, "norm", d)?,
+            norm: norm_weight(vb, "norm", d)?,
             n_heads: cfg.n_heads,
-            wq: linear_no_bias(d, d, vb.pp("wq"))?,
-            wk: linear_no_bias(d, d, vb.pp("wk"))?,
-            wv: linear_no_bias(d, d, vb.pp("wv"))?,
-            wo: linear_no_bias(d, d, vb.pp("wo"))?,
+            wq: lin(&ctx, d, d, "wq", "cross")?,
+            wk: lin(&ctx, d, d, "wk", "cross")?,
+            wv: lin(&ctx, d, d, "wv", "cross")?,
+            wo: lin(&ctx, d, d, "wo", "cross")?,
             // Як у Flamingo: gate = 0 на старті, пам'ять вмикається поступово.
             gate: vb.get_with_hints(1, "gate", Init::Const(0.0))?,
         })
@@ -227,17 +277,17 @@ impl Cross {
 }
 
 struct Expert {
-    w_gate: Linear,
-    w_up: Linear,
-    w_down: Linear,
+    w_gate: Lin,
+    w_up: Lin,
+    w_down: Lin,
 }
 
 impl Expert {
-    fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, ctx: Ctx) -> Result<Self> {
         Ok(Expert {
-            w_gate: linear_no_bias(cfg.d_model, cfg.d_ff, vb.pp("w_gate"))?,
-            w_up: linear_no_bias(cfg.d_model, cfg.d_ff, vb.pp("w_up"))?,
-            w_down: linear_no_bias(cfg.d_ff, cfg.d_model, vb.pp("w_down"))?,
+            w_gate: lin(&ctx, cfg.d_model, cfg.d_ff, "w_gate", "expert")?,
+            w_up: lin(&ctx, cfg.d_model, cfg.d_ff, "w_up", "expert")?,
+            w_down: lin(&ctx, cfg.d_ff, cfg.d_model, "w_down", "expert")?,
         })
     }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -246,20 +296,20 @@ impl Expert {
 }
 
 struct Moe {
-    router: Linear,
+    router: Lin,
     experts: Vec<Expert>,
     shared: Expert,
     top_k: usize,
 }
 
 impl Moe {
-    fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &Config, ctx: Ctx) -> Result<Self> {
         Ok(Moe {
-            router: linear_no_bias(cfg.d_model, cfg.n_experts, vb.pp("router"))?,
+            router: lin(&ctx, cfg.d_model, cfg.n_experts, "router", "router")?,
             experts: (0..cfg.n_experts)
-                .map(|j| Expert::new(cfg, vb.pp(format!("experts.{j}"))))
+                .map(|j| Expert::new(cfg, ctx.pp(format!("experts.{j}"))))
                 .collect::<Result<_>>()?,
-            shared: Expert::new(cfg, vb.pp("shared"))?,
+            shared: Expert::new(cfg, ctx.pp("shared"))?,
             top_k: cfg.top_k,
         })
     }
@@ -322,8 +372,8 @@ pub struct HybridLm {
     embed: Embedding,
     blocks: Vec<Block>,
     final_norm: Tensor,
-    lm_head: Linear,
-    mem_proj: Linear,
+    lm_head: Lin,
+    mem_proj: Lin,
 }
 
 /// Пам'ять для батчу: ембедінги фактів [B, M, mem_dim] і маска [B, M] (1 — є факт).
@@ -344,30 +394,44 @@ pub struct ForwardOut {
 impl HybridLm {
     /// Створює модель; нові змінні реєструються у `varmap`.
     pub fn new(cfg: &Config, varmap: &VarMap, dtype: DType, dev: &Device) -> Result<Self> {
-        let vb = VarBuilder::from_varmap(varmap, dtype, dev);
+        Self::build(cfg, varmap, None, dtype, dev)
+    }
+
+    /// Модель з LoRA-адаптерами: основні ваги — у `varmap` (їх не навчають),
+    /// адаптери — в окремому `lora_map`.
+    pub fn with_lora(cfg: &Config, varmap: &VarMap, lora_map: &VarMap, lora: &LoraCfg, dtype: DType, dev: &Device) -> Result<Self> {
+        Self::build(cfg, varmap, Some((lora_map, lora)), dtype, dev)
+    }
+
+    fn build(cfg: &Config, varmap: &VarMap, lora: Option<(&VarMap, &LoraCfg)>, dtype: DType, dev: &Device) -> Result<Self> {
+        let root = Ctx {
+            vb: VarBuilder::from_varmap(varmap, dtype, dev),
+            lora: lora.map(|(m, c)| (VarBuilder::from_varmap(m, dtype, dev), c)),
+        };
         let mut blocks = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
-            let bv = vb.pp(format!("blocks.{i}"));
+            let bc = root.pp(format!("blocks.{i}"));
             let (mixer, cross) = if cfg.is_attn(i) {
-                (Mixer::Attn(Attn::new(cfg, bv.pp("attn"))?), Some(Cross::new(cfg, bv.pp("cross"))?))
+                (Mixer::Attn(Attn::new(cfg, bc.pp("attn"))?), Some(Cross::new(cfg, bc.pp("cross"))?))
             } else {
-                (Mixer::Ssm(Ssm::new(cfg, bv.pp("ssm"))?), None)
+                (Mixer::Ssm(Ssm::new(cfg, bc.pp("ssm"))?), None)
             };
             blocks.push(Block {
-                norm1: norm_weight(&bv, "norm1", cfg.d_model)?,
+                norm1: norm_weight(&bc.vb, "norm1", cfg.d_model)?,
                 mixer,
                 cross,
-                norm2: norm_weight(&bv, "norm2", cfg.d_model)?,
-                moe: Moe::new(cfg, bv.pp("moe"))?,
+                norm2: norm_weight(&bc.vb, "norm2", cfg.d_model)?,
+                moe: Moe::new(cfg, bc.pp("moe"))?,
             });
         }
+        let ctx = root.clone();
         let m = HybridLm {
             cfg: cfg.clone(),
-            embed: embedding(cfg.vocab, cfg.d_model, vb.pp("embed"))?,
+            embed: embedding(cfg.vocab, cfg.d_model, root.vb.pp("embed"))?,
             blocks,
-            final_norm: norm_weight(&vb, "final_norm", cfg.d_model)?,
-            lm_head: linear_no_bias(cfg.d_model, cfg.vocab, vb.pp("lm_head"))?,
-            mem_proj: linear_no_bias(cfg.mem_dim, cfg.d_model, vb.pp("mem_proj"))?,
+            final_norm: norm_weight(&root.vb, "final_norm", cfg.d_model)?,
+            lm_head: lin(&ctx, cfg.d_model, cfg.vocab, "lm_head", "head")?,
+            mem_proj: lin(&ctx, cfg.mem_dim, cfg.d_model, "mem_proj", "mem")?,
         };
         m.init_ssm(varmap, dtype, dev)?;
         Ok(m)

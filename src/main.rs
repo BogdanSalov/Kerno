@@ -9,7 +9,11 @@
 //!   POST   /api/chat               {"user_id": "...", "message": "..."}
 //!   POST   /api/session/end        {"user_id": "..."}  → консолідація пам'яті («сон»)
 //!   GET    /api/memory?user_id=... факти з довготривалої пам'яті
-//!   DELETE /api/memory?user_id=... стерти пам'ять користувача
+//!   DELETE /api/memory?user_id=... стерти пам'ять і журнал користувача
+//!   POST   /api/feedback           {"user_id","turn_id","rating": 1|-1, "correction": "..."}
+//!   GET    /api/adapters?user_id=  версії LoRA-адаптерів користувача
+//!   POST   /api/adapters/rollback  {"user_id", "version": N | 0 (база) | null (попередня)}
+//!   POST   /api/adapters/train     {"user_id"} — донавчити адаптер зараз (збірка з --features train)
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -54,6 +58,27 @@ struct Args {
     /// Тека для файлів довготривалої пам'яті (по JSON на користувача)
     #[arg(long, default_value = "./data/memory")]
     memory_dir: PathBuf,
+    /// Тека журналу діалогів з оцінками (для донавчання LoRA)
+    #[arg(long, default_value = "./data/sessions")]
+    sessions_dir: PathBuf,
+    /// Тека LoRA-адаптерів користувачів
+    #[arg(long, default_value = "./data/adapters")]
+    adapters_dir: PathBuf,
+    /// Донавчати LoRA-адаптер у фоні після кожного «Завершити сесію» (потрібні --checkpoint і збірка з --features train)
+    #[arg(long)]
+    online_lora: bool,
+    /// Контрольний набір діалогів (JSONL) для захисту від забування під час донавчання LoRA
+    #[arg(long)]
+    lora_control: Option<PathBuf>,
+    /// Ранг LoRA
+    #[arg(long, default_value_t = 8)]
+    lora_rank: usize,
+    /// Кроків донавчання LoRA за сесію
+    #[arg(long, default_value_t = 100)]
+    lora_steps: usize,
+    /// Вчитися і на відповідях без оцінки (за замовчуванням лише 👍 і виправлення)
+    #[arg(long)]
+    lora_include_unrated: bool,
     /// Точність ваг основної моделі: f64, f32, bf16, f16, int8, int4 (при int4 увага й роутер лишаються int8)
     #[arg(long, value_enum, default_value_t = Quant::Int8)]
     quant: Quant,
@@ -77,6 +102,26 @@ struct Args {
     /// Seed ініціалізації ваг (для невченої моделі)
     #[arg(long, default_value_t = 42)]
     seed: u64,
+}
+
+#[derive(Clone)]
+struct AppState {
+    engine: Arc<Mutex<Engine>>,
+    lora: Option<LoraSettings>,
+}
+
+/// Налаштування онлайн-донавчання (активні лише при --online-lora або ручному запуску).
+#[derive(Clone)]
+#[cfg_attr(not(feature = "train"), allow(dead_code))]
+struct LoraSettings {
+    base: PathBuf,
+    sessions_dir: PathBuf,
+    adapters_dir: PathBuf,
+    control: Option<PathBuf>,
+    rank: usize,
+    steps: usize,
+    include_unrated: bool,
+    on_session_end: bool,
 }
 
 type Shared = Arc<Mutex<Engine>>;
@@ -121,7 +166,7 @@ async fn blocking<T: Send + 'static>(
     Ok(r)
 }
 
-async fn chat(State(e): State<Shared>, Json(req): Json<ChatReq>) -> Result<impl IntoResponse, AppError> {
+async fn chat(State(AppState { engine: e, .. }): State<AppState>, Json(req): Json<ChatReq>) -> Result<impl IntoResponse, AppError> {
     if req.message.trim().is_empty() {
         return Err(anyhow::anyhow!("порожнє повідомлення").into());
     }
@@ -130,20 +175,102 @@ async fn chat(State(e): State<Shared>, Json(req): Json<ChatReq>) -> Result<impl 
     Ok(Json(reply))
 }
 
-async fn end_session(State(e): State<Shared>, Json(req): Json<UserReq>) -> Result<impl IntoResponse, AppError> {
-    Ok(Json(blocking(e, move |e| e.end_session(&req.user_id)).await?))
+async fn end_session(State(st): State<AppState>, Json(req): Json<UserReq>) -> Result<impl IntoResponse, AppError> {
+    let user = req.user_id.clone();
+    let rep = blocking(st.engine.clone(), move |e| e.end_session(&req.user_id)).await?;
+    let lora = match &st.lora {
+        Some(l) if l.on_session_end => spawn_lora(st.engine.clone(), l.clone(), user),
+        _ => "вимкнено".to_string(),
+    };
+    Ok(Json(serde_json::json!({ "consolidation": rep, "lora": lora })))
 }
 
-async fn get_memory(State(e): State<Shared>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
+/// Запускає донавчання LoRA у фоні; після нього моделі користувача перезавантажуються.
+#[cfg(feature = "train")]
+fn spawn_lora(engine: Shared, l: LoraSettings, user: String) -> String {
+    use kerno::train::lora::{train_session_adapter, LoraJob, LoraOutcome};
+    let user = kerno::pipeline::sanitize_user(&user);
+    tokio::task::spawn_blocking(move || {
+        tracing::info!("LoRA {user}: донавчання почалося");
+        let mut job = LoraJob::defaults(l.base, user.clone(), l.sessions_dir, l.adapters_dir);
+        job.control = l.control;
+        job.lora.rank = l.rank;
+        job.lora.alpha = 2.0 * l.rank as f64;
+        job.steps = l.steps;
+        job.include_unrated = l.include_unrated;
+        match train_session_adapter(&job) {
+            Ok(LoraOutcome::Trained(m)) => {
+                tracing::info!("LoRA {user} v{}: {} — {}", m.version, if m.accepted { "прийнято" } else { "відхилено" }, m.reason);
+                if m.accepted {
+                    if let Ok(mut e) = engine.lock() {
+                        e.reload_user_models(&user);
+                    }
+                }
+            }
+            Ok(LoraOutcome::Skipped { reason }) => tracing::info!("LoRA {user}: пропущено — {reason}"),
+            Err(err) => tracing::warn!("LoRA {user}: помилка — {err:#}"),
+        }
+    });
+    "запущено у фоні".to_string()
+}
+
+#[cfg(not(feature = "train"))]
+fn spawn_lora(_engine: Shared, _l: LoraSettings, _user: String) -> String {
+    "недоступно: сервер зібрано без --features train".to_string()
+}
+
+#[derive(Deserialize)]
+struct FeedbackReq {
+    #[serde(default)]
+    user_id: String,
+    turn_id: String,
+    rating: Option<i8>,
+    correction: Option<String>,
+}
+
+async fn feedback(State(st): State<AppState>, Json(r): Json<FeedbackReq>) -> Result<impl IntoResponse, AppError> {
+    let rating = r.rating.map(|x| x.signum());
+    let ok = blocking(st.engine, move |e| e.feedback(&r.user_id, &r.turn_id, rating, r.correction)).await?;
+    if !ok {
+        return Err(anyhow::anyhow!("репліку не знайдено").into());
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn adapters(State(st): State<AppState>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(blocking(st.engine, move |e| Ok(e.adapters_info(&q.user_id))).await?))
+}
+
+#[derive(Deserialize)]
+struct RollbackReq {
+    #[serde(default)]
+    user_id: String,
+    version: Option<u32>,
+}
+
+async fn rollback(State(st): State<AppState>, Json(r): Json<RollbackReq>) -> Result<impl IntoResponse, AppError> {
+    let active = blocking(st.engine, move |e| e.rollback_adapter(&r.user_id, r.version)).await?;
+    Ok(Json(serde_json::json!({ "active": active })))
+}
+
+async fn train_now(State(st): State<AppState>, Json(r): Json<UserReq>) -> Result<impl IntoResponse, AppError> {
+    let msg = match &st.lora {
+        Some(l) => spawn_lora(st.engine.clone(), l.clone(), r.user_id),
+        None => "недоступно: запустіть сервер з --checkpoint (навченою моделлю)".to_string(),
+    };
+    Ok(Json(serde_json::json!({ "lora": msg })))
+}
+
+async fn get_memory(State(AppState { engine: e, .. }): State<AppState>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
     Ok(Json(blocking(e, move |e| Ok(e.facts(&q.user_id))).await?))
 }
 
-async fn clear_memory(State(e): State<Shared>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
+async fn clear_memory(State(AppState { engine: e, .. }): State<AppState>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
     blocking(e, move |e| e.clear_memory(&q.user_id)).await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-async fn info(State(e): State<Shared>) -> Result<impl IntoResponse, AppError> {
+async fn info(State(AppState { engine: e, .. }): State<AppState>) -> Result<impl IntoResponse, AppError> {
     Ok(Json(blocking(e, |e| Ok(e.info())).await?))
 }
 
@@ -172,7 +299,22 @@ async fn main() -> anyhow::Result<()> {
         memory_dir: args.memory_dir.clone(),
         checkpoint: args.checkpoint.clone(),
         draft_checkpoint: args.draft_checkpoint.clone(),
+        sessions_dir: args.sessions_dir.clone(),
+        adapters_dir: args.adapters_dir.clone(),
     })?;
+    let lora = args.checkpoint.clone().map(|base| LoraSettings {
+        base,
+        sessions_dir: args.sessions_dir.clone(),
+        adapters_dir: args.adapters_dir.clone(),
+        control: args.lora_control.clone(),
+        rank: args.lora_rank,
+        steps: args.lora_steps,
+        include_unrated: args.lora_include_unrated,
+        on_session_end: args.online_lora,
+    });
+    if args.online_lora && lora.is_none() {
+        tracing::warn!("--online-lora потребує --checkpoint: донавчати невчену модель немає сенсу");
+    }
     let i = engine.info();
     tracing::info!(
         "модель ({}): {} параметрів, активних на токен {}, ваги {:.1} КБ (f32: {:.1} КБ)",
@@ -190,9 +332,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/chat", post(chat))
         .route("/api/session/end", post(end_session))
         .route("/api/memory", get(get_memory).delete(clear_memory))
+        .route("/api/feedback", post(feedback))
+        .route("/api/adapters", get(adapters))
+        .route("/api/adapters/rollback", post(rollback))
+        .route("/api/adapters/train", post(train_now))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
-        .with_state(Arc::new(Mutex::new(engine)));
+        .with_state(AppState { engine: Arc::new(Mutex::new(engine)), lora });
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;

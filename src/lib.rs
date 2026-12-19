@@ -13,6 +13,7 @@
 //! - [`checkpoint`]: завантаження навчених ваг;
 //! - `train` (feature `train`): BPE, модель на candle, претрейн, дистиляція, SFT.
 
+pub mod adapters;
 pub mod attention;
 pub mod checkpoint;
 pub mod memory;
@@ -21,6 +22,7 @@ pub mod moe;
 pub mod pipeline;
 pub mod quant;
 pub mod router;
+pub mod sessions;
 pub mod speculative;
 pub mod ssm;
 pub mod tensor;

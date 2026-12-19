@@ -270,6 +270,57 @@ impl Model {
         }
     }
 
+    /// Лінійний шар за іменем із чекпойнта, наприклад `blocks.3.attn.wq` чи `blocks.0.moe.experts.2.w_up`.
+    pub fn linear_mut(&mut self, name: &str) -> Option<&mut Linear> {
+        let parts: Vec<&str> = name.split('.').collect();
+        match parts.as_slice() {
+            ["lm_head"] => return Some(&mut self.lm_head),
+            ["mem_proj"] => return Some(&mut self.mem_proj),
+            _ => {}
+        }
+        let ["blocks", i, rest @ ..] = parts.as_slice() else { return None };
+        let b = self.blocks.get_mut(i.parse::<usize>().ok()?)?;
+        fn expert<'a>(e: &'a mut crate::moe::Expert, w: &str) -> Option<&'a mut Linear> {
+            Some(match w {
+                "w_gate" => &mut e.w_gate,
+                "w_up" => &mut e.w_up,
+                "w_down" => &mut e.w_down,
+                _ => return None,
+            })
+        }
+        Some(match (rest, &mut b.mixer) {
+            (["ssm", w], Mixer::Ssm(s)) => match *w {
+                "in_proj" => &mut s.in_proj,
+                "dt_proj" => &mut s.dt_proj,
+                "b_proj" => &mut s.b_proj,
+                "c_proj" => &mut s.c_proj,
+                "out_proj" => &mut s.out_proj,
+                _ => return None,
+            },
+            (["attn", w], Mixer::Attn(a)) => match *w {
+                "wq" => &mut a.wq,
+                "wk" => &mut a.wk,
+                "wv" => &mut a.wv,
+                "wo" => &mut a.wo,
+                _ => return None,
+            },
+            (["cross", w], _) => {
+                let (_, c) = b.cross.as_mut()?;
+                match *w {
+                    "wq" => &mut c.wq,
+                    "wk" => &mut c.wk,
+                    "wv" => &mut c.wv,
+                    "wo" => &mut c.wo,
+                    _ => return None,
+                }
+            }
+            (["moe", "router"], _) => &mut b.moe.router,
+            (["moe", "shared", w], _) => expert(&mut b.moe.shared, w)?,
+            (["moe", "experts", j, w], _) => expert(b.moe.experts.get_mut(j.parse::<usize>().ok()?)?, w)?,
+            _ => return None,
+        })
+    }
+
     fn linears_mut(&mut self) -> Vec<(&'static str, &mut Linear)> {
         let mut v: Vec<(&'static str, &mut Linear)> = Vec::new();
         for b in self.blocks.iter_mut() {

@@ -160,6 +160,18 @@ impl Linear {
         y
     }
 
+    /// Додає до ваг поправку (наприклад, LoRA: scale · B·A). Лише для f32/f64 —
+    /// адаптер вливається до квантизації.
+    pub fn add_delta(&mut self, delta: &[f32]) -> anyhow::Result<()> {
+        anyhow::ensure!(delta.len() == self.params(), "розмір поправки не збігається з шаром");
+        match &mut self.store {
+            Store::F32(w) => w.iter_mut().zip(delta).for_each(|(a, d)| *a += d),
+            Store::F64(w) => w.iter_mut().zip(delta).for_each(|(a, d)| *a += *d as f64),
+            _ => anyhow::bail!("адаптер можна влити лише в f32/f64-ваги (до квантизації)"),
+        }
+        Ok(())
+    }
+
     /// Повертає квантизовану копію шару.
     pub fn quantized(&self, p: Precision) -> Linear {
         let w = self.weights_f32();
