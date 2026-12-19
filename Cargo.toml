@@ -2,9 +2,34 @@
 name = "kerno"
 version = "0.1.0"
 edition = "2021"
+default-run = "kerno"
 description = "Навчальний прототип гібридної моделі: SSM + увага + MoE + зовнішня пам'ять + speculative decoding, з HTTP-сервером і веб-чатом"
 
+[features]
+default = []
+# Навчання: модель на candle, BPE, претрейн, дистиляція, SFT (бінарник kerno-train)
+train = ["dep:candle-core", "dep:candle-nn"]
+# Навчання на NVIDIA GPU (потрібен CUDA toolkit)
+cuda = ["train", "candle-core/cuda", "candle-nn/cuda"]
+# CPU-прискорення через Intel MKL
+mkl = ["train", "candle-core/mkl", "candle-nn/mkl"]
+
+[[bin]]
+name = "kerno"
+path = "src/main.rs"
+
+[[bin]]
+name = "kerno-train"
+path = "src/bin/kerno-train.rs"
+required-features = ["train"]
+
 [dependencies]
+# Токенізатор, формат ваг
+tokenizers = "0.23"
+safetensors = "0.8"
+# Навчання (необов'язково)
+candle-core = { version = "0.11", optional = true }
+candle-nn = { version = "0.11", optional = true }
 # Математика і випадковість
 ndarray = "0.17"
 rand = "0.9"

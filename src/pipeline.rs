@@ -14,8 +14,10 @@ use crate::model::{Config, Model, State};
 use crate::quant::Precision;
 use crate::router::{route, Complexity, Route};
 use crate::speculative::speculative_generate;
-use crate::tokenizer::{decode, encode, BOS, EOS, SEP, THINK, VOCAB};
+use crate::checkpoint;
+use crate::tokenizer::Tokenizer;
 
+/// Розмір ембедінгів пам'яті для невченої моделі (у навченої береться з config.json).
 pub const MEM_DIM: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -36,6 +38,10 @@ pub struct EngineConfig {
     pub max_new_complex: usize,
     pub recall_k: usize,
     pub memory_dir: PathBuf,
+    /// Тека з навченою моделлю (config.json, model.safetensors, tokenizer.json).
+    pub checkpoint: Option<PathBuf>,
+    /// Тека з навченою draft-моделлю (має той самий токенізатор).
+    pub draft_checkpoint: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -80,6 +86,8 @@ pub struct Engine {
     pub target: Arc<Model>,
     pub draft: Arc<Model>,
     pub target_f32_bytes: usize,
+    pub tokenizer: Arc<Tokenizer>,
+    pub trained: bool,
     users: HashMap<String, UserSession>,
 }
 
@@ -89,6 +97,9 @@ pub struct ModelInfo {
     pub draft: Config,
     pub target_precision: String,
     pub draft_kind: String,
+    pub trained: bool,
+    pub tokenizer: String,
+    pub vocab: usize,
     pub total_params: usize,
     pub active_params_per_token: usize,
     pub weight_bytes: usize,
@@ -104,19 +115,54 @@ fn sanitize_user(id: &str) -> String {
 }
 
 impl Engine {
-    pub fn new(cfg: EngineConfig) -> Self {
-        let f32_target = Model::new(Config::target(VOCAB, MEM_DIM), cfg.seed);
+    pub fn new(cfg: EngineConfig) -> anyhow::Result<Self> {
+        let (f32_target, tokenizer, trained) = match &cfg.checkpoint {
+            Some(dir) => {
+                let model = checkpoint::load_model(dir)?;
+                let tok_path = dir.join(checkpoint::TOKENIZER_FILE);
+                let tok = if tok_path.exists() { Tokenizer::from_file(&tok_path)? } else { Tokenizer::Bytes };
+                anyhow::ensure!(
+                    tok.vocab_size() <= model.cfg.vocab,
+                    "словник токенізатора ({}) більший за vocab моделі ({})",
+                    tok.vocab_size(),
+                    model.cfg.vocab
+                );
+                (model, tok, true)
+            }
+            None => {
+                let tok = Tokenizer::Bytes;
+                (Model::new(Config::target(tok.vocab_size(), MEM_DIM), cfg.seed), tok, false)
+            }
+        };
         let target_f32_bytes = f32_target.weight_bytes();
-        let draft = match cfg.draft {
-            DraftKind::Small => Model::new(Config::draft(VOCAB, MEM_DIM), cfg.seed + 1),
-            DraftKind::Int4 => {
+        let draft = match (&cfg.draft_checkpoint, cfg.draft) {
+            (Some(dir), _) => {
+                let d = checkpoint::load_model(dir)?;
+                anyhow::ensure!(
+                    d.cfg.vocab == f32_target.cfg.vocab && d.cfg.mem_dim == f32_target.cfg.mem_dim,
+                    "draft-модель має інший vocab або mem_dim, ніж основна"
+                );
+                d
+            }
+            (None, DraftKind::Small) => {
+                Model::new(Config::draft(f32_target.cfg.vocab, f32_target.cfg.mem_dim), cfg.seed + 1)
+            }
+            (None, DraftKind::Int4) => {
                 let mut d = f32_target.quantized(Precision::Int4);
                 d.cfg.name = "draft (int4 копія target)".into();
                 d
             }
         };
         let target = f32_target.quantized(cfg.target_precision);
-        Engine { cfg, target: Arc::new(target), draft: Arc::new(draft), target_f32_bytes, users: HashMap::new() }
+        Ok(Engine {
+            cfg,
+            target: Arc::new(target),
+            draft: Arc::new(draft),
+            target_f32_bytes,
+            tokenizer: Arc::new(tokenizer),
+            trained,
+            users: HashMap::new(),
+        })
     }
 
     pub fn info(&self) -> ModelInfo {
@@ -124,7 +170,16 @@ impl Engine {
             target: self.target.cfg.clone(),
             draft: self.draft.cfg.clone(),
             target_precision: format!("{:?}", self.cfg.target_precision),
-            draft_kind: format!("{:?}", self.cfg.draft),
+            draft_kind: match &self.cfg.draft_checkpoint {
+                Some(p) => format!("checkpoint {}", p.display()),
+                None => format!("{:?}", self.cfg.draft),
+            },
+            trained: self.trained,
+            tokenizer: match *self.tokenizer {
+                Tokenizer::Bytes => "bytes".into(),
+                Tokenizer::Bpe(..) => "bpe".into(),
+            },
+            vocab: self.tokenizer.vocab_size(),
             total_params: self.target.total_params(),
             active_params_per_token: self.target.active_params(),
             weight_bytes: self.target.weight_bytes(),
@@ -146,7 +201,7 @@ impl Engine {
 
     fn session(&mut self, user: &str) -> &mut UserSession {
         if !self.users.contains_key(user) {
-            let memory = MemoryStore::load_or_new(&self.memory_path(user), MEM_DIM);
+            let memory = MemoryStore::load_or_new(&self.memory_path(user), self.target.cfg.mem_dim);
             let s = UserSession { memory, ts: self.target.new_state(), ds: self.draft.new_state(), pending: None };
             self.users.insert(user.to_string(), s);
         }
@@ -162,6 +217,10 @@ impl Engine {
         let target_arc = Arc::clone(&self.target);
         let draft_arc = Arc::clone(&self.draft);
         let (target, draft) = (&*target_arc, &*draft_arc);
+        let tok = Arc::clone(&self.tokenizer);
+        let sp = tok.specials();
+        let mem_dim = target.cfg.mem_dim;
+        let user_ids = tok.encode(message);
         let sess = self.session(&user);
 
         // 1. Роутер складності.
@@ -170,21 +229,23 @@ impl Engine {
 
         // 2. Retrieval: факти → memory tokens для cross-attention.
         let recalled = sess.memory.retrieve(message, cfg.recall_k);
-        let embs: Vec<Vec<f32>> = recalled.iter().map(|f| embed_text(&f.text, MEM_DIM)).collect();
+        let embs: Vec<Vec<f32>> = recalled.iter().map(|f| embed_text(&f.text, mem_dim)).collect();
         target.set_memory(&mut sess.ts, &embs);
         draft.set_memory(&mut sess.ds, &embs);
 
         // 3. Prefill: стан SSM переноситься між репліками — це робоча пам'ять діалогу.
+        // Формат як у SFT: <bos> <|user|> … <|assistant|> [<think>] … <eos> <|user|> …
         let mut prompt = Vec::new();
         prompt.extend(sess.pending.take());
         if sess.ts.pos == 0 && prompt.is_empty() {
-            prompt.push(BOS);
+            prompt.push(sp.bos);
         }
+        prompt.push(sp.user);
+        prompt.extend(user_ids);
+        prompt.push(sp.assistant);
         if complex {
-            prompt.push(THINK); // режим міркування
+            prompt.push(sp.think); // режим міркування
         }
-        prompt.extend(encode(message));
-        prompt.push(SEP);
 
         let mut tstats = target.new_stats();
         let mut dstats = draft.new_stats();
@@ -198,11 +259,12 @@ impl Engine {
         // 4. Генерація: speculative decoding; early exit лише для простих запитів.
         let max_new = if complex { cfg.max_new_complex } else { cfg.max_new_simple };
         let res = speculative_generate(
-            target, draft, &mut sess.ts, &mut sess.ds, last[0], max_new, cfg.spec_k, !complex, &mut tstats, &mut dstats,
+            target, draft, &mut sess.ts, &mut sess.ds, last[0], max_new, cfg.spec_k, !complex, sp.eos, &mut tstats, &mut dstats,
         );
-        sess.pending = res.tokens.last().copied().filter(|&t| t != EOS);
-        let end = res.tokens.iter().position(|&t| t == EOS).unwrap_or(res.tokens.len());
-        let reply = decode(&res.tokens[..end]).chars().filter(|c| *c != '\u{FFFD}' && (!c.is_control() || *c == '\n')).collect();
+        // Останній токен (зокрема <eos>) ще не поданий у стан: подамо його на початку наступної репліки.
+        sess.pending = res.tokens.last().copied();
+        let end = res.tokens.iter().position(|&t| t == sp.eos).unwrap_or(res.tokens.len());
+        let reply: String = tok.decode(&res.tokens[..end]).chars().filter(|c| *c != '\u{FFFD}' && (!c.is_control() || *c == '\n')).collect();
 
         // 5. Запис нових фактів у пам'ять і збереження на диск.
         let memory_writes = extract_facts(message)

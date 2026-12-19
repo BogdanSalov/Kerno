@@ -1,7 +1,7 @@
 //! Гібридне ядро: стек шарів SSM з кількома шарами уваги, MoE у кожному FFN,
 //! cross-attention на memory tokens і early exit.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::attention::{AttnLayer, CrossAttn, KvCache};
 use crate::moe::MoE;
@@ -9,7 +9,7 @@ use crate::quant::{Linear, Precision};
 use crate::ssm::{SsmLayer, SsmState, CONV_K};
 use crate::tensor::{add_inplace, rms_norm, softmax, Rng};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub name: String,
     pub vocab: usize,

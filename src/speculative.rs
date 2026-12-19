@@ -11,7 +11,6 @@ use serde::Serialize;
 
 use crate::model::{Model, State, Stats};
 use crate::tensor::argmax;
-use crate::tokenizer::EOS;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SpecResult {
@@ -40,6 +39,7 @@ pub fn greedy_generate(
     mut last: u32,
     max_new: usize,
     allow_exit: bool,
+    eos: u32,
     stats: &mut Stats,
 ) -> Vec<u32> {
     let mut out = Vec::new();
@@ -47,7 +47,7 @@ pub fn greedy_generate(
         let t = argmax(&model.step(st, last, allow_exit, stats).logits) as u32;
         out.push(t);
         last = t;
-        if t == EOS {
+        if t == eos {
             break;
         }
     }
@@ -65,6 +65,7 @@ pub fn speculative_generate(
     max_new: usize,
     k: usize,
     allow_exit: bool,
+    eos: u32,
     tstats: &mut Stats,
     dstats: &mut Stats,
 ) -> SpecResult {
@@ -91,7 +92,7 @@ pub fn speculative_generate(
             if t == p {
                 accepted += 1;
                 cur = p;
-                if p == EOS {
+                if p == eos {
                     break;
                 }
             } else {
@@ -103,7 +104,7 @@ pub fn speculative_generate(
         let next = match correction {
             Some(t) => Some(t),
             // Усі прийняті: великий прохід дає ще один «бонусний» токен.
-            None if all_ok && proposals[k - 1] != EOS => {
+            None if all_ok && proposals[k - 1] != eos => {
                 Some(argmax(&target.step(ts, cur, allow_exit, tstats).logits) as u32)
             }
             None => None,
@@ -125,11 +126,11 @@ pub fn speculative_generate(
             Some(t) => {
                 res.tokens.push(t);
                 last = t;
-                if t == EOS {
+                if t == eos {
                     break;
                 }
             }
-            None => break, // прийнято EOS
+            None => break, // прийнято eos
         }
     }
     res
@@ -140,7 +141,7 @@ mod tests {
     use super::*;
     use crate::model::Config;
     use crate::quant::Precision;
-    use crate::tokenizer::{encode, VOCAB};
+    use crate::tokenizer::{encode, EOS, VOCAB};
 
     fn prefill(m: &Model, st: &mut State, toks: &[u32], stats: &mut Stats) {
         for &t in toks {
@@ -159,13 +160,13 @@ mod tests {
 
             let mut g = target.new_state();
             prefill(&target, &mut g, ctx, &mut s);
-            let reference = greedy_generate(&target, &mut g, last[0], 40, true, &mut s);
+            let reference = greedy_generate(&target, &mut g, last[0], 40, true, EOS, &mut s);
 
             let mut ts = target.new_state();
             let mut ds = draft.new_state();
             prefill(&target, &mut ts, ctx, &mut s);
             prefill(&draft, &mut ds, ctx, &mut ds_stats);
-            let r = speculative_generate(&target, &draft, &mut ts, &mut ds, last[0], 40, 4, true, &mut s, &mut ds_stats);
+            let r = speculative_generate(&target, &draft, &mut ts, &mut ds, last[0], 40, 4, true, EOS, &mut s, &mut ds_stats);
 
             let n = reference.len().min(r.tokens.len());
             assert_eq!(&reference[..n], &r.tokens[..n]);

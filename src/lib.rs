@@ -9,9 +9,12 @@
 //! - [`speculative`]: speculative decoding з draft-моделлю;
 //! - [`router`]: роутер складності запиту;
 //! - [`quant`]: квантизація ваг до int8 / int4;
-//! - [`pipeline`]: повний цикл обробки запиту.
+//! - [`pipeline`]: повний цикл обробки запиту;
+//! - [`checkpoint`]: завантаження навчених ваг;
+//! - `train` (feature `train`): BPE, модель на candle, претрейн, дистиляція, SFT.
 
 pub mod attention;
+pub mod checkpoint;
 pub mod memory;
 pub mod model;
 pub mod moe;
@@ -22,3 +25,5 @@ pub mod speculative;
 pub mod ssm;
 pub mod tensor;
 pub mod tokenizer;
+#[cfg(feature = "train")]
+pub mod train;

@@ -68,7 +68,13 @@ struct Args {
     max_new: usize,
     #[arg(long, default_value_t = 96)]
     max_new_complex: usize,
-    /// Seed ініціалізації ваг
+    /// Тека з навченою моделлю (config.json, model.safetensors, tokenizer.json) від kerno-train
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
+    /// Тека з навченою draft-моделлю (замість --draft)
+    #[arg(long)]
+    draft_checkpoint: Option<PathBuf>,
+    /// Seed ініціалізації ваг (для невченої моделі)
     #[arg(long, default_value_t = 42)]
     seed: u64,
 }
@@ -164,10 +170,13 @@ async fn main() -> anyhow::Result<()> {
         max_new_complex: args.max_new_complex,
         recall_k: 3,
         memory_dir: args.memory_dir.clone(),
-    });
+        checkpoint: args.checkpoint.clone(),
+        draft_checkpoint: args.draft_checkpoint.clone(),
+    })?;
     let i = engine.info();
     tracing::info!(
-        "модель: {} параметрів, активних на токен {}, ваги {:.1} КБ (f32: {:.1} КБ)",
+        "модель ({}): {} параметрів, активних на токен {}, ваги {:.1} КБ (f32: {:.1} КБ)",
+        if i.trained { "навчена" } else { "випадкові ваги" },
         i.total_params,
         i.active_params_per_token,
         i.weight_bytes as f64 / 1024.0,

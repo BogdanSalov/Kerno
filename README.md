@@ -78,3 +78,76 @@ f64 потрібен хіба що для навчання або перевір
 - Speculative decoding перевіряє токени по одному; на GPU це був би один паралельний прохід.
 - Невчена мережа хаотична, тому квантизовані копії розходяться з оригіналом сильніше, ніж у навченої
   моделі, і draft приймається рідко (≈10–25%). Після навчання й дистиляції draft ця цифра зазвичай 60–80%.
+
+## Навчання (kerno-train)
+
+Код навчання лежить за feature `train` (бібліотеки `candle` і `tokenizers`), тож звичайна збірка
+сервера його не тягне. Модель на candle повторює серверну математику крок у крок: тест
+`tests/parity.rs` перевіряє, що на тих самих вагах обидві дають однакові логіти (розбіжність ~6·10⁻⁶).
+
+```bash
+# збірка (CPU); для NVIDIA GPU: --features cuda і прапорець --cuda; для Intel MKL: --features mkl
+cargo build --release --features train
+T=target/release/kerno-train
+```
+
+### Крок 1. Токенізатор і корпус
+
+```bash
+# byte-level BPE (як у GPT-2/Llama 3), службові токени <pad> <bos> <eos> <|user|> <|assistant|> <think>
+$T tokenizer corpus/*.txt --vocab-size 16000 --out runs/tokenizer.json
+# .txt: документи розділені порожнім рядком; .jsonl: поле "text"
+$T prepare corpus/*.txt corpus/*.jsonl --tokenizer runs/tokenizer.json \
+   --out-train runs/data/train.bin --out-val runs/data/val.bin --val-fraction 0.01
+```
+
+### Крок 2. Архітектура
+
+```bash
+$T init-config --preset target --tokenizer runs/tokenizer.json --out runs/config.json
+# відредагуйте runs/config.json: d_model, n_layers, attn_every, n_experts, top_k, window, …
+```
+
+### Крок 3. Претрейн і дистиляція
+
+```bash
+$T pretrain --config runs/config.json --tokenizer runs/tokenizer.json \
+   --data runs/data/train.bin --val runs/data/val.bin --out runs/pretrain \
+   --steps 20000 --batch 16 --seq-len 256 --lr 1e-3 --warmup 500
+
+# дистиляція: більша навчена Kerno-модель (той самий токенізатор) вчить меншу
+$T pretrain --config runs/config_small.json --teacher runs/pretrain \
+   --kd-alpha 0.5 --kd-temperature 2 --data runs/data/train.bin --out runs/student
+# так само вчиться draft-модель для speculative decoding: --preset draft --teacher runs/pretrain
+```
+
+Втрати: CE наступного токена + `--exit-weight` × CE early-exit голови + `--aux-weight` × aux-loss
+балансування MoE (+ KL до вчителя). Оптимізатор AdamW (β = 0.9/0.95), warmup + cosine, обрізання
+градієнта `--grad-clip`. Кожні `--save-every` кроків пишеться чекпойнт у `--out`, найкращий за
+валідацією — у `--out/best`. `--resume` продовжує з останнього (стан AdamW починається заново).
+
+Щоб дистилювати з чужої відкритої моделі з іншим токенізатором, згенеруйте нею тексти чи діалоги
+й додайте їх у корпус (sequence-level distillation).
+
+### Крок 4. SFT
+
+`dialogs.jsonl`, по діалогу на рядок; `memory` — факти, які модель бачить через cross-attention
+(так навчається використовувати пам'ять), `think` — відповідь у режимі міркування:
+
+```json
+{"messages":[{"role":"user","content":"Як мене звати?"},{"role":"assistant","content":"Вас звати Богдан."}],"memory":["Мене звати Богдан"]}
+```
+
+```bash
+$T sft --init runs/pretrain/best --tokenizer runs/tokenizer.json \
+   --data dialogs.jsonl --val dialogs_val.jsonl --out runs/sft --steps 3000 --lr 3e-4 --warmup 100
+```
+
+Втрати рахуються лише на відповідях асистента.
+
+### Перевірка й запуск
+
+```bash
+$T sample --checkpoint runs/sft/best --prompt "Привіт! Як справи?" --chat
+cargo run --release -- --checkpoint runs/sft/best --draft-checkpoint runs/draft/best --port 8080
+```
