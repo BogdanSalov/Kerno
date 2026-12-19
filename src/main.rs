@@ -186,6 +186,16 @@ struct Args {
     /// Виконувати небезпечні дії агента (перезапис і видалення) без підтвердження
     #[arg(long)]
     agent_auto_approve: bool,
+    /// Тека проєкту коду для агента: вмикає інструменти code_tree, code_search, code_read,
+    /// code_edit (з підтвердженням) і run (команди з білого списку)
+    #[arg(long, env = "KERNO_AGENT_WORKSPACE")]
+    agent_workspace: Option<PathBuf>,
+    /// Додатково дозволена команда для інструмента run (префікс, можна кілька разів), напр. "cargo run --example"
+    #[arg(long)]
+    agent_allow_cmd: Vec<String>,
+    /// Тайм-аут однієї команди run, секунд
+    #[arg(long, default_value_t = 300)]
+    agent_cmd_timeout: u64,
     /// Seed ініціалізації ваг (для невченої моделі)
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -572,6 +582,17 @@ async fn main() -> anyhow::Result<()> {
                 temperature: args.agent_temperature,
                 ..kerno::pipeline::AgentConfig::default().sampling
             },
+            code: args
+                .agent_workspace
+                .as_ref()
+                .map(|d| {
+                    kerno::agent::code::CodeConfig::new(
+                        d,
+                        &args.agent_allow_cmd,
+                        std::time::Duration::from_secs(args.agent_cmd_timeout.max(1)),
+                    )
+                })
+                .transpose()?,
         },
     })?;
     let lora = checkpoint.clone().map(|base| LoraSettings {
@@ -586,6 +607,9 @@ async fn main() -> anyhow::Result<()> {
     });
     if args.online_lora && lora.is_none() {
         tracing::warn!("--online-lora потребує --checkpoint: донавчати невчену модель немає сенсу");
+    }
+    if let Some(w) = &engine.info().agent.workspace {
+        tracing::info!("агент працює з проєктом коду {w}");
     }
     let i = engine.info();
     if let Some(h) = &i.hf {

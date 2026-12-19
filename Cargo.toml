@@ -62,6 +62,7 @@ reqwest = { version = "0.13", features = ["blocking", "json", "gzip"] }
 scraper = "0.29.0"
 url = "2.5.9"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+regex = "1.13.2"
 
 [profile.release]
 opt-level = 3
