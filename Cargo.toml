@@ -5,6 +5,9 @@ edition = "2021"
 default-run = "kerno"
 description = "Навчальний прототип гібридної моделі: SSM + увага + MoE + зовнішня пам'ять + speculative decoding, з HTTP-сервером і веб-чатом"
 
+[workspace]
+members = [".", "kerno-gui"]
+
 [features]
 default = []
 # Навчання: модель на candle, BPE, претрейн, дистиляція, SFT (бінарник kerno-train)
