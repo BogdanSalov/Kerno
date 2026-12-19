@@ -20,6 +20,8 @@
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
 //!   GET    /api/models             моделі з теки models_dir (kerno.toml) і активна модель
 //!   POST   /api/models/select      {"name": "..."} — завантажити іншу модель на льоту
+//!   GET    /api/workspace?user_id= проєкт коду чату (user_id = "user~chat" — окремий чат)
+//!   POST   /api/workspace          {"user_id", "path": "/abs/dir" | null} — задати проєкт коду для чату
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -212,6 +214,28 @@ struct AppState {
     /// Налаштування LoRA для активної моделі (None — модель не чекпойнт Kerno).
     lora: Arc<Mutex<Option<LoraSettings>>>,
     models: Arc<ModelsState>,
+    workspaces: Arc<WorkspacePolicy>,
+}
+
+/// Хто й де може вибирати workspace для агента з чату.
+struct WorkspacePolicy {
+    roots: Vec<PathBuf>,
+    loopback_only: bool,
+    allow_cmd: Vec<String>,
+    cmd_timeout: std::time::Duration,
+}
+
+impl WorkspacePolicy {
+    /// None або "" — прибрати workspace чату (лишається глобальний --agent-workspace).
+    fn resolve(&self, path: Option<&str>) -> anyhow::Result<Option<kerno::agent::code::CodeConfig>> {
+        match path.map(str::trim).filter(|p| !p.is_empty()) {
+            None => Ok(None),
+            Some(p) => {
+                let dir = kerno::models::check_workspace(p, &self.roots, self.loopback_only)?;
+                Ok(Some(kerno::agent::code::CodeConfig::new(&dir, &self.allow_cmd, self.cmd_timeout)?))
+            }
+        }
+    }
 }
 
 /// Перемикання моделей: усе, щоб зібрати новий рушій з теки models_dir.
@@ -265,6 +289,9 @@ struct ChatReq {
     #[serde(default)]
     user_id: String,
     message: String,
+    /// Проєкт коду для агента в цьому чаті ("" — прибрати; немає поля — не змінювати).
+    #[serde(default)]
+    workspace: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -320,7 +347,7 @@ async fn end_session(
 #[cfg(feature = "train")]
 fn spawn_lora(engine: Shared, l: LoraSettings, user: String) -> String {
     use kerno::train::lora::{train_session_adapter, LoraJob, LoraOutcome};
-    let user = kerno::pipeline::sanitize_user(&user);
+    let user = kerno::pipeline::base_user(&kerno::pipeline::sanitize_user(&user)).to_string();
     tokio::task::spawn_blocking(move || {
         tracing::info!("LoRA {user}: донавчання почалося");
         let mut job = LoraJob::defaults(l.base, user.clone(), l.sessions_dir, l.adapters_dir);
@@ -440,16 +467,51 @@ async fn clear_memory(
 }
 
 async fn agent(
-    State(AppState { engine: e, .. }): State<AppState>,
+    State(AppState { engine: e, workspaces, .. }): State<AppState>,
     Json(req): Json<ChatReq>,
 ) -> Result<impl IntoResponse, AppError> {
     if req.message.trim().is_empty() {
         return Err(anyhow::anyhow!("порожнє повідомлення").into());
     }
     let msg: String = req.message.chars().take(4000).collect();
+    let ws = match &req.workspace {
+        Some(p) => Some(workspaces.resolve(Some(p))?),
+        None => None,
+    };
     Ok(Json(
-        blocking(e, move |e| e.agent(&req.user_id, &msg)).await?,
+        blocking(e, move |e| {
+            if let Some(ws) = ws {
+                e.set_workspace(&req.user_id, ws);
+            }
+            e.agent(&req.user_id, &msg)
+        })
+        .await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceReq {
+    #[serde(default)]
+    user_id: String,
+    path: Option<String>,
+}
+
+async fn get_workspace(State(st): State<AppState>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
+    let ws = blocking(st.engine, move |e| Ok(e.workspace(&q.user_id))).await?;
+    Ok(Json(serde_json::json!({
+        "workspace": ws.map(|p| p.display().to_string()),
+        "roots": st.workspaces.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
+    })))
+}
+
+async fn set_workspace(State(st): State<AppState>, Json(r): Json<WorkspaceReq>) -> Result<impl IntoResponse, AppError> {
+    let code = st.workspaces.resolve(r.path.as_deref())?;
+    let ws = blocking(st.engine, move |e| {
+        e.set_workspace(&r.user_id, code);
+        Ok(e.workspace(&r.user_id))
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "workspace": ws.map(|p| p.display().to_string()) })))
 }
 
 #[derive(Deserialize)]
@@ -747,6 +809,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let app = Router::new()
         .route(
             "/",
@@ -767,6 +830,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tasks", get(tasks))
         .route("/api/models", get(list_models))
         .route("/api/models/select", post(select_model))
+        .route("/api/workspace", get(get_workspace).post(set_workspace))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(AppState {
@@ -781,9 +845,14 @@ async fn main() -> anyhow::Result<()> {
                 active: Mutex::new(active_name),
                 loading: std::sync::atomic::AtomicBool::new(false),
             }),
+            workspaces: Arc::new(WorkspacePolicy {
+                roots: settings.workspace_roots.clone(),
+                loopback_only: addr.ip().is_loopback(),
+                allow_cmd: args.agent_allow_cmd.clone(),
+                cmd_timeout: std::time::Duration::from_secs(args.agent_cmd_timeout.max(1)),
+            }),
         });
 
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("сервер слухає http://{addr}  (чат: відкрийте цю адресу в браузері)");
     axum::serve(listener, app)

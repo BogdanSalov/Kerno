@@ -560,7 +560,7 @@ pub fn run_tool(
         "code_tree" | "code_search" | "code_read" | "code_edit" | "run" => {
             let c = env
                 .code
-                .context("інструменти коду вимкнені (запустіть сервер з --agent-workspace DIR)")?;
+                .context("інструменти коду вимкнені: задайте workspace для чату або запустіть сервер з --agent-workspace DIR")?;
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
             let num = |k: &str| {
                 args.get(k).and_then(|v| {

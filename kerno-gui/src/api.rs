@@ -8,21 +8,23 @@ use serde_json::{json, Value};
 
 /// Відповіді фонових запитів.
 pub enum Event {
-    Chat { idx: usize, res: Result<Value, String> },
+    Chat { chat: String, idx: usize, res: Result<Value, String> },
     /// Відповідь агента (нове завдання або продовження після підтвердження).
-    Agent { idx: usize, res: Result<Value, String> },
+    Agent { chat: String, idx: usize, res: Result<Value, String> },
     Tasks(Result<Value, String>),
     /// Дія із задачами з бічної панелі (додати, виконати).
     TaskAction(Result<Value, String>),
-    SessionEnd(Result<Value, String>),
+    SessionEnd { chat: String, res: Result<Value, String> },
     MemoryCleared(Result<Value, String>),
     Facts(Result<Value, String>),
     Adapters(Result<Value, String>),
     Info(Result<Value, String>),
-    Feedback { idx: usize, what: Feedback, res: Result<Value, String> },
+    Feedback { chat: String, idx: usize, what: Feedback, res: Result<Value, String> },
     Rollback(Result<Value, String>),
     Health(Result<String, String>),
     TestConn(String, Result<String, String>),
+    /// Перевірка workspace чату на сервері.
+    Workspace { chat: String, res: Result<Value, String> },
     /// Список моделей сервера.
     Models(Result<Value, String>),
     /// Результат перемикання моделі.
@@ -91,8 +93,14 @@ impl Client {
         self.post("/api/chat", &json!({ "user_id": user, "message": message }))
     }
 
-    pub fn agent(&self, user: &str, message: &str) -> Result<Value, String> {
-        self.post("/api/agent", &json!({ "user_id": user, "message": message }))
+    /// `workspace`: тека проєкту коду для цього чату ("" — без свого workspace).
+    pub fn agent(&self, user: &str, message: &str, workspace: &str) -> Result<Value, String> {
+        self.post("/api/agent", &json!({ "user_id": user, "message": message, "workspace": workspace }))
+    }
+
+    pub fn set_workspace(&self, user: &str, path: &str) -> Result<Value, String> {
+        let path = if path.trim().is_empty() { Value::Null } else { Value::String(path.trim().to_string()) };
+        self.post("/api/workspace", &json!({ "user_id": user, "path": path }))
     }
 
     pub fn agent_confirm(&self, user: &str, run_id: &str, approve: bool) -> Result<Value, String> {
