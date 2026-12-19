@@ -1,0 +1,14 @@
+# Налаштування сервера Kerno. Скопіюйте у kerno.toml поруч із місцем запуску сервера
+# (або вкажіть шлях через --settings / KERNO_SETTINGS).
+
+# Тека з моделями: кожна підтека — окрема модель, яку можна вибрати в kerno-gui.
+#  - тека Hugging Face: config.json з полем architectures, *.safetensors, tokenizer.json
+#    (BitNet b1.58, Falcon3-1.58bit, Llama-подібні);
+#  - чекпойнт Kerno від kerno-train / kerno-tools: config.json + model.safetensors
+#    (необов'язкова підтека draft/ стане draft-моделлю).
+# Відносний шлях рахується від теки, де лежить цей файл.
+models_dir = "models"
+
+# Модель, яку завантажити на старті (ім'я підтеки). Без неї стартує вбудована демо-модель.
+# --checkpoint / --hf-model у командному рядку мають пріоритет.
+# default_model = "bitnet-b1.58-2B-4T"

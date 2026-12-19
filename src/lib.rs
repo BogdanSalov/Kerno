@@ -12,6 +12,7 @@
 //! - [`pipeline`]: повний цикл обробки запиту;
 //! - [`agent`]: агент ReAct з інструментами й constrained decoding;
 //! - [`checkpoint`]: завантаження навчених ваг;
+//! - [`models`]: каталог моделей з kerno.toml і перемикання на льоту;
 //! - `train` (feature `train`): BPE, модель на candle, претрейн, дистиляція, SFT.
 
 pub mod adapters;
@@ -22,6 +23,7 @@ pub mod checkpoint;
 pub mod hf;
 pub mod memory;
 pub mod model;
+pub mod models;
 pub mod moe;
 pub mod pipeline;
 pub mod quant;

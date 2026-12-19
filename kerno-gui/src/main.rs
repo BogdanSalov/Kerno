@@ -80,6 +80,10 @@ struct App {
     facts: Option<Value>,
     adapters: Option<Value>,
     info: Option<Value>,
+    /// Відповідь /api/models (None — сервер старий або недоступний).
+    models: Option<Value>,
+    /// Модель, яка зараз завантажується.
+    model_loading: Option<String>,
     tasks: Option<Value>,
     task_title: String,
     task_due: String,
@@ -120,6 +124,8 @@ impl App {
             facts: None,
             adapters: None,
             info: None,
+            models: None,
+            model_loading: None,
             tasks: None,
             task_title: String::new(),
             task_due: String::new(),
@@ -140,6 +146,8 @@ impl App {
         api::spawn(&self.tx, ctx, move || Event::Health(c.health()));
         let c = self.client.clone();
         api::spawn(&self.tx, ctx, move || Event::Info(c.info()));
+        let c = self.client.clone();
+        api::spawn(&self.tx, ctx, move || Event::Models(c.models()));
         self.refresh_user(ctx);
     }
 
@@ -262,6 +270,22 @@ impl App {
             }
             Event::Facts(r) => self.facts = r.ok(),
             Event::Adapters(r) => self.adapters = r.ok(),
+            Event::Models(r) => self.models = r.ok(),
+            Event::ModelSelected { name, res } => {
+                self.model_loading = None;
+                match res {
+                    Ok(r) => {
+                        let secs = r["millis"].as_f64().unwrap_or(0.0) / 1000.0;
+                        self.log.push(Msg::Sys(format!("Модель «{name}» завантажено за {secs:.1} с. Стан діалогу почнеться з нуля.")));
+                        self.info = Some(r["info"].clone());
+                        if !self.agent_available() {
+                            self.settings.agent = false;
+                        }
+                    }
+                    Err(e) => self.log.push(Msg::Sys(format!("Не вдалося завантажити модель «{name}»: {e}. Працює попередня."))),
+                }
+                self.refresh_all(ctx);
+            }
             Event::Info(r) => {
                 if r.is_ok() {
                     self.conn = Conn::Ok;
@@ -368,13 +392,6 @@ impl App {
                 self.refresh_user(&ctx);
             }
             ui.separator();
-            let avail = self.agent_available();
-            ui.add_enabled(avail, egui::Checkbox::new(&mut self.settings.agent, "🛠 Агент")).on_hover_text(if avail {
-                "Агент думає по кроках і викликає інструменти: калькулятор, дата, задачі, файли, пам'ять, пошук"
-            } else {
-                "Агент працює лише з готовою моделлю: запустіть сервер з --hf-model"
-            });
-            ui.separator();
             if ui.button("Завершити сесію").on_hover_text("Консолідація пам'яті та скидання стану діалогу").clicked() {
                 self.end_session(&ctx);
             }
@@ -391,6 +408,73 @@ impl App {
                 }
             });
         });
+        ui.horizontal(|ui| {
+            self.model_picker(ui);
+            ui.separator();
+            let avail = self.agent_available();
+            ui.add_enabled(avail, egui::Checkbox::new(&mut self.settings.agent, "🛠 Агент")).on_hover_text(if avail {
+                "Агент думає по кроках і викликає інструменти: калькулятор, дата, задачі, файли, пам'ять, пошук"
+            } else {
+                "Агент працює лише з готовою моделлю Hugging Face: виберіть її в списку «Модель»"
+            });
+        });
+    }
+
+    fn select_model(&mut self, ctx: &egui::Context, name: String) {
+        if self.model_loading.is_some() {
+            return;
+        }
+        self.model_loading = Some(name.clone());
+        self.log.push(Msg::Sys(format!("Завантаження моделі «{name}»…")));
+        let c = self.client.clone();
+        api::spawn(&self.tx, ctx, move || {
+            let res = c.select_model(&name);
+            Event::ModelSelected { name, res }
+        });
+    }
+
+    fn model_picker(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.label("Модель");
+        let Some(m) = &self.models else {
+            ui.label(RichText::new("—").weak()).on_hover_text("Сервер не віддає список моделей (/api/models)");
+            return;
+        };
+        if let Some(name) = &self.model_loading {
+            ui.spinner();
+            ui.label(RichText::new(format!("{name}…")).weak());
+            return;
+        }
+        let active = m["active"].as_str().unwrap_or("").to_string();
+        let list = m["models"].as_array().cloned().unwrap_or_default();
+        let mut chosen: Option<String> = None;
+        let dir_hint = match m["models_dir"].as_str() {
+            Some(d) => format!("Тека моделей на сервері: {d}"),
+            None => "Тека моделей не задана: додайте models_dir у kerno.toml поруч із сервером".to_string(),
+        };
+        let r = egui::ComboBox::from_id_salt("model")
+            .selected_text(if active.is_empty() { "—".to_string() } else { active.clone() })
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                for e in &list {
+                    let name = e["name"].as_str().unwrap_or("").to_string();
+                    let size = e["size_bytes"].as_f64().unwrap_or(0.0);
+                    let desc = e["description"].as_str().unwrap_or("");
+                    let label = if size > 0.0 { format!("{name}  ({})", human_size(size)) } else { name.clone() };
+                    let resp = ui.selectable_label(name == active, label).on_hover_text(desc);
+                    if resp.clicked() && name != active {
+                        chosen = Some(name);
+                    }
+                }
+            });
+        r.response.on_hover_text(dir_hint);
+        if let Some(name) = chosen {
+            self.select_model(&ctx, name);
+        }
+        if ui.small_button("⟳").on_hover_text("Пересканувати теку моделей").clicked() {
+            let c = self.client.clone();
+            api::spawn(&self.tx, &ctx, move || Event::Models(c.models()));
+        }
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
@@ -484,6 +568,9 @@ impl App {
             ui.add_space(8.0);
             ui.separator();
             ui.heading("Модель");
+            if let Some(a) = self.models.as_ref().and_then(|m| m["active"].as_str()) {
+                ui.label(RichText::new(a).strong());
+            }
             match &self.info {
                 Some(i) => info_ui(ui, i),
                 None => {
@@ -691,6 +778,27 @@ fn bubble(ui: &mut egui::Ui, fill: Color32, max_w: f32, add: impl FnOnce(&mut eg
 }
 
 fn info_ui(ui: &mut egui::Ui, i: &Value) {
+    if let Some(h) = i["hf"].as_object() {
+        let c = &h["config"];
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        egui::Grid::new("hf-info").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+            let mut row = |k: &str, v: String| {
+                ui.label(RichText::new(k).weak());
+                ui.label(v);
+                ui.end_row();
+            };
+            row("Тип", "готова модель Hugging Face".into());
+            row("Архітектура", c["architecture"].as_str().unwrap_or("?").to_string());
+            row("Ваги", if c["bitnet"].as_bool() == Some(true) { "тернарні (BitNet b1.58)".into() } else { "звичайні".into() });
+            row("Параметрів", fmt_num(n(&h["total_params"])));
+            row("Розмір ваг", human_size(n(&h["weight_bytes"]) as f64));
+            row("Шарів / прихований", format!("{} / {}", n(&c["layers"]), n(&c["hidden"])));
+            row("Словник", fmt_num(n(&c["vocab"])));
+            row("Контекст", fmt_num(n(&c["max_ctx"])));
+            row("Температура", format!("{:.2}", h["sampling"]["temperature"].as_f64().unwrap_or(0.0)));
+        });
+        return;
+    }
     let num = |k: &str| i[k].as_u64().unwrap_or(0);
     let trained = i["trained"].as_bool().unwrap_or(false);
     egui::Grid::new("info").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
@@ -723,6 +831,16 @@ fn info_ui(ui: &mut egui::Ui, i: &Value) {
                 ui.end_row();
             }
         });
+    }
+}
+
+fn human_size(b: f64) -> String {
+    if b >= 1e9 {
+        format!("{:.1} ГБ", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.0} МБ", b / 1e6)
+    } else {
+        format!("{:.0} КБ", b / 1e3)
     }
 }
 
