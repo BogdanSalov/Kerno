@@ -23,6 +23,10 @@ pub enum Event {
     Rollback(Result<Value, String>),
     Health(Result<String, String>),
     TestConn(String, Result<String, String>),
+    /// Список моделей сервера.
+    Models(Result<Value, String>),
+    /// Результат перемикання моделі.
+    ModelSelected { name: String, res: Result<Value, String> },
 }
 
 #[derive(Clone)]
@@ -121,6 +125,14 @@ impl Client {
 
     pub fn rollback(&self, user: &str) -> Result<Value, String> {
         self.post("/api/adapters/rollback", &json!({ "user_id": user, "version": null }))
+    }
+
+    pub fn models(&self) -> Result<Value, String> {
+        self.get("/api/models")
+    }
+
+    pub fn select_model(&self, name: &str) -> Result<Value, String> {
+        self.post("/api/models/select", &json!({ "name": name }))
     }
 
     pub fn info(&self) -> Result<Value, String> {
