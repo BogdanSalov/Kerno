@@ -56,6 +56,10 @@ fn model_dir(name: &str) -> PathBuf {
 }
 
 fn engine(dir: &Path, hf: Option<PathBuf>) -> Engine {
+    engine_ctx(dir, hf, 0)
+}
+
+fn engine_ctx(dir: &Path, hf: Option<PathBuf>, max_ctx: usize) -> Engine {
     Engine::new(EngineConfig {
         seed: 1,
         target_precision: Precision::Int8,
@@ -81,6 +85,8 @@ fn engine(dir: &Path, hf: Option<PathBuf>) -> Engine {
             sampling: Sampling::default(),
             system: None,
             max_new: 16,
+            max_ctx,
+            kv: Default::default(),
         }),
         agent: AgentConfig {
             dir: dir.join("agent"),
@@ -165,5 +171,24 @@ fn hybrid_engine_rejects_agent_but_tools_and_tasks_work() {
             .unwrap(),
         "sqrt(144) = 12"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chat_context_is_capped_by_limit() {
+    let dir = model_dir("ctx");
+    let mut e = engine_ctx(&dir, Some(dir.clone()), 200);
+    let msg = "Tell me something about the weather today, please.";
+    let mut first = 0;
+    for i in 0..12 {
+        let r = e.chat("u", msg).unwrap();
+        assert!(r.stats.context_tokens <= 200, "{}", r.stats.context_tokens);
+        if i == 0 {
+            first = r.stats.state_bytes;
+        }
+    }
+    // Кеш не росте далі за ліміт (із запасом буфера на 256 токенів).
+    let r = e.chat("u", msg).unwrap();
+    assert!(r.stats.state_bytes <= first.max(1) * 4, "{} vs {first}", r.stats.state_bytes);
     let _ = std::fs::remove_dir_all(&dir);
 }

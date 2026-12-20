@@ -357,14 +357,185 @@ pub struct HfModel {
     lm_head: Linear,
     inv_freq: Vec<f32>,
     pub scale_mode: ScaleMode,
+    /// Точність KV-кешу для нових станів.
+    pub kv_precision: KvPrecision,
+}
+
+/// Точність, у якій зберігається KV-кеш HF-моделі.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KvPrecision {
+    /// 4 байти на значення (як було раніше).
+    F32,
+    /// 2 байти на значення, похибка ~1e-3 відносно f32.
+    #[default]
+    F16,
+    /// 1 байт на значення + масштаб f16 на блок із 32 значень (як q8_0 у llama.cpp).
+    Int8,
+}
+
+/// Блок int8-квантизації KV: 32 значення ділять один масштаб (або вся голова, якщо head_dim не кратний 32).
+const KV_BLOCK: usize = 32;
+/// Кеш росте шматками на стільки токенів (а не подвоєнням Vec).
+const KV_GROW_TOKENS: usize = 256;
+
+/// K або V одного шару: рядок на кожну позицію (kv_heads · head_dim значень).
+#[derive(Clone)]
+enum KvBuf {
+    F32(Vec<f32>),
+    F16(Vec<half::f16>),
+    Int8 { q: Vec<i8>, s: Vec<half::f16> },
+}
+
+#[derive(Clone)]
+pub struct KvStore {
+    buf: KvBuf,
+    row: usize,
+    /// Розмір блоку int8 (ділить head_dim, тож блок не перетинає межу голови).
+    blk: usize,
+}
+
+impl KvStore {
+    pub fn new(p: KvPrecision, row: usize, head_dim: usize) -> Self {
+        let buf = match p {
+            KvPrecision::F32 => KvBuf::F32(vec![]),
+            KvPrecision::F16 => KvBuf::F16(vec![]),
+            KvPrecision::Int8 => KvBuf::Int8 { q: vec![], s: vec![] },
+        };
+        let blk = if head_dim % KV_BLOCK == 0 { KV_BLOCK } else { head_dim };
+        KvStore { buf, row, blk }
+    }
+
+    fn reserve_for(&mut self, rows: usize) {
+        fn grow<T>(v: &mut Vec<T>, need: usize, chunk: usize) {
+            if v.capacity() < need {
+                v.reserve_exact(need - v.len() + chunk);
+            }
+        }
+        let n = |len: usize, per: usize| (len + rows * per, KV_GROW_TOKENS * per);
+        match &mut self.buf {
+            KvBuf::F32(v) => {
+                let (need, ch) = n(v.len(), self.row);
+                grow(v, need, ch)
+            }
+            KvBuf::F16(v) => {
+                let (need, ch) = n(v.len(), self.row);
+                grow(v, need, ch)
+            }
+            KvBuf::Int8 { q, s } => {
+                let (need, ch) = n(q.len(), self.row);
+                grow(q, need, ch);
+                let per = self.row / self.blk;
+                let (need, ch) = n(s.len(), per);
+                grow(s, need, ch);
+            }
+        }
+    }
+
+    /// Додає рядок (позицію).
+    pub fn push(&mut self, x: &[f32]) {
+        debug_assert_eq!(x.len(), self.row);
+        self.reserve_for(1);
+        match &mut self.buf {
+            KvBuf::F32(v) => v.extend_from_slice(x),
+            KvBuf::F16(v) => v.extend(x.iter().map(|&a| half::f16::from_f32(a))),
+            KvBuf::Int8 { q, s } => {
+                for b in x.chunks(self.blk) {
+                    let m = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let sc = if m > 0.0 { m / 127.0 } else { 1.0 };
+                    let sc16 = half::f16::from_f32(sc);
+                    let inv = 1.0 / sc16.to_f32();
+                    s.push(sc16);
+                    q.extend(b.iter().map(|&v| (v * inv).round().clamp(-127.0, 127.0) as i8));
+                }
+            }
+        }
+    }
+
+    /// Кількість позицій.
+    pub fn len(&self) -> usize {
+        let n = match &self.buf {
+            KvBuf::F32(v) => v.len(),
+            KvBuf::F16(v) => v.len(),
+            KvBuf::Int8 { q, .. } => q.len(),
+        };
+        n / self.row.max(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Відкидає позиції з n-ї; зайвий запас пам'яті віддається системі.
+    pub fn truncate(&mut self, n: usize) {
+        let keep = n * self.row;
+        let slack = 2 * KV_GROW_TOKENS * self.row;
+        fn cut<T>(v: &mut Vec<T>, keep: usize, slack: usize) {
+            v.truncate(keep);
+            if v.capacity() > keep + slack {
+                v.shrink_to(keep + slack / 2);
+            }
+        }
+        match &mut self.buf {
+            KvBuf::F32(v) => cut(v, keep, slack),
+            KvBuf::F16(v) => cut(v, keep, slack),
+            KvBuf::Int8 { q, s } => {
+                let per = self.row / self.blk;
+                cut(q, keep, slack);
+                cut(s, n * per, 2 * KV_GROW_TOKENS * per);
+            }
+        }
+    }
+
+    /// Пам'ять, яку займають збережені позиції. Запас буфера (до 256 токенів) лише
+    /// зарезервований: поки в нього нічого не записано, система не виділяє під нього сторінки.
+    pub fn bytes(&self) -> usize {
+        match &self.buf {
+            KvBuf::F32(v) => v.len() * 4,
+            KvBuf::F16(v) => v.len() * 2,
+            KvBuf::Int8 { q, s } => q.len() + s.len() * 2,
+        }
+    }
+
+    /// Зарезервована пам'ять (разом із запасом росту).
+    pub fn reserved_bytes(&self) -> usize {
+        match &self.buf {
+            KvBuf::F32(v) => v.capacity() * 4,
+            KvBuf::F16(v) => v.capacity() * 2,
+            KvBuf::Int8 { q, s } => q.capacity() + s.capacity() * 2,
+        }
+    }
+
+    /// Значення позиції `j` у діапазоні `off..off + out.len()` рядка (одна голова) → f32.
+    /// `off` і довжина — межі голови (кратні блоку int8).
+    #[inline]
+    pub fn read(&self, j: usize, off: usize, out: &mut [f32]) {
+        use half::slice::HalfFloatSliceExt;
+        let a = j * self.row + off;
+        match &self.buf {
+            KvBuf::F32(v) => out.copy_from_slice(&v[a..a + out.len()]),
+            KvBuf::F16(v) => v[a..a + out.len()].convert_to_f32_slice(out),
+            KvBuf::Int8 { q, s } => {
+                let per = self.row / self.blk;
+                for (bi, ob) in out.chunks_mut(self.blk).enumerate() {
+                    let o = off + bi * self.blk;
+                    let sc = s[j * per + o / self.blk].to_f32();
+                    let src = &q[j * self.row + o..j * self.row + o + ob.len()];
+                    for (d, &v) in ob.iter_mut().zip(src) {
+                        *d = v as f32 * sc;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Кеш K/V і токени, вже подані в модель.
 #[derive(Clone)]
 pub struct HfState {
     pub tokens: Vec<u32>,
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    k: Vec<KvStore>,
+    v: Vec<KvStore>,
 }
 
 impl HfState {
@@ -372,14 +543,19 @@ impl HfState {
         self.tokens.len()
     }
     /// Відкидає кінець контексту (для повторного використання спільного префікса).
-    pub fn truncate(&mut self, n: usize, kv_dim: usize) {
+    pub fn truncate(&mut self, n: usize) {
         self.tokens.truncate(n);
         for c in self.k.iter_mut().chain(self.v.iter_mut()) {
-            c.truncate(n * kv_dim);
+            c.truncate(n);
         }
     }
+    /// Пам'ять KV-кешу в байтах.
     pub fn bytes(&self) -> usize {
-        self.k.iter().chain(&self.v).map(|c| c.len() * 4).sum()
+        self.k.iter().chain(&self.v).map(|c| c.bytes()).sum::<usize>() + self.tokens.len() * 4
+    }
+    /// Зарезервована пам'ять KV-кешу (разом із запасом росту буферів).
+    pub fn reserved_bytes(&self) -> usize {
+        self.k.iter().chain(&self.v).map(|c| c.reserved_bytes()).sum()
     }
 }
 
@@ -527,6 +703,7 @@ impl HfModel {
             lm_head,
             inv_freq,
             scale_mode: resolved,
+            kv_precision: KvPrecision::default(),
             cfg,
         })
     }
@@ -536,10 +713,11 @@ impl HfModel {
     }
 
     pub fn new_state(&self) -> HfState {
+        let kv = KvStore::new(self.kv_precision, self.kv_dim(), self.cfg.head_dim);
         HfState {
             tokens: vec![],
-            k: vec![vec![]; self.cfg.layers],
-            v: vec![vec![]; self.cfg.layers],
+            k: vec![kv.clone(); self.cfg.layers],
+            v: vec![kv; self.cfg.layers],
         }
     }
 
@@ -602,7 +780,6 @@ impl HfModel {
     fn forward_chunk(&self, st: &mut HfState, tokens: &[u32]) -> Vec<f32> {
         let c = &self.cfg;
         let (hd, nh, nkv) = (c.head_dim, c.heads, c.kv_heads);
-        let kvd = nkv * hd;
         let group = nh / nkv;
         let start = st.pos();
         let t_n = tokens.len();
@@ -620,43 +797,56 @@ impl HfModel {
                 for hk in k[t].chunks_mut(hd) {
                     rope_half(hk, start + t, &self.inv_freq);
                 }
-                st.k[li].extend_from_slice(&k[t]);
-                st.v[li].extend_from_slice(&v[t]);
+                st.k[li].push(&k[t]);
+                st.v[li].push(&v[t]);
             }
             let (kc, vc) = (&st.k[li], &st.v[li]);
-            // Увага: кожна пара (токен, голова) незалежна → паралельно.
-            let heads: Vec<Vec<f32>> = (0..t_n * nh)
+            // Увага: кожна пара (токен, голова K/V) незалежна → паралельно. Голови запитів
+            // однієї групи (GQA) читають рядок кешу один раз (f16/int8 → f32).
+            let groups: Vec<Vec<f32>> = (0..t_n * nkv)
                 .into_par_iter()
-                .with_min_len(4)
+                .with_min_len(2)
                 .map(|idx| {
-                    let (t, h) = (idx / nh, idx % nh);
-                    let kvh = h / group;
-                    let qh = &q[t][h * hd..(h + 1) * hd];
+                    let (t, kvh) = (idx / nkv, idx % nkv);
                     let n = start + t + 1; // каузальна маска
-                    let mut sc: Vec<f32> = (0..n)
-                        .map(|j| {
-                            let kj = &kc[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd];
-                            qh.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale
-                        })
-                        .collect();
-                    let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0.0;
-                    for s in sc.iter_mut() {
-                        *s = (*s - m).exp();
-                        sum += *s;
+                    let qs = &q[t][kvh * group * hd..(kvh + 1) * group * hd];
+                    let mut row = vec![0f32; hd];
+                    let mut sc = vec![0f32; group * n];
+                    for j in 0..n {
+                        kc.read(j, kvh * hd, &mut row);
+                        for g in 0..group {
+                            let qh = &qs[g * hd..(g + 1) * hd];
+                            sc[g * n + j] =
+                                qh.iter().zip(&row).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        }
                     }
-                    let mut out = vec![0f32; hd];
-                    for (j, p) in sc.iter().enumerate() {
-                        let w = p / sum;
-                        let vj = &vc[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd];
-                        for (o, vv) in out.iter_mut().zip(vj) {
-                            *o += w * vv;
+                    for s in sc.chunks_mut(n) {
+                        let m = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.0;
+                        for x in s.iter_mut() {
+                            *x = (*x - m).exp();
+                            sum += *x;
+                        }
+                        for x in s.iter_mut() {
+                            *x /= sum;
+                        }
+                    }
+                    let mut out = vec![0f32; group * hd];
+                    for j in 0..n {
+                        vc.read(j, kvh * hd, &mut row);
+                        for g in 0..group {
+                            let w = sc[g * n + j];
+                            for (o, vv) in out[g * hd..(g + 1) * hd].iter_mut().zip(&row) {
+                                *o += w * vv;
+                            }
                         }
                     }
                     out
                 })
                 .collect();
-            let mut att: Vec<Vec<f32>> = heads.chunks(nh).map(|hs| hs.concat()).collect();
+            // Голови запитів ідуть підряд: голова h належить групі h / group.
+            let heads: Vec<Vec<f32>> = groups.chunks(nkv).map(|g| g.concat()).collect();
+            let mut att: Vec<Vec<f32>> = heads;
             if let Some(w) = &l.attn_sub_norm {
                 att = att.iter().map(|a| rms_norm(a, w, c.eps)).collect();
             }
