@@ -166,6 +166,13 @@ struct Args {
     /// Максимум нових токенів у відповіді HF-моделі
     #[arg(long, default_value_t = 512)]
     hf_max_new: usize,
+    /// Ліміт контексту HF-моделі в токенах (0 — скільки дозволяє модель). Старі репліки
+    /// відкидаються, тож пам'ять KV-кешу не росте вище за ліміт
+    #[arg(long, env = "KERNO_CTX", default_value_t = 2048)]
+    ctx: usize,
+    /// Точність KV-кешу HF-моделі: int8 (~40 КБ/токен для BitNet 2B), f16 (~77 КБ), f32 (~154 КБ)
+    #[arg(long, env = "KERNO_KV_CACHE", value_enum, default_value = "int8")]
+    kv_cache: kerno::hf::KvPrecision,
     /// Системний промпт для HF-моделі
     #[arg(long)]
     system: Option<String>,
@@ -715,6 +722,8 @@ async fn main() -> anyhow::Result<()> {
         },
         system: args.system.clone(),
         max_new: args.hf_max_new,
+        max_ctx: args.ctx,
+        kv: args.kv_cache,
     };
     let hf = hf_dir.map(|dir| kerno::pipeline::HfOptions { dir, ..hf_template.clone() });
     let base_cfg = EngineConfig {

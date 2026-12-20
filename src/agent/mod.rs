@@ -497,7 +497,7 @@ impl Llm for HfLlm<'_> {
             .take_while(|(a, b)| a == b)
             .count()
             .min(ids.len() - 1);
-        self.state.truncate(lcp, self.model.kv_dim());
+        self.state.truncate(lcp);
         let (model, state) = (self.model, &mut *self.state);
         let ids_tail = &ids[lcp..];
         let stop_at = max_ctx;
