@@ -3,7 +3,7 @@
 
 # Тека з моделями: кожна підтека — окрема модель, яку можна вибрати в kerno-gui.
 #  - тека Hugging Face: config.json з полем architectures, *.safetensors, tokenizer.json
-#    (BitNet b1.58, Falcon3-1.58bit, Llama-подібні);
+#    (BitNet b1.58, Falcon3-1.58bit, Llama/Mistral, Qwen2/2.5/3 зокрема Coder, Gemma 2/3 зокрема MamayLM);
 #  - чекпойнт Kerno від kerno-train / kerno-tools: config.json + model.safetensors
 #    (необов'язкова підтека draft/ стане draft-моделлю).
 # Відносний шлях рахується від теки, де лежить цей файл.
@@ -13,9 +13,30 @@ models_dir = "models"
 # --checkpoint / --hf-model у командному рядку мають пріоритет.
 # default_model = "bitnet-b1.58-2B-4T"
 
+# Квантизація готових моделей (bf16/f16) під час завантаження: auto, none, int8, int4.
+# auto: моделі від 3B — int4 (7–9B займають ~4–5.5 ГБ), від 1B — int8, менші — як у файлі.
+# Тернарні моделі (BitNet, Falcon3-1.58bit) не змінюються. Перевизначити: --hf-quant.
+# hf_quant = "auto"
+
 # Теки, всередині яких чат у kerno-gui може вибрати свій workspace для агента.
 # Без цього рядка будь-яку теку можна вибрати лише тоді, коли сервер слухає localhost.
 # workspace_roots = ["~/code"]
+
+# Ролі моделей: розмова українською і окрема модель для коду.
+# Запити з diff, блоками коду, трасуванням помилок, «виправ тест», назвами файлів (.rs, .py…)
+# і завдання агента з --agent-workspace ідуть у code, решта — у chat. У kerno-gui модель
+# можна вибрати вручну для конкретного повідомлення.
+# [models]
+# chat = "mamaylm-gemma-3-4b"   # якщо не задано — default_model
+# code = "qwen2.5-coder-7b"
+# keep_loaded = "auto"          # auto — друга модель лишається в RAM, якщо вміщається, інакше
+#                               # вивантажується (повернення ~5–15 с); all — завжди обидві; one — лише одна
+#
+# Draft-моделі для speculative decoding: мала модель з тим самим токенізатором пропонує кілька
+# токенів, велика перевіряє їх одним проходом. Вимикається сама, якщо не прискорює.
+# [models.drafts]
+# "Falcon3-7B-Instruct-1.58bit" = "Falcon3-1B-Instruct-1.58bit"
+# "qwen2.5-coder-7b" = "qwen2.5-coder-0.5b"
 
 # Інтернет-пошук. Сервер сам запускає SearXNG (метапошук: Google, Bing, DuckDuckGo, Вікіпедія)
 # і зупиняє його на виході. При першому запуску SearXNG ставиться в Python venv у data/searxng/

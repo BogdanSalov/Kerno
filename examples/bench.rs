@@ -80,6 +80,7 @@ fn main() -> anyhow::Result<()> {
         sessions_dir: tmp.join("sessions"),
         adapters_dir: tmp.join("adapters"),
         agent: Default::default(),
+        roles: Default::default(),
     })?;
     let msgs = [
         "Привіт! Мене звати Богдан, я живу в Києві.",

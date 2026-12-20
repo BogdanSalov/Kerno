@@ -165,6 +165,8 @@ struct App {
     reminded: bool,
     user_edit: String,
     initial_send: Option<String>,
+    /// Модель для наступних повідомлень: "auto", "chat", "code" або ім'я моделі.
+    msg_model: String,
 }
 
 impl App {
@@ -228,6 +230,7 @@ impl App {
             task_due: String::new(),
             reminded: false,
             initial_send: cli.send,
+            msg_model: "auto".into(),
         };
         app.refresh_all(&cc.egui_ctx);
         app
@@ -333,11 +336,11 @@ impl App {
             self.chats.insert(0, c);
             self.current = 0;
         }
-        let (c, key) = (self.client.clone(), self.chat_key(&id));
+        let (c, key, m) = (self.client.clone(), self.chat_key(&id), self.msg_model.clone());
         if agent {
-            api::spawn(&self.tx, ctx, move || Event::Agent { chat: id, idx, res: c.agent(&key, &text, &ws) });
+            api::spawn(&self.tx, ctx, move || Event::Agent { chat: id, idx, res: c.agent(&key, &text, &ws, &m) });
         } else {
-            api::spawn(&self.tx, ctx, move || Event::Chat { chat: id, idx, res: c.chat(&key, &text) });
+            api::spawn(&self.tx, ctx, move || Event::Chat { chat: id, idx, res: c.chat(&key, &text, &m) });
         }
     }
 
@@ -381,6 +384,7 @@ impl App {
                         Ok(r) => {
                             b.text = api::agent_answer(&r);
                             b.error = false;
+                            b.diag = api::model_line(&r).into_iter().collect();
                             b.steps = api::agent_steps(&r);
                             b.turn_id = r["turn_id"].as_str().map(str::to_string);
                             b.confirm = r["pending"].as_object().map(|p| {
@@ -955,6 +959,9 @@ impl App {
             if let Some(a) = self.models.as_ref().and_then(|m| m["active"].as_str()) {
                 ui.label(RichText::new(a).strong());
             }
+            if let Some(code) = self.models.as_ref().and_then(|m| m["roles"]["code"].as_str()) {
+                ui.label(format!("Для коду: {code}"));
+            }
             match &self.info {
                 Some(i) => info_ui(ui, i),
                 None => {
@@ -1114,6 +1121,7 @@ impl App {
         // Enter — надіслати, Shift+Enter — новий рядок.
         let enter = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
         let mut send = false;
+        self.message_model_picker(ui);
         ui.horizontal(|ui| {
             let btn_w = 110.0;
             let r = ui.add(
@@ -1133,6 +1141,58 @@ impl App {
             let text = std::mem::take(&mut self.cur().input);
             self.send(&ctx, text);
         }
+    }
+
+    /// Вибір моделі для наступних повідомлень: автоматично (сервер дивиться, чи запит про код),
+    /// розмовна, модель для коду або будь-яка готова модель з теки моделей.
+    fn message_model_picker(&mut self, ui: &mut egui::Ui) {
+        let Some(m) = &self.models else { return };
+        let roles = &m["roles"];
+        let (chat, code) = (roles["chat"].as_str(), roles["code"].as_str());
+        let hf: Vec<String> = m["models"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|x| x["kind"].as_str() == Some("hf"))
+                    .filter_map(|x| x["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if code.is_none() && hf.len() < 2 {
+            return; // вибирати нема з чого
+        }
+        let loaded: Vec<&str> = roles["loaded"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let mark = |n: &str| if loaded.contains(&n) { format!("{n} ●") } else { n.to_string() };
+        let label = |v: &str| match v {
+            "auto" => "Авто: за змістом запиту".to_string(),
+            "chat" => format!("Розмова: {}", chat.unwrap_or("основна модель")),
+            "code" => format!("Код: {}", code.unwrap_or("основна модель")),
+            n => n.to_string(),
+        };
+        let mut choice = self.msg_model.clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Модель повідомлення:").weak());
+            egui::ComboBox::from_id_salt("msg-model")
+                .selected_text(label(&choice))
+                .width(280.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut choice, "auto".into(), label("auto"))
+                        .on_hover_text("Diff, код, «виправ тест» і агент з робочою текою коду — модель для коду, решта — розмовна");
+                    ui.selectable_value(&mut choice, "chat".into(), label("chat"));
+                    if code.is_some() {
+                        ui.selectable_value(&mut choice, "code".into(), label("code"));
+                    }
+                    ui.separator();
+                    for n in &hf {
+                        ui.selectable_value(&mut choice, n.clone(), mark(n));
+                    }
+                });
+            if !loaded.is_empty() {
+                ui.label(RichText::new(format!("у пам'яті: {}", loaded.join(", "))).weak().small())
+                    .on_hover_text("Якщо RAM не вистачає на дві моделі, інша вивантажується і завантажиться знову за потреби (~5–15 с)");
+            }
+        });
+        self.msg_model = choice;
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {

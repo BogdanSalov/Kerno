@@ -96,6 +96,7 @@ fn make_model(dir: &Path, ctx: usize) -> anyhow::Result<()> {
 
 fn engine(dir: &Path, hf: Option<HfOptions>, max_new: usize) -> anyhow::Result<Engine> {
     Engine::new(EngineConfig {
+        roles: Default::default(),
         seed: 1,
         target_precision: Precision::Int8,
         draft: DraftKind::Int4,
@@ -153,6 +154,8 @@ fn main() -> anyhow::Result<()> {
             max_new,
             max_ctx,
             kv,
+            draft: None,
+            quant: Default::default(),
         }),
         max_new,
     )?;

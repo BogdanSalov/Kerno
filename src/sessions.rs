@@ -25,6 +25,9 @@ pub struct Turn {
     /// Виправлена користувачем відповідь.
     #[serde(default)]
     pub correction: Option<String>,
+    /// Модель, яка відповідала (для донавчання адаптера саме цієї моделі).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 pub fn now_ms() -> u64 {
@@ -204,6 +207,7 @@ mod tests {
             memory: vec![],
             rating,
             correction: corr.map(Into::into),
+            model: None,
         }
     }
 

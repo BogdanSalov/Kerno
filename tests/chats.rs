@@ -23,6 +23,7 @@ fn engine(dir: &Path) -> Engine {
         sessions_dir: dir.join("sessions"),
         adapters_dir: dir.join("adapters"),
         hf: None,
+        roles: Default::default(),
         agent: AgentConfig {
             dir: dir.join("agent"),
             limits: Limits { max_steps: 1, max_step_tokens: 16, ..Default::default() },

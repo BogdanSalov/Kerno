@@ -56,11 +56,25 @@ fn model_dir(name: &str) -> PathBuf {
 }
 
 fn engine(dir: &Path, hf: Option<PathBuf>) -> Engine {
-    engine_ctx(dir, hf, 0)
+    engine_full(dir, hf, Default::default(), 0)
+}
+
+fn engine_with(dir: &Path, hf: Option<PathBuf>, roles: kerno::pool::RolesConfig) -> Engine {
+    engine_full(dir, hf, roles, 0)
 }
 
 fn engine_ctx(dir: &Path, hf: Option<PathBuf>, max_ctx: usize) -> Engine {
+    engine_full(dir, hf, Default::default(), max_ctx)
+}
+
+fn engine_full(
+    dir: &Path,
+    hf: Option<PathBuf>,
+    roles: kerno::pool::RolesConfig,
+    max_ctx: usize,
+) -> Engine {
     Engine::new(EngineConfig {
+        roles,
         seed: 1,
         target_precision: Precision::Int8,
         draft: kerno::pipeline::DraftKind::Int4,
@@ -85,8 +99,10 @@ fn engine_ctx(dir: &Path, hf: Option<PathBuf>, max_ctx: usize) -> Engine {
             sampling: Sampling::default(),
             system: None,
             max_new: 16,
+            quant: kerno::hf::HfQuant::None,
             max_ctx,
             kv: Default::default(),
+            draft: None,
         }),
         agent: AgentConfig {
             dir: dir.join("agent"),
@@ -172,6 +188,100 @@ fn hybrid_engine_rejects_agent_but_tools_and_tasks_work() {
         "sqrt(144) = 12"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ролі моделей: роутер розмова/код, явний вибір моделі, вивантаження за keep_loaded = one;
+/// LoRA для HF-моделі: навчання на виправленнях, підключення в чаті й відкат.
+#[test]
+fn roles_routing_and_hf_lora_end_to_end() {
+    use kerno::adapters::LoraOutcome;
+    use kerno::hf_lora::{train_hf_adapter, HfLoraJob};
+    use kerno::pool::{KeepLoaded, RolesConfig};
+    use kerno::router::Role;
+
+    let chat_dir = model_dir("roles-chat");
+    let code_dir = model_dir("roles-code");
+    let work = std::env::temp_dir().join(format!("kerno-roles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let code_opts = HfOptions {
+        dir: code_dir.clone(),
+        scale: ScaleMode::Auto,
+        sampling: Sampling::default(),
+        system: None,
+        max_new: 8,
+        quant: kerno::hf::HfQuant::Int8,
+        max_ctx: 0,
+        kv: Default::default(),
+        draft: None,
+    };
+    let mut e = engine_with(
+        &work,
+        Some(chat_dir.clone()),
+        RolesConfig {
+            chat_name: "chat-m".into(),
+            code: Some(("code-m".into(), code_opts)),
+            models_dir: None,
+            keep_loaded: KeepLoaded::One,
+            adapters_root: Some(work.join("adapters")),
+        },
+    );
+    let r = e.roles_info();
+    assert_eq!((r.chat.as_deref(), r.code.as_deref()), (Some("chat-m"), Some("code-m")));
+    assert_eq!(r.loaded, vec!["chat-m"]);
+
+    let a = e.chat("u", "Hello! How are you?").unwrap();
+    assert_eq!((a.model.as_deref(), a.role), (Some("chat-m"), Some(Role::Chat)));
+    let b = e.chat("u", "Please fix the failing test in src/main.rs").unwrap();
+    assert_eq!((b.model.as_deref(), b.role), (Some("code-m"), Some(Role::Code)));
+    // keep_loaded = one: розмовна модель вивантажена, щоб звільнити пам'ять.
+    assert_eq!(e.roles_info().loaded, vec!["code-m"]);
+    let c = e.chat_with("u", "Please fix the failing test in src/main.rs", Some("chat")).unwrap();
+    assert_eq!(c.model.as_deref(), Some("chat-m"));
+    assert_eq!(e.roles_info().loaded, vec!["chat-m"]);
+    assert!(e.chat_with("u", "hi", Some("no-such-model")).is_err());
+
+    // Виправлення користувача → навчальні приклади для chat-m.
+    for (i, q) in ["Hi there", "What is your name?", "Say hello", "Good morning", "How are you?"]
+        .iter()
+        .enumerate()
+    {
+        let r = e.chat("u", q).unwrap();
+        assert_eq!(r.model.as_deref(), Some("chat-m"));
+        assert!(e.feedback("u", &r.turn_id, Some(-1), Some(format!("Hello friend, nice day number {i}"))).unwrap());
+    }
+    let (name, bundle, adapters) = e
+        .loaded_hf()
+        .into_iter()
+        .find(|t| t.0 == "chat-m")
+        .unwrap();
+    let mut job = HfLoraJob::defaults("u".into(), name, work.join("sessions"), adapters);
+    job.steps = 30;
+    job.lr = 5e-3;
+    job.lora.layers = 1;
+    let m = match train_hf_adapter(&bundle.model, &bundle.tok, &job).unwrap() {
+        LoraOutcome::Trained(m) => m,
+        LoraOutcome::Skipped { reason } => panic!("пропущено: {reason}"),
+    };
+    println!("LoRA: {} ({} прикладів)", m.reason, m.filter.used);
+    assert_eq!(m.filter.used, 5);
+    assert!(m.accepted, "{}", m.reason);
+    e.reload_user_models("u");
+    let d = e.chat("u", "Hi there").unwrap();
+    assert_eq!(d.adapter, Some(1));
+    assert_eq!(e.adapters_info("u").active, Some(1));
+    // Модель для коду має свої адаптери: тут їх немає.
+    assert_eq!(e.adapters_info_for("u", Some("code-m")).active, None);
+    // Повторне навчання без нових реплік пропускається.
+    assert!(matches!(train_hf_adapter(&bundle.model, &bundle.tok, &job).unwrap(), LoraOutcome::Skipped { .. }));
+    assert_eq!(e.rollback_adapter("u", Some(0)).unwrap(), None);
+    assert_eq!(e.chat("u", "Hi there").unwrap().adapter, None);
+
+    // Агент: без робочої теки коду завдання йде за роутером; модель для коду — за явним вибором.
+    let ag = e.agent_with("u", "What is 2+2?", Some("code")).unwrap();
+    assert_eq!(ag.model.as_deref(), Some("code-m"));
+    for d in [chat_dir, code_dir, work] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 #[test]

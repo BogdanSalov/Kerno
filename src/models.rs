@@ -18,7 +18,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint;
-use crate::hf::HfModel;
+use crate::hf::{HfModel, HfQuant};
+use crate::pool::KeepLoaded;
 use crate::pipeline::{EngineConfig, HfOptions};
 
 /// Ім'я вбудованої демо-моделі (невчена гібридна модель, без файлів).
@@ -30,6 +31,10 @@ pub const BUILTIN: &str = "(вбудована)";
 pub struct Settings {
     pub models_dir: Option<PathBuf>,
     pub default_model: Option<String>,
+    /// Квантизація готових моделей під час завантаження: auto, none, int8, int4.
+    pub hf_quant: Option<HfQuant>,
+    /// Ролі моделей: `[models] chat = "...", code = "...", keep_loaded = "auto"`.
+    pub models: RoleSettings,
     /// Теки, всередині яких чат може вибрати свій workspace для агента.
     /// Порожньо — будь-яка тека, але лише коли сервер слухає localhost.
     pub workspace_roots: Vec<PathBuf>,
@@ -49,6 +54,30 @@ pub struct WebSettings {
     /// Рушії для згенерованого settings.yml SearXNG.
     pub engines: Option<Vec<String>>,
     pub language: Option<String>,
+}
+
+/// Розділ `[models]` у kerno.toml.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RoleSettings {
+    /// Модель для розмови (за замовчуванням — `default_model`).
+    pub chat: Option<String>,
+    /// Модель для коду: запити з diff, кодом, «виправ тест» і агент з --agent-workspace.
+    pub code: Option<String>,
+    /// Скільки моделей тримати в пам'яті: auto (за вільною RAM), all, one.
+    pub keep_loaded: KeepLoaded,
+    /// Draft-моделі для speculative decoding: ім'я моделі → ім'я малої моделі з тим самим
+    /// токенізатором (з models_dir) або тека. Наприклад:
+    /// `drafts = { "Falcon3-7B-Instruct-1.58bit" = "Falcon3-1B-Instruct-1.58bit" }`.
+    /// Без запису береться підтека `draft/` теки моделі, якщо вона є.
+    pub drafts: std::collections::HashMap<String, String>,
+}
+
+impl Settings {
+    /// Модель, яку завантажити на старті як розмовну.
+    pub fn chat_model(&self) -> Option<&str> {
+        self.models.chat.as_deref().or(self.default_model.as_deref())
+    }
 }
 
 impl Settings {
@@ -209,9 +238,38 @@ pub fn engine_config(base: &EngineConfig, hf_template: &HfOptions, m: &ModelEntr
             c.checkpoint = None;
             c.draft_checkpoint = None;
             c.hf = Some(HfOptions { dir: m.dir.clone().expect("тека моделі"), ..hf_template.clone() });
+            c.roles.chat_name = m.name.clone();
         }
     }
     c
+}
+
+/// Модель для коду з теки моделей: (ім'я, параметри). Має бути готовою моделлю (HF).
+pub fn code_model(models_dir: Option<&Path>, name: &str, hf_template: &HfOptions) -> Result<(String, HfOptions)> {
+    let m = scan(models_dir)
+        .into_iter()
+        .find(|m| m.name == name)
+        .with_context(|| format!("[models] code = «{name}»: такої моделі немає в models_dir"))?;
+    anyhow::ensure!(m.kind == Kind::Hf, "[models] code = «{name}»: потрібна готова модель (HF), а це {:?}", m.kind);
+    Ok((m.name.clone(), HfOptions { dir: m.dir.clone().expect("тека моделі"), ..hf_template.clone() }))
+}
+
+/// Тека готової моделі за іменем з models_dir або шляхом до теки з config.json.
+pub fn hf_dir(models_dir: Option<&Path>, name: &str) -> Result<PathBuf> {
+    let p = Path::new(name);
+    if p.join("config.json").is_file() {
+        return Ok(p.to_path_buf());
+    }
+    let m = scan(models_dir)
+        .into_iter()
+        .find(|m| m.name == name)
+        .with_context(|| format!("моделі «{name}» немає в models_dir"))?;
+    anyhow::ensure!(
+        m.kind == Kind::Hf,
+        "«{name}»: потрібна готова модель (HF), а це {:?}",
+        m.kind
+    );
+    Ok(m.dir.clone().expect("тека моделі"))
 }
 
 fn sanitize(name: &str) -> String {
@@ -226,13 +284,21 @@ mod tests {
     fn settings_relative_dir() {
         let dir = std::env::temp_dir().join(format!("kerno-models-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("models/m1")).unwrap();
-        std::fs::write(dir.join("kerno.toml"), "models_dir = \"models\"\ndefault_model = \"m1\"\n").unwrap();
+        std::fs::write(
+            dir.join("kerno.toml"),
+            "models_dir = \"models\"\ndefault_model = \"m1\"\nhf_quant = \"int4\"\n\n[models]\ncode = \"m1\"\nkeep_loaded = \"one\"\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("models/m1/config.json"), r#"{"architectures":["LlamaForCausalLM"]}"#).unwrap();
         std::fs::write(dir.join("models/m1/tokenizer.json"), "{}").unwrap();
         std::fs::create_dir_all(dir.join("models/not-a-model")).unwrap();
         let s = Settings::load(&dir.join("kerno.toml")).unwrap();
         assert_eq!(s.models_dir.as_deref(), Some(dir.join("models").as_path()));
         assert_eq!(s.default_model.as_deref(), Some("m1"));
+        assert_eq!(s.chat_model(), Some("m1"));
+        assert_eq!(s.hf_quant, Some(HfQuant::Int4));
+        assert_eq!(s.models.code.as_deref(), Some("m1"));
+        assert_eq!(s.models.keep_loaded, KeepLoaded::One);
         let list = scan(s.models_dir.as_deref());
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].kind, Kind::Builtin);

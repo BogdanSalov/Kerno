@@ -116,6 +116,8 @@ pub struct AgentReply {
     pub reminders: Vec<Task>,
     pub generated_tokens: usize,
     pub millis: u128,
+    /// Яка модель виконувала завдання.
+    pub model: Option<String>,
 }
 
 /// Мовна модель, яка робить один крок агента: повертає JSON-текст і кількість токенів.
@@ -468,6 +470,8 @@ pub struct HfLlm<'a> {
     pub vocab: &'a [Vec<u8>],
     pub sampling: Sampling,
     pub max_tokens: usize,
+    /// LoRA-адаптер користувача для цієї моделі (None — базова модель).
+    pub lora: Option<&'a crate::hf_lora::HfLora>,
 }
 
 impl Llm for HfLlm<'_> {
@@ -489,22 +493,15 @@ impl Llm for HfLlm<'_> {
             let head: String = m.1.chars().take(120).collect();
             m.1 = format!("{head} …[скорочено]");
         };
-        let lcp = self
-            .state
-            .tokens
-            .iter()
-            .zip(&ids)
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(ids.len() - 1);
-        self.state.truncate(lcp);
-        let (model, state) = (self.model, &mut *self.state);
-        let ids_tail = &ids[lcp..];
+        let (model, state, lora) = (self.model, &mut *self.state, self.lora);
+        let mut first = Some(model.prefill(state, &ids, lora).0);
         let stop_at = max_ctx;
         let (text, n) = generate_json(
             |t| match t {
-                None => model.feed(state, ids_tail),
-                Some(t) if state.pos() < stop_at => model.feed(state, &[t]),
+                None => first
+                    .take()
+                    .unwrap_or_else(|| vec![f32::NEG_INFINITY; model.cfg.vocab]),
+                Some(t) if state.pos() < stop_at => model.feed_lora(state, &[t], lora),
                 Some(_) => vec![f32::NEG_INFINITY; model.cfg.vocab],
             },
             self.vocab,

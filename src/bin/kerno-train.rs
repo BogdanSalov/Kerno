@@ -496,6 +496,7 @@ fn main() -> Result<()> {
                     .map(|t| t.trim().to_string())
                     .filter(|t| !t.is_empty())
                     .collect(),
+                layers: 0,
             };
             job.steps = steps;
             job.lr = lr;
