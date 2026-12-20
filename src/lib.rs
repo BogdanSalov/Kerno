@@ -28,6 +28,7 @@ pub mod moe;
 pub mod pipeline;
 pub mod quant;
 pub mod router;
+pub mod searxng;
 pub mod sessions;
 pub mod speculative;
 pub mod ssm;

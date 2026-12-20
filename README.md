@@ -36,6 +36,19 @@ cargo run --release -- --help           # усі параметри
 | `--web` та `--searxng-url`, `--web-*` | доступ до інтернету через SearXNG (див. нижче) |
 | `--agent-*` | агент з інструментами, зокрема `--agent-workspace` для роботи з кодом (див. «Агент») |
 
+## Готовий образ програми (cargo dist)
+
+```bash
+cargo dist                # release-збірка й тека target/dist/kerno-<версія>-linux-x86_64/ + .tar.gz
+cargo dist --portable     # без оптимізації під цей процесор (для інших комп'ютерів)
+cargo dist --out ~/kerno  # зібрати прямо у свою теку (kerno.toml, models/ і data/ там не перезаписуються)
+cargo xtask help          # усі параметри (--no-gui, --train, --no-archive)
+```
+
+У теці: `kerno`, `kerno-gui`, `kerno-tools`, `kerno.toml` (з `kerno.toml.example`, пошук увімкнено),
+`configs/`, порожні `models/` і `data/`, `start.sh` (сервер + вікно чату), `server.sh` (лише сервер) і
+README із запуском. Моделі не включаються: їх кладуть у `models/`, кожну в окрему підтеку.
+
 ## Десктоп-чат без браузера (kerno-gui)
 
 Окрема програма на egui/eframe (OpenGL, працює й на вбудованій графіці) у крейті `kerno-gui/`.
@@ -346,36 +359,30 @@ cargo run --release -- --hf-model models/falcon3-7b --agent-workspace ~/code/my-
 
 SearXNG — це локальний метапошук, який сам опитує Google, Bing, DuckDuckGo та інші. Ключі API не потрібні.
 
-**1. Підняти SearXNG у Docker.** Створіть `searxng/settings.yml`:
+**SearXNG запускається сам.** З `--web` (або `[web] enabled = true` у `kerno.toml`) сервер піднімає
+локальний SearXNG і зупиняє його на виході (Ctrl+C, SIGTERM; якщо сервер упаде, SearXNG теж завершиться):
 
-```yaml
-use_default_settings:
-  engines:
-    keep_only: [google, bing, duckduckgo, wikipedia]
-search:
-  formats: [html, json]      # json обов'язковий, інакше SearXNG відповідає 403
-server:
-  secret_key: "змініть-на-випадковий-рядок"   # наприклад: openssl rand -hex 32
-  limiter: false             # локальний доступ без обмеження частоти
-```
+1. якщо на `--searxng-url` уже працює SearXNG з JSON, використовується він;
+2. інакше при першому запуску SearXNG ставиться в Python venv у `data/searxng/` (git clone з GitHub і pip,
+   1–3 хвилини) і запускається як дочірній процес. Сервер і чат працюють одразу, а поки пошук готується,
+   у відповіді видно, що саме відбувається. Потрібні `python3` (3.10+) і `python3-venv`;
+3. якщо Python не підійшов, а є Docker, запускається контейнер `searxng/searxng` (режим `auto`).
 
-```bash
-docker run -d --name searxng --restart unless-stopped \
-  -p 127.0.0.1:8888:8080 -v "$PWD/searxng:/etc/searxng" searxng/searxng
-curl -s 'http://127.0.0.1:8888/search?q=rust&format=json' | head -c 300   # перевірка
-```
-
-Google іноді показує капчу при частих запитах; тоді результати приходять з інших рушіїв, а пошук не ламається.
-
-**2. Запустити Kerno з доступом до інтернету:**
+`data/searxng/settings.yml` генерується автоматично: рушії з `[web] engines` (за замовчуванням Google, Bing,
+DuckDuckGo, Вікіпедія), формат JSON, без лімітера; секретний ключ створюється один раз. Журнали:
+`data/searxng/install.log` і `data/searxng/searxng.log`. Перевстановити — видалити `data/searxng/venv`.
 
 ```bash
-cargo run --release -- --web --searxng-url http://127.0.0.1:8888
+cargo run --release -- --web                    # SearXNG підніметься сам на 127.0.0.1:8888
+cargo run --release -- --web --searxng docker   # лише Docker
+cargo run --release -- --web --searxng off --searxng-url http://192.168.1.5:8888   # свій SearXNG
 ```
 
 | Параметр | За замовчуванням | Що робить |
 |---|---|---|
 | `--searxng-url` | `http://127.0.0.1:8888` | адреса SearXNG (або `KERNO_SEARXNG_URL`) |
+| `--searxng` | `auto` | `auto` (venv, потім Docker), `venv`, `docker`, `off` (або `[web] searxng`) |
+| `--searxng-dir` | `./data/searxng` | venv, вихідний код, settings.yml і журнали SearXNG |
 | `--web-results` | 5 | скільки результатів пошуку брати |
 | `--web-pages` | 2 | скільки сторінок завантажувати повністю |
 | `--web-timeout` | 10 | тайм-аут, секунди |

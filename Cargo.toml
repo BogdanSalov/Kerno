@@ -6,7 +6,7 @@ default-run = "kerno"
 description = "Навчальний прототип гібридної моделі: SSM + увага + MoE + зовнішня пам'ять + speculative decoding, з HTTP-сервером і веб-чатом"
 
 [workspace]
-members = [".", "kerno-gui"]
+members = [".", "kerno-gui", "xtask"]
 
 [features]
 default = []
@@ -64,6 +64,7 @@ scraper = "0.29.0"
 url = "2.5.9"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 regex = "1.13.2"
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

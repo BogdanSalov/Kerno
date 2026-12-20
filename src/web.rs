@@ -88,7 +88,26 @@ const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct WebClient {
     cfg: WebConfig,
-    http: reqwest::blocking::Client,
+    // Option лише для того, щоб у Drop забрати клієнт і знищити його поза async-контекстом.
+    http: Option<reqwest::blocking::Client>,
+}
+
+/// Блокуючий клієнт reqwest має власний рантайм tokio і панікує, якщо його створити чи знищити
+/// всередині async-коду (наприклад, у main сервера). Тому в такому разі робимо це в окремому потоці.
+fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| s.spawn(f).join().expect("web client thread"))
+    } else {
+        f()
+    }
+}
+
+impl Drop for WebClient {
+    fn drop(&mut self) {
+        if let Some(c) = self.http.take() {
+            off_runtime(move || drop(c));
+        }
+    }
 }
 
 fn is_private(ip: IpAddr) -> bool {
@@ -177,12 +196,19 @@ pub fn find_urls(text: &str) -> Vec<String> {
 
 impl WebClient {
     pub fn new(cfg: WebConfig) -> Result<Self> {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(cfg.timeout)
-            .user_agent("Mozilla/5.0 (compatible; KernoBot/0.1)")
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .build()?;
-        Ok(WebClient { cfg, http })
+        let timeout = cfg.timeout;
+        let http = off_runtime(move || {
+            reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .user_agent("Mozilla/5.0 (compatible; KernoBot/0.1)")
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .build()
+        })?;
+        Ok(WebClient { cfg, http: Some(http) })
+    }
+
+    fn http(&self) -> &reqwest::blocking::Client {
+        self.http.as_ref().expect("web client")
     }
 
     pub fn config(&self) -> &WebConfig {
@@ -201,7 +227,13 @@ impl WebClient {
             url.query_pairs_mut()
                 .append_pair("engines", &self.cfg.engines);
         }
-        let resp = self.http.get(url).send().context("SearXNG недоступний")?;
+        let resp = match self.http().get(url).send() {
+            Ok(r) => r,
+            Err(e) => match crate::searxng::status() {
+                Some(st) => bail!("SearXNG недоступний: {st}"),
+                None => return Err(e).context("SearXNG недоступний"),
+            },
+        };
         if resp.status() == reqwest::StatusCode::FORBIDDEN {
             bail!("SearXNG відповів 403: увімкніть формат json у settings.yml (search.formats: [html, json])");
         }
@@ -238,7 +270,7 @@ impl WebClient {
     /// Завантажує сторінку й повертає (заголовок, текст).
     pub fn fetch(&self, raw: &str) -> Result<(String, String)> {
         let url = self.check_url(raw)?;
-        let resp = self.http.get(url).send()?.error_for_status()?;
+        let resp = self.http().get(url).send()?.error_for_status()?;
         let ctype = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
