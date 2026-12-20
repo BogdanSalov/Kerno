@@ -28,7 +28,6 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
-use std::path::PathBuf;
 
 use crate::hf::{HfModel, HfState, HfTokenizer, Sampling};
 use crate::tensor::Rng;
@@ -259,8 +258,8 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
     let mut s = format!(
         "You are Kerno, a helpful assistant that solves tasks step by step using tools.\n\
         Current date and time: {now}.\n\n\
-        On every turn reply with exactly ONE valid JSON object and nothing else \
-        (no markdown fences, no extra prose), in one of two forms:\n\
+        Begin each turn with exactly ONE valid JSON object, followed only by file blocks if declared. \
+        Use one of two JSON forms:\n\
         {{\"thought\": \"short reasoning\", \"tool\": \"tool_name\", \"args\": {{...}}}}\n\
         {{\"thought\": \"short reasoning\", \"answer\": \"final answer for the user\"}}\n\n\
         After a tool call you receive a message starting with \"Observation\" containing the result. \
@@ -295,6 +294,11 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
             - Example creating a file: \
             {\"thought\": \"Create module\", \"tool\": \"code_edit\", \"args\": {\"path\": \"pkg/greet.py\", \"old\": \"\", \"new\": \"def hello():\\n    return \\\"hi\\\"\\n\"}}\n",
         );
+    }
+
+    if has_code_edit || has_code_edit_batch || specs.iter().any(|t| t.name == "write_file") {
+        s.push_str(text_blocks::INSTRUCTIONS);
+        s.push_str(text_blocks::EXAMPLE);
     }
 
     if has_run && has_code_edit {
@@ -458,8 +462,21 @@ impl AgentRun {
             AgentStatus::Error => format!(
                 "Помилка агента: {}",
                 self.error.clone().unwrap_or_else(|| "невідома".into())
-            ),
+            ) + &self.completed_edits(),
             AgentStatus::Answered => String::new(),
+        }
+    }
+
+    fn completed_edits(&self) -> String {
+        let completed: Vec<_> = self.steps.iter()
+            .filter(|step| step.ok && matches!(step.tool.as_deref(), Some("code_edit" | "code_edit_batch")))
+            .filter_map(|step| step.observation.as_deref())
+            .filter(|obs| obs.starts_with("Записано "))
+            .collect();
+        if completed.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{}", completed.join("\n"))
         }
     }
 
@@ -583,8 +600,13 @@ impl AgentRun {
             if matches!(tool.as_str(), "code_edit" | "write_file" | "delete_file") {
                 if let Some(path) = args["path"].as_str() {
                     // Такі варіанти шляху мають однакове значення для файлових інструментів.
-                    let path = path.trim().trim_start_matches("./");
-                    let path: std::path::PathBuf = std::path::Path::new(path).components().collect();
+                    let path = std::path::Path::new(path.trim().trim_start_matches("./"));
+                    let path = if tool == "code_edit" {
+                        env.code.and_then(|code| code.relative_path(path.to_str()?).ok()).unwrap_or(path)
+                    } else {
+                        path
+                    };
+                    let path: std::path::PathBuf = path.components().collect();
                     args["path"] = Value::String(path.to_string_lossy().into_owned());
                 }
             }
@@ -595,16 +617,17 @@ impl AgentRun {
             } else {
                 step.args = Some(args.clone());
             }
-            let repeated = matches!(
+            let create = tool == "code_edit"
+                && args["old"].as_str().unwrap_or("").is_empty()
+                && args["new"].is_string();
+            let resolved = matches!(
                 tool.as_str(),
                 "code_edit" | "code_edit_batch" | "write_file" | "delete_file" | "task_add" | "task_delete" | "benchmark_run"
-            ) && self.steps.iter().any(|prior| {
+            ).then(|| self.steps.iter().rev().find(|prior| {
                 prior.tool.as_deref() == Some(tool.as_str())
                     && prior.file_args.as_ref().or(prior.args.as_ref()) == Some(&args)
-                    && (prior.ok || prior.observation.as_deref().is_some_and(|s| {
-                        s.starts_with("The user DENIED")
-                    }))
-            });
+                    && (prior.ok || prior.observation.as_deref().is_some_and(|s| s.starts_with("The user DENIED")))
+            })).flatten();
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Інструмент агента · {tool}")}));
             let res = if !self.profile.allows(&tool) {
                 Err(anyhow::anyhow!("This tool is unavailable for the selected agent profile: {tool}"))
@@ -612,10 +635,15 @@ impl AgentRun {
                 Err(anyhow::anyhow!(
                     "Project workspace is active. Use code_tree, code_read or code_edit with paths relative to the workspace."
                 ))
-            } else if repeated {
-                Err(anyhow::anyhow!(
-                    "This action was already resolved. Do not repeat it; continue with a different action or finish."
-                ))
+            } else if let Some(prior) = resolved {
+                // Recheck identical creates with confirmation disabled. A changed or removed
+                // file must not turn a replay of an already completed step into a new write.
+                match (create && prior.ok).then(|| run_tool(env, &tool, &args, false)) {
+                    Some(Ok(ToolOutcome::Done(obs))) => Ok(ToolOutcome::Done(obs)),
+                    _ => Err(anyhow::anyhow!(
+                        "This action was already resolved. Do not repeat it; continue with a different action or finish."
+                    )),
+                }
             } else if self.needs_confirmation() && matches!(tool.as_str(), "run" | "run_test") {
                 env.code.ok_or_else(|| anyhow::anyhow!("потрібен workspace"))
                     .and_then(|code| {
@@ -630,7 +658,15 @@ impl AgentRun {
             match res {
                 Ok(ToolOutcome::Done(obs)) => {
                     self.steps.last_mut().unwrap().ok = true;
-                    self.observe(&tool, obs);
+                    let already_observed = create && self.steps.iter().rev().skip(1).any(|step| {
+                        step.tool.as_deref() == Some("code_edit")
+                            && step.ok && step.observation.as_deref() == Some(obs.as_str())
+                    });
+                    self.observe(&tool, obs.clone());
+                    if already_observed {
+                        self.steps.last_mut().unwrap().answer = Some(obs + &self.completed_edits());
+                        return AgentStatus::Answered;
+                    }
                 }
                 Ok(ToolOutcome::Report(report)) => self.record_report(&tool, report),
                 Ok(ToolOutcome::NeedsConfirm(desc)) => {
@@ -974,9 +1010,9 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    struct Script(Vec<&'static str>);
+    struct Script<'a>(Vec<&'a str>);
 
-    impl Llm for Script {
+    impl Llm for Script<'_> {
         fn step(&mut self, _m: &[(String, String)]) -> Result<(String, usize)> {
             anyhow::ensure!(!self.0.is_empty(), "сценарій закінчився");
             Ok((self.0.remove(0).to_string(), 1))
@@ -1078,6 +1114,34 @@ mod tests {
         assert_eq!(run.steps.len(), 2);
         assert!(run.answer(AgentStatus::Error).contains("повторила"));
         assert_eq!(std::fs::read_to_string(dir.path().join("main.java")).unwrap(), "original");
+    }
+
+    #[test]
+    fn saved_file_survives_absolute_retry_and_missing_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(5)).unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let path = code.root.join("main.cs");
+        let source = r#"System.Console.WriteLine("Hello, World!");"#;
+        let create = serde_json::json!({"tool":"code_edit","args":{"path":"main.cs","old":"","new":source}}).to_string();
+        let retry = serde_json::json!({"tool":"code_edit","args":{"path":path,"old":"","new":source}}).to_string();
+        let broken = serde_json::json!({"tool":"code_edit","args":{"path":path,"old":source}}).to_string();
+        let mut model = Script(vec![&create, &retry, &broken, &broken]);
+        let mut run = AgentRun::new("cs".into(), "system".into(), "create main.cs");
+        let limits = Limits::default();
+
+        assert_eq!(run.drive(&mut model, &mut env, &limits), AgentStatus::NeedsConfirmation);
+        run.resolve_pending(&mut env, true).unwrap();
+        assert_eq!(run.steps[0].observation.as_deref(), Some("Записано main.cs"));
+        assert_eq!(run.drive(&mut model, &mut env, &limits), AgentStatus::Error);
+        assert!(run.pending_action().is_none());
+        assert!(run.steps[1].ok);
+        assert!(run.steps[1].observation.as_deref().unwrap().contains("Повторний запис пропущено"));
+        assert!(run.steps[2].observation.as_deref().unwrap().contains("рядка new"));
+        assert!(run.answer(AgentStatus::Error).contains("Записано main.cs"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
     }
 
     #[test]
@@ -1317,7 +1381,7 @@ mod tests {
         assert_eq!(run.drive(&mut llm, &mut env, &limits), AgentStatus::Answered);
         assert_eq!(std::fs::read_to_string(file).unwrap(), "target/\n");
         assert!(!env.sandbox.exists());
-        assert!(run.steps[2].observation.as_deref().unwrap().contains("already resolved"));
+        assert!(run.steps[2].observation.as_deref().unwrap().contains("Повторний запис пропущено"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

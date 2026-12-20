@@ -151,7 +151,7 @@ impl PreparedBatch {
                     if written.is_empty() { "немає".to_string() } else { written.join(", ") }
                 );
             }
-            written.push(edit.path.display().to_string());
+            written.push(edit.path.strip_prefix(&self.root)?.display().to_string());
         }
         Ok(format!("Записано {} файлів:\n{}", written.len(), written.join("\n")))
     }
@@ -232,14 +232,23 @@ impl CodeConfig {
         })
     }
 
+    pub(super) fn relative_path<'a>(&self, path: &'a str) -> Result<&'a Path> {
+        let path = Path::new(path.trim().trim_start_matches("./"));
+        if path.is_absolute() {
+            return path.strip_prefix(&self.root)
+                .with_context(|| format!("шлях має бути всередині workspace {}", self.root.display()));
+        }
+        Ok(path)
+    }
+
     /// Шлях усередині проєкту; `must_exist` — ще й перевіряє, що симлінки не ведуть назовні.
     pub fn path(&self, rel: &str, must_exist: bool) -> Result<PathBuf> {
-        let rel = rel.trim().trim_start_matches("./");
+        let path = self.relative_path(rel)?;
         let mut out = self.root.clone();
-        if rel.is_empty() || rel == "." {
+        if path.as_os_str().is_empty() || path == Path::new(".") {
             return Ok(out);
         }
-        for c in Path::new(rel).components() {
+        for c in path.components() {
             match c {
                 Component::Normal(s) => {
                     let s = s.to_str().context("шлях має бути UTF-8")?;
@@ -792,6 +801,10 @@ mod tests {
         }
         assert!(c.path("src/lib.rs", true).is_ok());
         assert!(c.path("src/new.rs", false).is_ok());
+        let within = c.root.join("src/new.rs");
+        assert_eq!(c.path(within.to_str().unwrap(), false).unwrap(), within);
+        let escape = c.root.join("../other/new.rs");
+        assert!(c.path(escape.to_str().unwrap(), false).is_err());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/etc", d.join("src/etc")).unwrap();

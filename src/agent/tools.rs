@@ -750,11 +750,22 @@ pub fn run_tool(
                 }
                 "code_edit" => {
                     let rel = s_arg(args, "path")?;
+                    let path = c.path(rel, false)?;
+                    anyhow::ensure!(path != c.root, "path має вказувати на файл у workspace");
+                    let rel = path.strip_prefix(&c.root)?.to_str().context("некоректний шлях UTF-8")?;
                     let old = args.get("old").and_then(Value::as_str).unwrap_or("");
                     let new = args
                         .get("new")
                         .and_then(Value::as_str)
-                        .context("потрібен аргумент \"new\" із новим текстом. old — наявний фрагмент із code_read; new — його заміна")?;
+                        .with_context(|| format!(
+                            "code_edit path={rel} потребує рядка new із текстом заміни. Для створення задайте old=\"\" і повний вміст у new. Для зміни прочитайте {rel} через code_read. Якщо файл уже записано і більше змін не потрібно, дайте фінальну відповідь."
+                        ))?;
+                    if old.is_empty()
+                        && path.metadata().is_ok_and(|m| m.is_file() && m.len() == new.len() as u64)
+                        && std::fs::read_to_string(&path).is_ok_and(|text| text == new)
+                    {
+                        return done(format!("Файл {rel} уже містить цей текст. Повторний запис пропущено."));
+                    }
                     let (p, body, diff) = c.prepare_edit(rel, old, new)?;
                     if !confirmed {
                         return Ok(ToolOutcome::NeedsConfirm(format!("{}\n{}", p.display(), clip(&diff, 1500))));
@@ -764,7 +775,7 @@ pub fn run_tool(
                     }
                     std::fs::write(&p, body)?;
                     Ok(ToolOutcome::Report(super::code::CommandResult {
-                        summary: format!("Записано {}", p.display()),
+                        summary: format!("Записано {rel}"),
                         log: diff,
                         ok: true,
                     }))
