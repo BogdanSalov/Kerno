@@ -102,9 +102,12 @@ struct Args {
     /// Точність ваг основної моделі: f64, f32, bf16, f16, int8, int4 (при int4 увага й роутер лишаються int8)
     #[arg(long, value_enum, default_value_t = Quant::Int8)]
     quant: Quant,
-    /// Потоків для обчислень (за замовчуванням — усі ядра)
-    #[arg(long)]
+    /// Потоків для обчислень (за замовчуванням — по одному на фізичне ядро, без SMT)
+    #[arg(long, env = "KERNO_THREADS")]
     threads: Option<usize>,
+    /// Не прив'язувати потоки до ядер (за замовчуванням кожен потік працює на своєму ядрі)
+    #[arg(long, env = "KERNO_NO_PIN")]
+    no_pin: bool,
     /// Draft-модель для speculative decoding
     #[arg(long, value_enum, default_value_t = DraftKind::Int4)]
     draft: DraftKind,
@@ -178,6 +181,11 @@ struct Args {
     /// Модель для коду (ім'я з models_dir або тека HF), замість [models] code з kerno.toml
     #[arg(long)]
     code_model: Option<String>,
+    /// Draft-модель для speculative decoding розмовної HF-моделі: ім'я з models_dir або тека.
+    /// Мала модель з тим самим токенізатором (Falcon3-1B для Falcon3-7B, Qwen2.5-0.5B для
+    /// Qwen2.5-7B). Інакше — [models] drafts з kerno.toml або підтека draft/ теки моделі
+    #[arg(long, env = "KERNO_HF_DRAFT")]
+    hf_draft: Option<String>,
     /// Як трактувати weight_scale упакованих тернарних ваг (auto — за config.json з перевіркою)
     #[arg(long, value_enum, default_value = "auto")]
     hf_scale: kerno::hf::ScaleMode,
@@ -751,11 +759,18 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
 
-    if let Some(n) = args.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .build_global()?;
-    }
+    let ts = kerno::cpu::init_threads(args.threads, !args.no_pin)?;
+    tracing::info!(
+        "потоків: {} ({} фізичних ядер, {} логічних CPU){}",
+        ts.threads,
+        ts.physical_cores,
+        ts.logical_cpus,
+        if ts.pinned {
+            ", прив'язані до ядер"
+        } else {
+            ""
+        }
+    );
     let model_config = match (&args.config, &args.preset) {
         (Some(p), _) => Some(serde_json::from_str::<kerno::model::Config>(
             &std::fs::read_to_string(p)?,
@@ -834,8 +849,32 @@ async fn main() -> anyhow::Result<()> {
         max_new: args.hf_max_new,
         max_ctx: args.ctx,
         kv: args.kv_cache,
+        draft: None,
     };
-    let hf = hf_dir.map(|dir| kerno::pipeline::HfOptions { dir, ..hf_template.clone() });
+    let hf_draft = match &args.hf_draft {
+        Some(d) => Some(kerno::models::hf_dir(settings.models_dir.as_deref(), d)?),
+        None => None,
+    };
+    let hf = hf_dir.map(|dir| kerno::pipeline::HfOptions {
+        dir,
+        draft: hf_draft,
+        ..hf_template.clone()
+    });
+    {
+        let mut map = std::collections::HashMap::new();
+        for (model, draft) in &settings.models.drafts {
+            match (
+                kerno::models::hf_dir(settings.models_dir.as_deref(), model),
+                kerno::models::hf_dir(settings.models_dir.as_deref(), draft),
+            ) {
+                (Ok(m), Ok(d)) => {
+                    map.insert(m, d);
+                }
+                (Err(e), _) | (_, Err(e)) => tracing::warn!("[models] drafts: {e:#}"),
+            }
+        }
+        kerno::pool::set_drafts(map);
+    }
     // Модель для коду: --code-model (ім'я з models_dir або тека) або [models] code з kerno.toml.
     let code = match args.code_model.clone().or_else(|| settings.models.code.clone()) {
         Some(c) if std::path::Path::new(&c).join("config.json").is_file() => {

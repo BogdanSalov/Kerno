@@ -1,0 +1,95 @@
+//! Speculative decoding HF-моделей: з будь-якою draft-моделлю жадібна відповідь така сама,
+//! як без неї; з тією самою моделлю як draft приймаються всі токени.
+
+use std::path::Path;
+
+use kerno::hf::{HfModel, Sampling, ScaleMode};
+use kerno::hf_spec::{generate, Draft, GenParams, Target};
+use kerno::tensor::Rng;
+
+fn load(kind: &str) -> HfModel {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(kind);
+    HfModel::load(&dir, ScaleMode::Auto).unwrap()
+}
+
+fn run(
+    target: &HfModel,
+    draft: Option<&HfModel>,
+    sampling: &Sampling,
+    seed: u64,
+) -> (Vec<u32>, kerno::hf_spec::SpecStats) {
+    let prompt: Vec<u32> = (0..20).map(|i| (i * 7 % 90 + 3) as u32).collect();
+    let mut st = target.new_state();
+    let (logits, _) = target.prefill(&mut st, &prompt, None);
+    let mut ds = draft.map(|d| d.new_state());
+    let p = GenParams {
+        sampling,
+        stop: &[],
+        max_new: 40,
+        max_ctx: 128,
+        k: 4,
+        adaptive: false,
+    };
+    let mut rng = Rng::new(seed);
+    let r = generate(
+        Target {
+            model: target,
+            state: &mut st,
+            lora: None,
+        },
+        draft
+            .zip(ds.as_mut())
+            .map(|(model, state)| Draft { model, state }),
+        logits,
+        &p,
+        &mut rng,
+    );
+    // Стан містить промпт і всю відповідь, крім, можливо, останнього токена.
+    assert!(
+        st.pos() >= prompt.len() + r.0.len() - 1,
+        "{} {}",
+        st.pos(),
+        r.0.len()
+    );
+    assert_eq!(&st.tokens[prompt.len()..], &r.0[..st.pos() - prompt.len()]);
+    r
+}
+
+#[test]
+fn greedy_output_is_identical_with_any_draft() {
+    let target = load("hf-llama");
+    let greedy = Sampling {
+        temperature: 0.0,
+        repetition_penalty: 1.1,
+        ..Default::default()
+    };
+    let (plain, _) = run(&target, None, &greedy, 1);
+    assert_eq!(plain.len(), 40);
+    // Та сама модель як draft: усе приймається, проходів великої моделі в рази менше.
+    let same = load("hf-llama");
+    let (a, s) = run(&target, Some(&same), &greedy, 1);
+    assert_eq!(a, plain);
+    eprintln!("та сама модель: {s:?}");
+    assert!(s.acceptance() > 0.95, "{s:?}");
+    assert!(s.passes * 3 < plain.len(), "{s:?}");
+    // Інша модель (інші ваги, той самий словник): відповідь та сама, приймається менше.
+    let other = load("hf-falcon");
+    let (b, s) = run(&target, Some(&other), &greedy, 1);
+    eprintln!("інша модель: {s:?}");
+    assert_eq!(b, plain);
+}
+
+#[test]
+fn sampling_with_draft_produces_valid_tokens() {
+    let target = load("hf-llama");
+    let same = load("hf-llama");
+    let s = Sampling::default();
+    let (a, st) = run(&target, Some(&same), &s, 7);
+    assert_eq!(a.len(), 40);
+    assert!(a.iter().all(|&t| (t as usize) < target.cfg.vocab));
+    // Draft і велика модель — та сама модель, але токени семплюються, тож частина чернеток
+    // відкидається; прийнятих має бути помітно більше за нуль.
+    assert!(st.accepted > 0, "{st:?}");
+}

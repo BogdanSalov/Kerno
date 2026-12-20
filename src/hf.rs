@@ -43,7 +43,9 @@ use crate::tensor::Rng;
 #[serde(rename_all = "lowercase")]
 pub enum HfQuant {
     /// int4 для моделей від 3B параметрів, int8 від 1B, менші лишаються як у файлі.
-    /// Тернарні моделі (BitNet, Falcon3-1.58bit) не змінюються.
+    /// У тернарних моделях (BitNet, Falcon3-1.58bit) у int8 переводиться лише `lm_head`
+    /// (і спільні з ним ембедінги): у bf16 він читається на кожен токен і важить більше
+    /// за всі тернарні шари разом (656 МБ проти ~520 МБ у BitNet 2B).
     #[default]
     Auto,
     /// Як у файлі (bf16/f16/f32 прямо з mmap).
@@ -61,7 +63,7 @@ impl HfQuant {
             HfQuant::None => None,
             HfQuant::Int8 => Some(Precision::Int8),
             HfQuant::Int4 => Some(Precision::Int4),
-            HfQuant::Auto if bitnet => None,
+            HfQuant::Auto if bitnet => Some(Precision::Int8),
             HfQuant::Auto if params >= 3_000_000_000 => Some(Precision::Int4),
             HfQuant::Auto if params >= 1_000_000_000 => Some(Precision::Int8),
             HfQuant::Auto => None,
@@ -430,9 +432,16 @@ impl HfConfig {
     pub fn estimate_bytes(&self, quant: HfQuant) -> u64 {
         let p = self.param_count() as f64;
         let bpw = if self.bitnet {
-            // Тернарні шари (~0.25 байта) + ембедінги bf16.
-            let emb = (self.vocab * self.hidden) as f64 * 2.0 * if self.tie_embeddings { 1.0 } else { 2.0 };
-            return ((p - emb / 2.0) * 0.26 + emb) as u64;
+            // Тернарні шари (~0.25 байта) + lm_head (int8 за замовчуванням) і ембедінги (bf16, mmap).
+            let n = (self.vocab * self.hidden) as f64;
+            let head = match quant.resolve(self.param_count(), true) {
+                Some(Precision::Int4) => n * 0.5625,
+                Some(Precision::Int8) => n * 1.03,
+                _ => n * 2.0,
+            };
+            let emb = if self.tie_embeddings { 0.0 } else { n * 2.0 };
+            return ((p - n * if self.tie_embeddings { 1.0 } else { 2.0 }) * 0.26 + head + emb)
+                as u64;
         } else {
             match quant.resolve(self.param_count(), false) {
                 Some(Precision::Int4) => 0.5625,
@@ -641,6 +650,20 @@ impl HfLinear {
         ys
     }
 
+    /// Кілька шарів з тим самим входом (q/k/v, gate/up): тернарні BitLinear рахуються за один
+    /// паралельний прохід з одним квантуванням входу, решта — по одному.
+    pub(crate) fn forward_many(lins: &[&HfLinear], xs: &[Vec<f32>]) -> Vec<Vec<Vec<f32>>> {
+        let fused = lins
+            .iter()
+            .all(|l| l.act_quant && l.pre_norm.is_none() && l.bias.is_none());
+        if !fused || lins.len() < 2 {
+            return lins.iter().map(|l| l.forward(xs)).collect();
+        }
+        let q: Vec<(Vec<i8>, f32)> = xs.iter().map(|x| quantize_act_i8(x)).collect();
+        let ls: Vec<&Linear> = lins.iter().map(|l| &l.lin).collect();
+        Linear::forward_many_i8(&ls, &q)
+    }
+
     /// dx = ∂y/∂x · dy (ваги заморожені; квантизація активацій — straight-through).
     pub(crate) fn backward_input(&self, xs: &[Vec<f32>], dys: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let dn = self.lin.backward_input(dys);
@@ -718,6 +741,8 @@ pub struct HfModel {
     pub quant: Option<Precision>,
     /// Точність KV-кешу для нових станів.
     pub kv_precision: KvPrecision,
+    /// Спільні префікси промптів між чатами.
+    pub prefix_cache: PrefixCache,
 }
 
 /// Точність, у якій зберігається KV-кеш HF-моделі.
@@ -811,6 +836,24 @@ impl KvStore {
         }
     }
 
+    /// Копія перших `n` позицій (лише потрібні байти, без запасу буфера).
+    pub fn prefix(&self, n: usize) -> KvStore {
+        let keep = n * self.row;
+        let buf = match &self.buf {
+            KvBuf::F32(v) => KvBuf::F32(v[..keep].to_vec()),
+            KvBuf::F16(v) => KvBuf::F16(v[..keep].to_vec()),
+            KvBuf::Int8 { q, s } => KvBuf::Int8 {
+                q: q[..keep].to_vec(),
+                s: s[..n * (self.row / self.blk)].to_vec(),
+            },
+        };
+        KvStore {
+            buf,
+            row: self.row,
+            blk: self.blk,
+        }
+    }
+
     /// Кількість позицій.
     pub fn len(&self) -> usize {
         let n = match &self.buf {
@@ -889,6 +932,98 @@ impl KvStore {
     }
 }
 
+/// Кеш спільних префіксів промпту між чатами (системний промпт, опис інструментів агента).
+///
+/// Кожен новий чат починається з того самого системного промпту, і без кешу він щоразу
+/// проходить через модель заново (для агента з описом інструментів це сотні токенів).
+/// Кеш сам знаходить спільний початок: коли два чати починаються з порожнього стану, їхній
+/// найдовший спільний префікс токенів зберігається як готовий KV-стан, і наступні нові чати
+/// копіюють його замість prefill. Лише для базової моделі (з LoRA K/V інші).
+#[derive(Default)]
+pub struct PrefixCache {
+    inner: std::sync::Mutex<PrefixInner>,
+}
+
+#[derive(Default)]
+struct PrefixInner {
+    /// Токени останнього промпту, що починався з порожнього стану.
+    last: Vec<u32>,
+    /// Збережені префікси, найсвіжіші в кінці.
+    states: Vec<HfState>,
+    hits: usize,
+}
+
+impl PrefixCache {
+    /// Найкоротший префікс, який варто зберігати.
+    pub const MIN_TOKENS: usize = 16;
+    /// Найдовший префікс (KV-кеш займає пам'ять: ~40 КБ на токен для BitNet 2B в int8).
+    pub const MAX_TOKENS: usize = 2048;
+    const SLOTS: usize = 3;
+
+    fn lookup(&self, ids: &[u32]) -> Option<HfState> {
+        let mut g = self.inner.lock().ok()?;
+        let (i, n) = g
+            .states
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, common_prefix(&s.tokens, ids)))
+            .max_by_key(|x| x.1)?;
+        // Префікс має бути збережений цілком: інакше це випадковий збіг початку шаблону.
+        if n < Self::MIN_TOKENS || n < g.states[i].pos() {
+            return None;
+        }
+        g.hits += 1;
+        let st = g.states.remove(i);
+        let out = st.clone();
+        g.states.push(st);
+        Some(out)
+    }
+
+    fn learn(&self, st: &HfState, ids: &[u32]) {
+        let Ok(mut g) = self.inner.lock() else { return };
+        let n = common_prefix(&g.last, ids)
+            .min(st.pos())
+            .min(Self::MAX_TOKENS);
+        g.last = ids.to_vec();
+        if n < Self::MIN_TOKENS
+            || g.states
+                .iter()
+                .any(|s| s.pos() >= n && common_prefix(&s.tokens, ids) >= n)
+        {
+            return;
+        }
+        // Довший префікс того самого початку замінює коротший.
+        g.states.retain(|s| common_prefix(&s.tokens, ids) < s.pos());
+        if g.states.len() >= Self::SLOTS {
+            g.states.remove(0);
+        }
+        g.states.push(st.prefix(n));
+    }
+
+    /// Скільки разів префікс узято з кешу.
+    pub fn hits(&self) -> usize {
+        self.inner.lock().map(|g| g.hits).unwrap_or(0)
+    }
+
+    /// Пам'ять збережених префіксів.
+    pub fn bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.states.iter().map(|s| s.bytes()).sum())
+            .unwrap_or(0)
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            *g = PrefixInner::default();
+        }
+    }
+}
+
+fn common_prefix(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
 /// Кеш K/V і токени, вже подані в модель.
 #[derive(Clone)]
 pub struct HfState {
@@ -908,6 +1043,16 @@ impl HfState {
             c.truncate(n);
         }
     }
+    /// Копія перших `n` токенів стану.
+    pub fn prefix(&self, n: usize) -> HfState {
+        let n = n.min(self.pos());
+        HfState {
+            tokens: self.tokens[..n].to_vec(),
+            k: self.k.iter().map(|c| c.prefix(n)).collect(),
+            v: self.v.iter().map(|c| c.prefix(n)).collect(),
+        }
+    }
+
     /// Пам'ять KV-кешу в байтах.
     pub fn bytes(&self) -> usize {
         self.k.iter().chain(&self.v).map(|c| c.bytes()).sum::<usize>() + self.tokens.len() * 4
@@ -916,6 +1061,112 @@ impl HfState {
     pub fn reserved_bytes(&self) -> usize {
         self.k.iter().chain(&self.v).map(|c| c.reserved_bytes()).sum()
     }
+}
+
+/// Позицій кешу на одну задачу уваги.
+const ATT_BLOCK: usize = 128;
+
+/// Частковий результат уваги групи голів (GQA) по шматку позицій: максимум і сума
+/// експонент для кожної голови та ненормований зважений вектор V.
+struct AttnPart {
+    m: Vec<f32>,
+    l: Vec<f32>,
+    acc: Vec<f32>,
+}
+
+impl AttnPart {
+    fn merge(self, o: AttnPart) -> AttnPart {
+        let hd = self.acc.len() / self.m.len();
+        let mut r = self;
+        for g in 0..r.m.len() {
+            let m = r.m[g].max(o.m[g]);
+            let (a, b) = ((r.m[g] - m).exp(), (o.m[g] - m).exp());
+            r.l[g] = r.l[g] * a + o.l[g] * b;
+            for (x, y) in r.acc[g * hd..(g + 1) * hd]
+                .iter_mut()
+                .zip(&o.acc[g * hd..(g + 1) * hd])
+            {
+                *x = *x * a + y * b;
+            }
+            r.m[g] = m;
+        }
+        r
+    }
+
+    fn finish(mut self, hd: usize) -> Vec<f32> {
+        for (g, l) in self.l.iter().enumerate() {
+            let inv = 1.0 / l;
+            self.acc[g * hd..(g + 1) * hd]
+                .iter_mut()
+                .for_each(|v| *v *= inv);
+        }
+        self.acc
+    }
+}
+
+/// Скалярний добуток з 8 незалежними суматорами (компілятор векторизує його в AVX).
+#[inline(always)]
+fn dot8(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f32>() + ra.iter().zip(rb).map(|(x, y)| x * y).sum::<f32>()
+}
+
+/// Увага голів однієї групи `qs` (group · hd) на позиції `js` кешу.
+#[allow(clippy::too_many_arguments)]
+fn attend_span(
+    qs: &[f32],
+    kc: &KvStore,
+    vc: &KvStore,
+    off: usize,
+    hd: usize,
+    js: std::ops::Range<usize>,
+    scale: f32,
+    softcap: Option<f32>,
+) -> AttnPart {
+    let group = qs.len() / hd;
+    let len = js.len();
+    let mut row = vec![0f32; hd];
+    let mut sc = vec![0f32; group * len];
+    for (jj, j) in js.clone().enumerate() {
+        kc.read(j, off, &mut row);
+        for g in 0..group {
+            let s = dot8(&qs[g * hd..(g + 1) * hd], &row) * scale;
+            sc[g * len + jj] = match softcap {
+                Some(cap) => cap * (s / cap).tanh(),
+                None => s,
+            };
+        }
+    }
+    let mut m = vec![0f32; group];
+    let mut l = vec![0f32; group];
+    for (g, s) in sc.chunks_mut(len).enumerate() {
+        let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0;
+        for x in s.iter_mut() {
+            *x = (*x - mx).exp();
+            sum += *x;
+        }
+        m[g] = mx;
+        l[g] = sum;
+    }
+    let mut acc = vec![0f32; group * hd];
+    for (jj, j) in js.enumerate() {
+        vc.read(j, off, &mut row);
+        for g in 0..group {
+            let w = sc[g * len + jj];
+            for (o, vv) in acc[g * hd..(g + 1) * hd].iter_mut().zip(&row) {
+                *o += w * vv;
+            }
+        }
+    }
+    AttnPart { m, l, acc }
 }
 
 pub(crate) fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
@@ -1166,6 +1417,7 @@ impl HfModel {
             scale_mode: resolved,
             quant,
             kv_precision: KvPrecision::default(),
+            prefix_cache: PrefixCache::default(),
             cfg,
         })
     }
@@ -1252,6 +1504,35 @@ impl HfModel {
         }
     }
 
+    /// Подає весь промпт `ids` у стан: спільний із уже поданими токенами початок береться
+    /// з кешу стану (або з [`PrefixCache`] для нового чату), решта — prefill. Повертає логіти
+    /// після останнього токена і скільки токенів узято з кешу.
+    pub fn prefill(
+        &self,
+        st: &mut HfState,
+        ids: &[u32],
+        lora: Option<&HfLora>,
+    ) -> (Vec<f32>, usize) {
+        assert!(!ids.is_empty());
+        let mut lcp = common_prefix(&st.tokens, ids).min(ids.len() - 1);
+        let fresh = lcp == 0;
+        if lora.is_none() && lcp < PrefixCache::MIN_TOKENS {
+            if let Some(c) = self.prefix_cache.lookup(ids) {
+                let n = c.pos().min(ids.len() - 1);
+                if n > lcp {
+                    *st = c;
+                    lcp = n;
+                }
+            }
+        }
+        st.truncate(lcp);
+        let logits = self.feed_lora(st, &ids[lcp..], lora);
+        if lora.is_none() && fresh {
+            self.prefix_cache.learn(st, ids);
+        }
+        (logits, lcp)
+    }
+
     /// Подає токени в модель (prefill шматками) і повертає логіти після останнього.
     pub fn feed(&self, st: &mut HfState, tokens: &[u32]) -> Vec<f32> {
         self.feed_lora(st, tokens, None)
@@ -1261,12 +1542,32 @@ impl HfModel {
     pub fn feed_lora(&self, st: &mut HfState, tokens: &[u32], lora: Option<&HfLora>) -> Vec<f32> {
         let mut logits = vec![];
         for chunk in tokens.chunks(32) {
-            logits = self.forward_chunk(st, chunk, lora);
+            logits = self.forward_chunk(st, chunk, lora, false).pop().unwrap();
         }
         logits
     }
 
-    fn forward_chunk(&self, st: &mut HfState, tokens: &[u32], lora: Option<&HfLora>) -> Vec<f32> {
+    /// Як [`HfModel::feed_lora`], але логіти після кожного з токенів (перевірка чернетки
+    /// в speculative decoding: ваги читаються один раз на всі токени).
+    pub fn feed_all(
+        &self,
+        st: &mut HfState,
+        tokens: &[u32],
+        lora: Option<&HfLora>,
+    ) -> Vec<Vec<f32>> {
+        tokens
+            .chunks(32)
+            .flat_map(|c| self.forward_chunk(st, c, lora, true))
+            .collect()
+    }
+
+    fn forward_chunk(
+        &self,
+        st: &mut HfState,
+        tokens: &[u32],
+        lora: Option<&HfLora>,
+        all: bool,
+    ) -> Vec<Vec<f32>> {
         let c = &self.cfg;
         let (hd, nh, nkv) = (c.head_dim, c.heads, c.kv_heads);
         let group = nh / nkv;
@@ -1276,9 +1577,12 @@ impl HfModel {
         let scale = c.query_scale;
         for (li, l) in self.layers.iter().enumerate() {
             let hs: Vec<Vec<f32>> = xs.iter().map(|x| rms_norm(x, &l.in_norm, c.eps)).collect();
-            let mut q = l.q.forward(&hs);
-            let mut k = l.k.forward(&hs);
-            let mut v = l.v.forward(&hs);
+            let mut qkv = HfLinear::forward_many(&[&l.q, &l.k, &l.v], &hs).into_iter();
+            let (mut q, mut k, mut v) = (
+                qkv.next().unwrap(),
+                qkv.next().unwrap(),
+                qkv.next().unwrap(),
+            );
             if let Some(lo) = lora {
                 lo.apply(li, LoraProj::Q, &hs, &mut q);
                 lo.apply(li, LoraProj::V, &hs, &mut v);
@@ -1307,52 +1611,38 @@ impl HfModel {
             let softcap = c.attn_softcap;
             // Увага: кожна пара (токен, голова K/V) незалежна → паралельно. Голови запитів
             // однієї групи (GQA) читають рядок кешу один раз (f16/int8 → f32).
-            let groups: Vec<Vec<f32>> = (0..t_n * nkv)
-                .into_par_iter()
-                .with_min_len(2)
-                .map(|idx| {
-                    let (t, kvh) = (idx / nkv, idx % nkv);
+            // Довгий контекст ділиться на шматки по ATT_BLOCK позицій (як flash-decoding):
+            // кожен шматок рахується окремо, потім часткові softmax зводяться разом. Так навіть
+            // для одного токена генерації роботи вистачає всім ядрам.
+            let spans: Vec<(usize, usize, usize)> = (0..t_n * nkv)
+                .flat_map(|idx| {
+                    let t = idx / nkv;
                     let n = start + t + 1; // каузальна маска
                     let j0 = window.map_or(0, |w| n.saturating_sub(w));
-                    let len = n - j0;
-                    let qs = &q[t][kvh * group * hd..(kvh + 1) * group * hd];
-                    let mut row = vec![0f32; hd];
-                    let mut sc = vec![0f32; group * len];
-                    for j in j0..n {
-                        kc.read(j, kvh * hd, &mut row);
-                        for g in 0..group {
-                            let qh = &qs[g * hd..(g + 1) * hd];
-                            let s = qh.iter().zip(&row).map(|(a, b)| a * b).sum::<f32>() * scale;
-                            sc[g * len + j - j0] = match softcap {
-                                Some(cap) => cap * (s / cap).tanh(),
-                                None => s,
-                            };
-                        }
-                    }
-                    for s in sc.chunks_mut(len) {
-                        let m = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        let mut sum = 0.0;
-                        for x in s.iter_mut() {
-                            *x = (*x - m).exp();
-                            sum += *x;
-                        }
-                        for x in s.iter_mut() {
-                            *x /= sum;
-                        }
-                    }
-                    let mut out = vec![0f32; group * hd];
-                    for j in j0..n {
-                        vc.read(j, kvh * hd, &mut row);
-                        for g in 0..group {
-                            let w = sc[g * len + j - j0];
-                            for (o, vv) in out[g * hd..(g + 1) * hd].iter_mut().zip(&row) {
-                                *o += w * vv;
-                            }
-                        }
-                    }
-                    out
+                    (j0..n)
+                        .step_by(ATT_BLOCK)
+                        .map(move |b| (idx, b, (b + ATT_BLOCK).min(n)))
                 })
                 .collect();
+            let parts: Vec<(usize, AttnPart)> = spans
+                .into_par_iter()
+                .map(|(idx, b, e)| {
+                    let (t, kvh) = (idx / nkv, idx % nkv);
+                    let qs = &q[t][kvh * group * hd..(kvh + 1) * group * hd];
+                    (
+                        idx,
+                        attend_span(qs, kc, vc, kvh * hd, hd, b..e, scale, softcap),
+                    )
+                })
+                .collect();
+            let mut groups: Vec<Option<AttnPart>> = (0..t_n * nkv).map(|_| None).collect();
+            for (idx, p) in parts {
+                groups[idx] = Some(match groups[idx].take() {
+                    None => p,
+                    Some(a) => a.merge(p),
+                });
+            }
+            let groups: Vec<Vec<f32>> = groups.into_iter().map(|p| p.unwrap().finish(hd)).collect();
             // Голови запитів ідуть підряд: голова h належить групі h / group.
             let heads: Vec<Vec<f32>> = groups.chunks(nkv).map(|g| g.concat()).collect();
             let mut att: Vec<Vec<f32>> = heads;
@@ -1372,8 +1662,8 @@ impl HfModel {
                 .iter()
                 .map(|x| rms_norm(x, &l.ffn_in_norm, c.eps))
                 .collect();
-            let g = l.gate.forward(&hs);
-            let u = l.up.forward(&hs);
+            let mut gu = HfLinear::forward_many(&[&l.gate, &l.up], &hs).into_iter();
+            let (g, u) = (gu.next().unwrap(), gu.next().unwrap());
             let mut mid: Vec<Vec<f32>> = g
                 .iter()
                 .zip(&u)
@@ -1393,8 +1683,12 @@ impl HfModel {
             }
         }
         st.tokens.extend_from_slice(tokens);
-        let last = rms_norm(xs.last().unwrap(), &self.norm, c.eps);
-        self.head(&[last]).pop().unwrap()
+        let outs: Vec<Vec<f32>> = if all {
+            xs.iter().map(|x| rms_norm(x, &self.norm, c.eps)).collect()
+        } else {
+            vec![rms_norm(xs.last().unwrap(), &self.norm, c.eps)]
+        };
+        self.head(&outs)
     }
 
     /// Логіти для кожної позиції (лише для тестів і перевірки паритету).
@@ -1402,7 +1696,11 @@ impl HfModel {
         let mut st = self.new_state();
         tokens
             .iter()
-            .map(|&t| self.forward_chunk(&mut st, &[t], None))
+            .map(|&t| {
+                self.forward_chunk(&mut st, &[t], None, false)
+                    .pop()
+                    .unwrap()
+            })
             .collect()
     }
 }

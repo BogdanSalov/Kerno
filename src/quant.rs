@@ -320,53 +320,169 @@ fn has_avx2() -> bool {
     false
 }
 
-/// Тернарний рядок × int8-активації на AVX2: коди розпаковуються зсувом і маскою,
-/// `vpmaddubsw` множить біт «+1» і біт «−1» на активації (u8 × i8 → i16) — фактично це
-/// додавання й віднімання, лише 32 ваги за інструкцію. ~25× швидше за скалярне ядро.
+/// Таблиця для `vpshufb`: 2-бітовий код → вага + 1 (00 → 1, 01 → 2, 10 → 0).
+#[cfg(target_arch = "x86_64")]
+const TERN_LUT: [i8; 32] = [
+    1, 2, 0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2, 0, 1,
+];
+
+/// Коди розпаковуються одним `vpshufb` за таблицею (код → вага + 1 ∈ {0, 1, 2}), тож на
+/// кожні 32 ваги вистачає одного `vpmaddubsw`, а Σ(w + 1)·x − Σx = Σw·x (як I2_S у bitnet.cpp).
+///
+/// Σ(w + 1)·x для R рядків (одне спільне джерело активацій) і T входів одразу:
+/// рядок розпаковується один раз на всі входи, активації читаються один раз на всі рядки.
+/// Повертає i32 на кожну пару (рядок, вхід). Лише повні шматки по 128 ваг.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn dot_ternary_i8_avx2(q: &[u8], xp: &[i8], x: &[i8]) -> i32 {
+unsafe fn tern_block<const R: usize, const T: usize>(
+    rows: [&[u8]; R],
+    xps: [&[i8]; T],
+    chunks: usize,
+) -> [[i32; T]; R] {
     use std::arch::x86_64::*;
+    let lut = unsafe { _mm256_loadu_si256(TERN_LUT.as_ptr() as *const __m256i) };
+    let m3 = _mm256_set1_epi8(3);
     let ones = _mm256_set1_epi16(1);
-    let m1 = _mm256_set1_epi8(1);
-    let mut acc = _mm256_setzero_si256();
-    let chunks = xp.len() / 128;
+    let mut acc = [[_mm256_setzero_si256(); T]; R];
     let mut c = 0;
     while c < chunks {
-        // i16-лінійки: за 8 пар блоків максимум 8·4·254 < 32767, далі скидаємо в i32.
+        // i16: за шматок ≤ 4·2·2·128 = 2048 на лінійку, 8 шматків < 32767.
         let end = (c + 8).min(chunks);
-        let mut a16 = _mm256_setzero_si256();
+        let mut a16 = [[_mm256_setzero_si256(); T]; R];
         while c < end {
-            // SAFETY: c·32 + 32 ≤ q.len() і c·128 + 128 ≤ xp.len() за побудовою.
-            let b = unsafe { _mm256_loadu_si256(q.as_ptr().add(c * 32) as *const __m256i) };
-            let xb = unsafe { xp.as_ptr().add(c * 128) };
-            macro_rules! step {
-                ($k:expr, $sh:expr, $sh1:expr) => {{
-                    let xv = unsafe { _mm256_loadu_si256(xb.add($k * 32) as *const __m256i) };
-                    let p = _mm256_and_si256(_mm256_srli_epi16(b, $sh), m1);
-                    let n = _mm256_and_si256(_mm256_srli_epi16(b, $sh1), m1);
-                    a16 = _mm256_add_epi16(
-                        a16,
-                        _mm256_sub_epi16(_mm256_maddubs_epi16(p, xv), _mm256_maddubs_epi16(n, xv)),
-                    );
-                }};
+            let mut bs = [_mm256_setzero_si256(); R];
+            for r in 0..R {
+                // Підкачка наперед: апаратний prefetcher на кількох рядках одночасно не встигає.
+                _mm_prefetch::<_MM_HINT_T0>(
+                    rows[r].as_ptr().wrapping_add(c * 32 + 512) as *const i8
+                );
+                // SAFETY: c·32 + 32 ≤ row.len().
+                bs[r] =
+                    unsafe { _mm256_loadu_si256(rows[r].as_ptr().add(c * 32) as *const __m256i) };
             }
-            step!(0, 0, 1);
-            step!(1, 2, 3);
-            step!(2, 4, 5);
-            step!(3, 6, 7);
+            // Порядок k → рядки → входи: у регістрах лише R·T сум, R розпакованих векторів і вхід.
+            for k in 0..4 {
+                let mut u = [_mm256_setzero_si256(); R];
+                for r in 0..R {
+                    let sh = match k {
+                        0 => bs[r],
+                        1 => _mm256_srli_epi16(bs[r], 2),
+                        2 => _mm256_srli_epi16(bs[r], 4),
+                        _ => _mm256_srli_epi16(bs[r], 6),
+                    };
+                    u[r] = _mm256_shuffle_epi8(lut, _mm256_and_si256(sh, m3));
+                }
+                for t in 0..T {
+                    // SAFETY: c·128 + 128 ≤ xp.len() (перевіряє викликач).
+                    let x = unsafe {
+                        _mm256_loadu_si256(xps[t].as_ptr().add(c * 128 + k * 32) as *const __m256i)
+                    };
+                    for r in 0..R {
+                        a16[r][t] = _mm256_add_epi16(a16[r][t], _mm256_maddubs_epi16(u[r], x));
+                    }
+                }
+            }
             c += 1;
         }
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(a16, ones));
+        for r in 0..R {
+            for t in 0..T {
+                acc[r][t] = _mm256_add_epi32(acc[r][t], _mm256_madd_epi16(a16[r][t], ones));
+            }
+        }
     }
-    let mut out = [0i32; 8];
-    unsafe { _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, acc) };
-    let mut s: i32 = out.iter().sum();
-    let done = chunks * 128;
-    if done < x.len() {
-        s += dot_ternary_i8(&q[done / 4..], &x[done..]);
+    let mut out = [[0i32; T]; R];
+    for r in 0..R {
+        for t in 0..T {
+            // горизонтальна сума 8 лінійок i32
+            let v = acc[r][t];
+            let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b10_11_00_01));
+            out[r][t] = _mm_cvtsi128_si32(s);
+        }
     }
-    s
+    out
+}
+
+/// Тернарні ваги × int8-входи на AVX2: `out[t · out_dim + r]` для рядків `r0..r0 + n`.
+/// `sums[t]` — Σx входу t по повних шматках (поправка для коду «вага + 1»).
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn tern_rows_avx2(
+    q: &[u8],
+    bpr: usize,
+    r0: usize,
+    n: usize,
+    xs: &[(Vec<i8>, f32)],
+    perms: &[Vec<i8>],
+    sums: &[i32],
+    out: &mut [i32],
+) {
+    let chunks = perms.first().map_or(0, |p| p.len() / 128);
+    let row = |r: usize| &q[r * bpr..(r + 1) * bpr];
+    let t_n = xs.len();
+    let end = r0 + n;
+    // Ціла сума з поправкою Σx і хвостом рядка (якщо in_dim не кратний 128).
+    let mut put = |r: usize, t: usize, v: i32| {
+        let done = chunks * 128;
+        let tail = if done < xs[t].0.len() {
+            dot_ternary_i8(&row(r)[done / 4..], &xs[t].0[done..])
+        } else {
+            0
+        };
+        out[(r - r0) * t_n + t] = v - sums[t] + tail;
+    };
+    // R рядків × T входів, починаючи з рядка r і входу t.
+    macro_rules! blk {
+        ($R:literal, $T:literal, $r:expr, $t:expr) => {{
+            let (r, t) = ($r, $t);
+            let rows: [&[u8]; $R] = std::array::from_fn(|i| row(r + i));
+            let xp: [&[i8]; $T] = std::array::from_fn(|k| perms[t + k].as_slice());
+            // SAFETY: AVX2 перевірено викликачем; рядки й активації мають ≥ chunks шматків.
+            let o = unsafe { tern_block::<$R, $T>(rows, xp, chunks) };
+            for i in 0..$R {
+                for k in 0..$T {
+                    put(r + i, t + k, o[i][k]);
+                }
+            }
+        }};
+    }
+    let mut r = r0;
+    if t_n == 1 {
+        // Генерація: 4 рядки на один вхід — більше незалежних потоків читання.
+        while r + 4 <= end {
+            blk!(4, 1, r, 0);
+            r += 4;
+        }
+        while r < end {
+            blk!(1, 1, r, 0);
+            r += 1;
+        }
+        return;
+    }
+    // Prefill і перевірка чернетки: рядок розпаковується один раз на 4 входи.
+    macro_rules! rows_of {
+        ($R:literal) => {{
+            let mut t = 0;
+            while t + 4 <= t_n {
+                blk!($R, 4, r, t);
+                t += 4;
+            }
+            match t_n - t {
+                1 => blk!($R, 1, r, t),
+                2 => blk!($R, 2, r, t),
+                3 => blk!($R, 3, r, t),
+                _ => {}
+            }
+        }};
+    }
+    while r + 2 <= end {
+        rows_of!(2);
+        r += 2;
+    }
+    if r < end {
+        rows_of!(1);
+    }
 }
 
 /// Квантизація активацій до int8 на токен (absmax), як `activation_quant` у BitNet.
@@ -580,7 +696,7 @@ impl Linear {
             scale.len()
         );
         let bpr = in_dim / 4;
-        let mut q = vec![0u8; out_dim * bpr];
+        let mut q: Vec<u8> = crate::cpu::zeroed_vec(out_dim * bpr);
         q.par_chunks_mut(bpr).enumerate().for_each(|(r, row)| {
             for c in 0..in_dim {
                 let code: u8 = match get(r, c) {
@@ -633,22 +749,17 @@ impl Linear {
     /// Як `forward_batch`, але входи вже квантизовані до int8 (BitLinear). Для тернарних ваг
     /// множення цілочисельне; результат для входу t ділиться на його масштаб `s[t]`.
     pub fn forward_batch_i8(&self, xs: &[(Vec<i8>, f32)]) -> Vec<Vec<f32>> {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() && matches!(self.weights, Weights::Ternary { .. }) {
+            return Self::forward_many_i8(&[self], xs).pop().unwrap();
+        }
+        self.forward_batch_i8_scalar(xs)
+    }
+
+    fn forward_batch_i8_scalar(&self, xs: &[(Vec<i8>, f32)]) -> Vec<Vec<f32>> {
         match &self.weights {
             Weights::Ternary { q, scale } => {
                 let bpr = self.in_dim / 4;
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2() {
-                    let perms: Vec<Vec<i8>> = xs.iter().map(|(x, _)| permute_for_avx2(x)).collect();
-                    let cols = self.rows_multi(xs.len(), |r, out| {
-                        let row = &q[r * bpr..(r + 1) * bpr];
-                        for ((o, (x, s)), xp) in out.iter_mut().zip(xs).zip(&perms) {
-                            // SAFETY: AVX2 перевірено під час виконання.
-                            let d = unsafe { dot_ternary_i8_avx2(row, xp, x) };
-                            *o = d as f32 * (scale[r] / s);
-                        }
-                    });
-                    return transpose(cols, xs.len(), self.out_dim);
-                }
                 let cols = self.rows_multi(xs.len(), |r, out| {
                     let row = &q[r * bpr..(r + 1) * bpr];
                     for (o, (x, s)) in out.iter_mut().zip(xs) {
@@ -665,6 +776,67 @@ impl Linear {
                 self.forward_batch(&deq)
             }
         }
+    }
+
+    /// Кілька тернарних шарів з тим самим входом (q/k/v, gate/up) за один паралельний прохід:
+    /// активації готуються один раз, а потоки ділять між собою рядки всіх шарів разом —
+    /// менше синхронізацій на токен і рівномірніше навантаження. Шари не тернарні або
+    /// без AVX2 рахуються по одному.
+    pub fn forward_many_i8(lins: &[&Linear], xs: &[(Vec<i8>, f32)]) -> Vec<Vec<Vec<f32>>> {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2()
+            && lins
+                .iter()
+                .all(|l| matches!(l.weights, Weights::Ternary { .. }) && l.in_dim == lins[0].in_dim)
+        {
+            let perms: Vec<Vec<i8>> = xs.iter().map(|(x, _)| permute_for_avx2(x)).collect();
+            let sums: Vec<i32> = perms
+                .iter()
+                .map(|p| p.iter().map(|&v| v as i32).sum())
+                .collect();
+            let t_n = xs.len();
+            // Блоки по RB рядків пишуться прямо в спільні буфери (без Vec на рядок).
+            const RB: usize = 16;
+            let mut accs: Vec<Vec<i32>> =
+                lins.iter().map(|l| vec![0i32; l.out_dim * t_n]).collect();
+            let work: usize = lins.iter().map(|l| l.params()).sum::<usize>() * t_n;
+            {
+                let mut tasks: Vec<(&Linear, usize, &mut [i32])> = Vec::new();
+                for (l, acc) in lins.iter().zip(accs.iter_mut()) {
+                    for (b, ch) in acc.chunks_mut(RB * t_n).enumerate() {
+                        tasks.push((l, b * RB, ch));
+                    }
+                }
+                let run = |(l, r0, ch): (&Linear, usize, &mut [i32])| {
+                    if let Weights::Ternary { q, .. } = &l.weights {
+                        tern_rows_avx2(q, l.in_dim / 4, r0, ch.len() / t_n, xs, &perms, &sums, ch);
+                    }
+                };
+                if work >= PAR_MIN_WORK {
+                    tasks.into_par_iter().for_each(run);
+                } else {
+                    tasks.into_iter().for_each(run);
+                }
+            }
+            return lins
+                .iter()
+                .zip(&accs)
+                .map(|(l, acc)| {
+                    let Weights::Ternary { scale, .. } = &l.weights else {
+                        unreachable!()
+                    };
+                    xs.iter()
+                        .enumerate()
+                        .map(|(t, (_, s))| {
+                            (0..l.out_dim)
+                                .map(|r| acc[r * t_n + t] as f32 * (scale[r] / s))
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+        }
+        lins.iter().map(|l| l.forward_batch_i8_scalar(xs)).collect()
     }
 
     /// Для кожного рядка r заповнює out[t] (t — номер входу). Повертає [out_dim][t].
@@ -981,6 +1153,72 @@ unsafe fn dot_i8_q8_x4(w: &[i8], a: [&ActQ8; 4]) -> [f32; 4] {
     out
 }
 
+/// 4 рядки int4 × один вхід (генерація): вхід читається раз на 4 рядки, рядки
+/// підкачуються наперед. Повертає 4 скалярні добутки (без масштабу рядка — він у групах).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_q8_r4(q: [&[u8]; 4], scale: [&[f32]; 4], a: &ActQ8) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let m4 = _mm_set1_epi8(0x0F);
+    let off = _mm256_set1_epi8(8);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for g in 0..scale[0].len() {
+        // SAFETY: 16 байтів ваг на групу в кожному рядку, 32 активації на групу.
+        let x = unsafe { _mm256_loadu_si256(a.q.as_ptr().add(g * 32) as *const __m256i) };
+        let xd = a.d[g];
+        for r in 0..4 {
+            _mm_prefetch::<_MM_HINT_T0>(q[r].as_ptr().wrapping_add(g * 16 + 256) as *const i8);
+            let b = unsafe { _mm_loadu_si128(q[r].as_ptr().add(g * 16) as *const __m128i) };
+            let lo = _mm_and_si128(b, m4);
+            let hi = _mm_and_si128(_mm_srli_epi16(b, 4), m4);
+            let w = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), off);
+            let p = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(x, w)),
+                ones,
+            );
+            acc[r] = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(p),
+                _mm256_set1_ps(scale[r][g] * xd),
+                acc[r],
+            );
+        }
+    }
+    let mut out = [0f32; 4];
+    for r in 0..4 {
+        out[r] = unsafe { hsum_ps(acc[r]) };
+    }
+    out
+}
+
+/// 4 рядки int8 × один вхід (генерація).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_q8_r4(w: [&[i8]; 4], a: &ActQ8) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for g in 0..a.d.len() {
+        // SAFETY: по 32 значення на групу.
+        let x = unsafe { _mm256_loadu_si256(a.q.as_ptr().add(g * 32) as *const __m256i) };
+        let xd = _mm256_set1_ps(a.d[g]);
+        for r in 0..4 {
+            _mm_prefetch::<_MM_HINT_T0>(w[r].as_ptr().wrapping_add(g * 32 + 512) as *const i8);
+            let wv = unsafe { _mm256_loadu_si256(w[r].as_ptr().add(g * 32) as *const __m256i) };
+            let p = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(x, wv)),
+                ones,
+            );
+            acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), xd, acc[r]);
+        }
+    }
+    let mut out = [0f32; 4];
+    for r in 0..4 {
+        out[r] = unsafe { hsum_ps(acc[r]) };
+    }
+    out
+}
+
 impl Linear {
     /// Чи підтримує шар множення на int8-активації ([`Linear::forward_batch_q8`]).
     pub fn supports_q8(&self) -> bool {
@@ -1063,24 +1301,57 @@ impl Linear {
         };
         const RB: usize = 16;
         const TB: usize = 4;
-        let block = |c: usize| -> Vec<Vec<f32>> {
-            let rows = c * RB..((c + 1) * RB).min(self.out_dim);
-            let mut outs = vec![vec![0f32; t_n]; rows.len()];
+        // Блок RB рядків пишеться прямо у спільний буфер [рядок][вхід] (без Vec на рядок).
+        let mut acc = vec![0f32; self.out_dim * t_n];
+        let block = |(c, chunk): (usize, &mut [f32])| {
+            let r0 = c * RB;
+            #[cfg(target_arch = "x86_64")]
+            if t_n == 1 && fma && chunk.len() == RB {
+                // Генерація: по 4 рядки на один вхід.
+                let a = &acts[0];
+                for i in (0..RB).step_by(4) {
+                    let r = r0 + i;
+                    // SAFETY: AVX2 і FMA перевірено під час виконання, розміри — за побудовою.
+                    let o = match &self.weights {
+                        Weights::Int4 { q, scale } => unsafe {
+                            dot_q4_q8_r4(
+                                std::array::from_fn(|k| {
+                                    &q[(r + k) * gpr * 16..(r + k + 1) * gpr * 16]
+                                }),
+                                std::array::from_fn(|k| &scale[(r + k) * gpr..(r + k + 1) * gpr]),
+                                a,
+                            )
+                        },
+                        Weights::Int8 { q, scale } => {
+                            let o = unsafe {
+                                dot_i8_q8_r4(
+                                    std::array::from_fn(|k| &q[(r + k) * n..(r + k + 1) * n]),
+                                    a,
+                                )
+                            };
+                            std::array::from_fn(|k| o[k] * scale[r + k])
+                        }
+                        _ => unreachable!(),
+                    };
+                    chunk[i..i + 4].copy_from_slice(&o);
+                }
+                return;
+            }
             for t0 in (0..t_n).step_by(TB) {
                 let ts = t0..(t0 + TB).min(t_n);
-                for (o, r) in outs.iter_mut().zip(rows.clone()) {
-                    row_block(r, ts.clone(), o);
+                for (i, o) in chunk.chunks_mut(t_n).enumerate() {
+                    row_block(r0 + i, ts.clone(), o);
                 }
             }
-            outs
         };
-        let nb = self.out_dim.div_ceil(RB);
-        let cols: Vec<Vec<f32>> = if self.params() * t_n >= PAR_MIN_WORK {
-            (0..nb).into_par_iter().flat_map_iter(block).collect()
+        if self.params() * t_n >= PAR_MIN_WORK {
+            acc.par_chunks_mut(RB * t_n).enumerate().for_each(block);
         } else {
-            (0..nb).flat_map(block).collect()
-        };
-        transpose(cols, xs.len(), self.out_dim)
+            acc.chunks_mut(RB * t_n).enumerate().for_each(block);
+        }
+        (0..t_n)
+            .map(|t| (0..self.out_dim).map(|r| acc[r * t_n + t]).collect())
+            .collect()
     }
 
     /// Рядок ваг r у f32 (наприклад, ембедінг із квантизованої спільної матриці `lm_head`).
@@ -1187,7 +1458,7 @@ impl Linear {
         anyhow::ensure!(in_dim % GROUP == 0, "in_dim {in_dim} не кратний {GROUP}");
         let weights = match p {
             Precision::Int8 => {
-                let mut q = vec![0i8; in_dim * out_dim];
+                let mut q: Vec<i8> = crate::cpu::zeroed_vec(in_dim * out_dim);
                 let mut scale = vec![0f32; out_dim];
                 q.par_chunks_mut(in_dim)
                     .zip(scale.par_iter_mut())
@@ -1207,7 +1478,8 @@ impl Linear {
             }
             Precision::Int4 => {
                 let gpr = in_dim / GROUP;
-                let mut q = vec![0x88u8; out_dim * gpr * 16];
+                // Кожен байт групи записується нижче (обидві половини), тож початкові нулі не важливі.
+                let mut q: Vec<u8> = crate::cpu::zeroed_vec(out_dim * gpr * 16);
                 let mut scale = vec![0f32; out_dim * gpr];
                 q.par_chunks_mut(gpr * 16)
                     .zip(scale.par_chunks_mut(gpr))
@@ -1262,6 +1534,69 @@ fn best_int4_scale(g: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Генерація (один вхід, ядра на 4 рядки) дає те саме, що й пакетний шлях.
+    #[test]
+    fn q8_single_input_matches_batch() {
+        let (rows, cols) = (52, 256);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 7919 % 1013) as f32 / 1013.0 - 0.5) * 0.1)
+            .collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 31 % 97) as f32 - 48.0) / 50.0)
+            .collect();
+        for p in [Precision::Int8, Precision::Int4] {
+            let l = Linear::from_weights(cols, rows, w.clone()).quantized(p);
+            assert!(l.supports_q8());
+            let one = l.forward_batch_q8(&[x.clone()]).pop().unwrap();
+            let two = l.forward_batch_q8(&[x.clone(), x.clone()]);
+            let d = one
+                .iter()
+                .zip(&two[0])
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(d < 1e-4, "{p:?}: {d}");
+        }
+    }
+
+    /// AVX2-ядро (усі варіанти: 4 рядки × 1 вхід, 2 × 4, 1 × 4, 1 × 1, хвіст рядка)
+    /// і спільний прохід кількох шарів дають точно ті самі цілі суми, що й скалярне.
+    #[test]
+    fn ternary_avx2_kernel_matches_scalar() {
+        for (rows, cols) in [(37, 384), (16, 448), (5, 64)] {
+            let mk = |seed: usize| {
+                Linear::ternary_from_fn(
+                    cols,
+                    rows,
+                    (0..rows).map(|r| 0.01 * (r + 1) as f32).collect(),
+                    move |r, c| {
+                        let h =
+                            ((r * 7919 + c * 31 + seed) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        ((h >> 33) % 3) as i8 - 1
+                    },
+                )
+                .unwrap()
+            };
+            let (a, b) = (mk(1), mk(2));
+            for t_n in [1, 2, 3, 4, 5, 7, 9] {
+                let xs: Vec<(Vec<i8>, f32)> = (0..t_n)
+                    .map(|t| {
+                        (
+                            (0..cols)
+                                .map(|c| (((c * 37 + t * 101) % 256) as i32 - 128) as i8)
+                                .collect(),
+                            3.0,
+                        )
+                    })
+                    .collect();
+                let many = Linear::forward_many_i8(&[&a, &b], &xs);
+                for (l, got) in [&a, &b].iter().zip(&many) {
+                    let want = l.forward_batch_i8_scalar(&xs);
+                    assert_eq!(got, &want, "{rows}×{cols}, входів {t_n}");
+                    assert_eq!(&l.forward_batch_i8(&xs), &want);
+                }
+            }
+        }
+    }
 
     fn rel_err(a: &[f32], b: &[f32]) -> f32 {
         let num: f32 = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum();

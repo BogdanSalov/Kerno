@@ -64,3 +64,42 @@ fn kv_memory_per_token() {
     assert!(sizes[1] < 0.51, "f16: {}", sizes[1]);
     assert!(sizes[2] < 0.32, "int8: {}", sizes[2]);
 }
+
+/// Кеш префікса між чатами: третій новий чат бере системний промпт з кешу, а логіти
+/// такі самі, як без кешу (для всіх точностей KV).
+#[test]
+fn prefix_cache_reuses_system_prompt() {
+    let mut m = fixture();
+    let system: Vec<u32> = (0..40).map(|i| (i * 7 % 90 + 3) as u32).collect();
+    let chat = |tail: u32| -> Vec<u32> {
+        let mut v = system.clone();
+        v.extend((1..11).map(|i| (i * tail % 90 + 3) as u32));
+        v
+    };
+    for p in [KvPrecision::F32, KvPrecision::Int8] {
+        m.kv_precision = p;
+        m.prefix_cache.clear();
+        let mut a = m.new_state();
+        assert_eq!(m.prefill(&mut a, &chat(11), None).1, 0);
+        let mut b = m.new_state();
+        assert_eq!(m.prefill(&mut b, &chat(13), None).1, 0);
+        // Спільний початок перших двох чатів (40 токенів системного промпту) тепер у кеші.
+        let mut c = m.new_state();
+        let ids = chat(17);
+        let (got, reused) = m.prefill(&mut c, &ids, None);
+        assert_eq!(reused, 40, "{p:?}");
+        assert_eq!(m.prefix_cache.hits(), 1);
+        let mut d = m.new_state();
+        let want = m.feed(&mut d, &ids);
+        let diff = got
+            .iter()
+            .zip(&want)
+            .fold(0f32, |x, (a, b)| x.max((a - b).abs()));
+        assert!(diff < 1e-4, "{p:?}: {diff}");
+        assert_eq!(c.tokens, d.tokens);
+        // Продовження чату з кешу стану, а не з кешу префіксів.
+        let mut more = ids.clone();
+        more.extend([5, 6, 7]);
+        assert_eq!(m.prefill(&mut c, &more, None).1, ids.len());
+    }
+}

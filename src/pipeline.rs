@@ -14,7 +14,7 @@ use crate::agent::tasks::{Task, TaskStore};
 use crate::agent::tools::{self, now_line, run_tool, ToolEnv, ToolOutcome, ToolSpec};
 use crate::agent::{system_prompt, AgentReply, AgentRun, AgentStatus, HfLlm, Limits};
 use crate::checkpoint;
-use crate::hf::{sample, HfModel, HfQuant, HfState, HfTokenizer, KvPrecision, Sampling, ScaleMode};
+use crate::hf::{HfModel, HfQuant, HfState, HfTokenizer, KvPrecision, Sampling, ScaleMode};
 use crate::hf_lora::HfLora;
 use crate::pool::{HfPool, RolesConfig};
 use crate::router::{route_role, Role};
@@ -137,6 +137,9 @@ pub struct HfOptions {
     pub max_ctx: usize,
     /// Точність KV-кешу.
     pub kv: KvPrecision,
+    /// Draft-модель для speculative decoding (тека HF з тим самим токенізатором). Якщо не
+    /// задано, береться підтека `draft/` теки моделі, коли вона є.
+    pub draft: Option<PathBuf>,
 }
 
 /// Скільки чатів тримають KV-кеш одночасно. В інших кеш звільняється (історія лишається,
@@ -148,6 +151,8 @@ pub struct HfBundle {
     pub model: HfModel,
     pub tok: HfTokenizer,
     pub opts: HfOptions,
+    /// Мала модель з тим самим токенізатором для speculative decoding.
+    pub draft: Option<HfModel>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -230,6 +235,8 @@ struct UserSession {
     hf_history: Vec<(String, String)>,
     /// Кеш K/V окремо для кожної моделі (ключ — ім'я моделі).
     hf_kv: HashMap<String, HfState>,
+    /// Кеш K/V draft-моделі (speculative decoding) для кожної моделі.
+    hf_draft_kv: HashMap<String, HfState>,
     hf_rng: Rng,
     /// Активні LoRA-адаптери користувача для кожної HF-моделі (None — адаптера немає).
     hf_lora: HashMap<String, Option<(u32, Arc<HfLora>)>>,
@@ -551,6 +558,7 @@ impl Engine {
                 pending: None,
                 hf_history: vec![],
                 hf_kv: HashMap::new(),
+                hf_draft_kv: HashMap::new(),
                 hf_rng: Rng::new(
                     self.cfg.seed
                         ^ user
@@ -590,6 +598,7 @@ impl Engine {
             // Кеш K/V рахувався зі старим адаптером (він змінює q і v) — скидаємо.
             s.hf_lora.clear();
             s.hf_kv.clear();
+            s.hf_draft_kv.clear();
             s.agent_kv.clear();
         }
     }
@@ -705,6 +714,7 @@ impl Engine {
         self.pool.unload_all();
         for s in self.users.values_mut() {
             s.hf_kv.clear();
+            s.hf_draft_kv.clear();
             s.agent_kv.clear();
         }
     }
@@ -778,6 +788,7 @@ impl Engine {
             self.agent_vocab.remove(&name);
             for s in self.users.values_mut() {
                 s.hf_kv.remove(&name);
+                s.hf_draft_kv.remove(&name);
                 s.agent_kv.remove(&name);
             }
         }
@@ -1094,35 +1105,49 @@ impl Engine {
             skip += 2;
         };
         history.drain(..skip.min(history.len()));
-        let lcp = state
-            .tokens
-            .iter()
-            .zip(&ids)
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(ids.len() - 1);
-        state.truncate(lcp);
         let t_prefill = Instant::now();
-        let mut logits = hf.model.feed_lora(state, &ids[lcp..], lora_ref);
+        let (logits, lcp) = hf.model.prefill(state, &ids, lora_ref);
         let prefill_ms = t_prefill.elapsed().as_millis();
         let t_gen = Instant::now();
-        let mut out = Vec::new();
-        for _ in 0..max_new {
-            let tail = state.tokens.len().saturating_sub(64);
-            let t = sample(&mut logits, &state.tokens[tail..], &hf.opts.sampling, rng);
-            if hf.tok.stop.contains(&t) || state.pos() >= max_ctx {
-                break;
-            }
-            out.push(t);
-            logits = hf.model.feed_lora(state, &[t], lora_ref);
-        }
+        // Speculative decoding, якщо є draft-модель (з LoRA — теж: перевіряє адаптована модель).
+        let dstate = hf.draft.as_ref().map(|d| {
+            sess.hf_draft_kv
+                .entry(name.clone())
+                .or_insert_with(|| d.new_state())
+        });
+        let (out, spec) = crate::hf_spec::generate(
+            crate::hf_spec::Target {
+                model: &hf.model,
+                state,
+                lora: lora_ref,
+            },
+            hf.draft
+                .as_ref()
+                .zip(dstate)
+                .map(|(model, state)| crate::hf_spec::Draft { model, state }),
+            logits,
+            &crate::hf_spec::GenParams {
+                sampling: &hf.opts.sampling,
+                stop: &hf.tok.stop,
+                max_new,
+                max_ctx,
+                k: 3,
+                adaptive: true,
+            },
+            rng,
+        );
         let gen_s = t_gen.elapsed().as_secs_f32();
         tracing::info!(
-            "HF {name}: контекст {} (з кешу {lcp}), prefill {} ток. за {prefill_ms} мс, генерація {} ток. ({:.1} ток/с)",
+            "HF {name}: контекст {} (з кешу {lcp}), prefill {} ток. за {prefill_ms} мс, генерація {} ток. ({:.1} ток/с{})",
             state.pos(),
             ids.len() - lcp,
             out.len(),
-            out.len() as f32 / gen_s.max(1e-3)
+            out.len() as f32 / gen_s.max(1e-3),
+            if hf.draft.is_some() {
+                format!(", draft: прийнято {:.0}%, {} проходів", spec.acceptance() * 100.0, spec.passes)
+            } else {
+                String::new()
+            }
         );
         let reply = hf.tok.decode(&out).trim().to_string();
         // В історію йде саме повідомлення: факти пам'яті й результати пошуку потрібні лише
@@ -1168,11 +1193,11 @@ impl Engine {
             model: Some(name),
             role: Some(role),
             stats: TurnStats {
-                speculative: false,
+                speculative: spec.proposed > 0,
                 generated_tokens: out.len(),
-                verify_passes: out.len(),
-                draft_acceptance: 0.0,
-                tokens_per_target_pass: 1.0,
+                verify_passes: spec.passes,
+                draft_acceptance: spec.acceptance(),
+                tokens_per_target_pass: out.len() as f32 / spec.passes.max(1) as f32,
                 early_exits: 0,
                 experts_used: vec![],
                 state_bytes,
@@ -1203,6 +1228,7 @@ impl Engine {
         for k in cold {
             if let Some(s) = self.users.get_mut(&k) {
                 s.hf_kv.clear();
+                s.hf_draft_kv.clear();
                 // Незавершене завдання агента тримає свій кеш, доки чекає підтвердження.
                 if s.agent_run.is_none() {
                     s.agent_kv.clear();
@@ -1224,6 +1250,7 @@ impl Engine {
         sess.pending = None;
         sess.hf_history.clear();
         sess.hf_kv.clear();
+        sess.hf_draft_kv.clear();
         // Нова сесія підхопить адаптер, донавчений у фоні чи вночі (kerno-tools hf-lora).
         sess.hf_lora.clear();
         sess.agent_kv.clear();

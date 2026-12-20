@@ -97,11 +97,81 @@ pub fn load_bundle(opts: &HfOptions) -> Result<HfBundle> {
         model.weight_bytes() as f64 / 1e6,
         t0.elapsed().as_secs_f32()
     );
+    let draft = load_draft(opts, &model, &tok);
     Ok(HfBundle {
         model,
         tok,
         opts: opts.clone(),
+        draft,
     })
+}
+
+static DRAFTS: std::sync::OnceLock<std::collections::HashMap<PathBuf, PathBuf>> =
+    std::sync::OnceLock::new();
+
+/// Draft-моделі з `[models] drafts` у kerno.toml: тека моделі → тека draft-моделі.
+pub fn set_drafts(map: std::collections::HashMap<PathBuf, PathBuf>) {
+    let map = map
+        .into_iter()
+        .map(|(k, v)| (k.canonicalize().unwrap_or(k), v))
+        .collect();
+    let _ = DRAFTS.set(map);
+}
+
+/// Draft-модель для speculative decoding: `opts.draft`, `[models] drafts` або підтека `draft/` теки моделі.
+/// Має бути меншою за основну і мати той самий токенізатор; інакше speculative decoding
+/// вимикається з попередженням (основна модель працює як звичайно).
+fn load_draft(opts: &HfOptions, model: &HfModel, tok: &HfTokenizer) -> Option<HfModel> {
+    let key = opts.dir.canonicalize().unwrap_or_else(|_| opts.dir.clone());
+    let mapped = DRAFTS.get().and_then(|m| m.get(&key).cloned());
+    let dir = opts.draft.clone().or(mapped).or_else(|| {
+        let d = opts.dir.join("draft");
+        d.join("config.json").is_file().then_some(d)
+    })?;
+    let t0 = Instant::now();
+    let check = || -> Result<HfModel> {
+        let mut d = HfModel::load_with(
+            &dir,
+            LoadOptions {
+                scale: opts.scale,
+                quant: opts.quant,
+            },
+        )?;
+        d.kv_precision = opts.kv;
+        let dtok = HfTokenizer::load(&dir, &d.cfg)?;
+        let sample = "Привіт! Hello, world. fn main() { println!(\"{}\", 2 + 2); } 1234567890";
+        anyhow::ensure!(
+            dtok.encode(sample)? == tok.encode(sample)?
+                && dtok.tok.get_vocab_size(true) == tok.tok.get_vocab_size(true),
+            "токенізатор інший, ніж в основної моделі"
+        );
+        anyhow::ensure!(
+            d.weight_bytes() * 2 <= model.weight_bytes(),
+            "draft-модель має бути принаймні вдвічі меншою за основну ({:.0} МБ проти {:.0} МБ)",
+            d.weight_bytes() as f64 / 1e6,
+            model.weight_bytes() as f64 / 1e6
+        );
+        Ok(d)
+    };
+    match check() {
+        Ok(d) => {
+            tracing::info!(
+                "draft-модель {} ({:.2}B, {:.0} МБ) для speculative decoding завантажена за {:.1} с",
+                dir.display(),
+                d.total_params() as f64 / 1e9,
+                d.weight_bytes() as f64 / 1e6,
+                t0.elapsed().as_secs_f32()
+            );
+            Some(d)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "draft-модель {} не підходить: {e:#}; speculative decoding вимкнено",
+                dir.display()
+            );
+            None
+        }
+    }
 }
 
 const MARGIN: u64 = 768 << 20;

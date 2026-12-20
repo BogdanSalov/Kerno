@@ -66,6 +66,11 @@ pub struct RoleSettings {
     pub code: Option<String>,
     /// Скільки моделей тримати в пам'яті: auto (за вільною RAM), all, one.
     pub keep_loaded: KeepLoaded,
+    /// Draft-моделі для speculative decoding: ім'я моделі → ім'я малої моделі з тим самим
+    /// токенізатором (з models_dir) або тека. Наприклад:
+    /// `drafts = { "Falcon3-7B-Instruct-1.58bit" = "Falcon3-1B-Instruct-1.58bit" }`.
+    /// Без запису береться підтека `draft/` теки моделі, якщо вона є.
+    pub drafts: std::collections::HashMap<String, String>,
 }
 
 impl Settings {
@@ -247,6 +252,24 @@ pub fn code_model(models_dir: Option<&Path>, name: &str, hf_template: &HfOptions
         .with_context(|| format!("[models] code = «{name}»: такої моделі немає в models_dir"))?;
     anyhow::ensure!(m.kind == Kind::Hf, "[models] code = «{name}»: потрібна готова модель (HF), а це {:?}", m.kind);
     Ok((m.name.clone(), HfOptions { dir: m.dir.clone().expect("тека моделі"), ..hf_template.clone() }))
+}
+
+/// Тека готової моделі за іменем з models_dir або шляхом до теки з config.json.
+pub fn hf_dir(models_dir: Option<&Path>, name: &str) -> Result<PathBuf> {
+    let p = Path::new(name);
+    if p.join("config.json").is_file() {
+        return Ok(p.to_path_buf());
+    }
+    let m = scan(models_dir)
+        .into_iter()
+        .find(|m| m.name == name)
+        .with_context(|| format!("моделі «{name}» немає в models_dir"))?;
+    anyhow::ensure!(
+        m.kind == Kind::Hf,
+        "«{name}»: потрібна готова модель (HF), а це {:?}",
+        m.kind
+    );
+    Ok(m.dir.clone().expect("тека моделі"))
 }
 
 fn sanitize(name: &str) -> String {
