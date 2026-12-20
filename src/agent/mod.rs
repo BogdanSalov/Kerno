@@ -412,6 +412,7 @@ impl AgentRun {
     fn observe(&mut self, tool: &str, obs: String) {
         if let Some(s) = self.steps.last_mut() {
             s.observation = Some(obs.clone());
+            crate::progress::emit(|| serde_json::json!({"kind":"step", "step":s}));
         }
         if matches!(tool, "code_edit" | "code_edit_batch")
             && self.steps.last().is_some_and(|s| s.ok)
@@ -468,6 +469,9 @@ impl AgentRun {
             .pending
             .take()
             .ok_or_else(|| anyhow::anyhow!("немає дії, що чекає підтвердження"))?;
+        if approve {
+            crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Виконується підтверджена дія · {tool}")}));
+        }
         let batch = self.pending_batch.take();
         let outcome = match (approve, batch) {
             (false, _) => None,
@@ -510,6 +514,7 @@ impl AgentRun {
                 return AgentStatus::TimeLimit;
             }
             let ts = Instant::now();
+            crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Агент готує крок {}", self.steps.len() + 1)}));
             let (raw, tokens) = match llm.step(&self.messages) {
                 Ok(r) => r,
                 Err(e) => {
@@ -600,6 +605,7 @@ impl AgentRun {
                         s.starts_with("The user DENIED")
                     }))
             });
+            crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Інструмент агента · {tool}")}));
             let res = if !self.profile.allows(&tool) {
                 Err(anyhow::anyhow!("This tool is unavailable for the selected agent profile: {tool}"))
             } else if env.code.is_some() && tools::sandbox_file_tool(&tool) {
@@ -832,6 +838,9 @@ fn generate_json_with_status(
             t
         };
         n += 1;
+        if blocks.is_none() {
+            crate::progress::thought(&out);
+        }
         if complete || blocks == Some(0) {
             break;
         }

@@ -107,6 +107,56 @@ async function api(path, opts = {}) {
   return j;
 }
 
+async function streamReply(path, body, update) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "Accept": "application/x-ndjson"},
+    body: JSON.stringify(body),
+  });
+  if (!r.ok || r.headers.get("content-type") !== "application/x-ndjson") {
+    const value = await r.json();
+    if (!r.ok) throw new Error(value.error || r.statusText);
+    return value;
+  }
+  const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "";
+  try {
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) throw new Error("З’єднання завершилося до отримання відповіді.");
+      pending += value;
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (event.kind === "result") return event.result;
+        if (event.kind === "error") throw new Error(event.text);
+        update(event);
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+function liveAgent(box) {
+  const status = el("div", "", "Агент працює…");
+  const steps = el("div");
+  box.append(status, steps);
+  const observed = [];
+  return event => {
+    if (event.kind === "stage" || event.kind === "thought") status.textContent = event.text;
+    if (event.kind === "step") {
+      const i = observed.findIndex(step => step.n === event.step.n);
+      if (i < 0) observed.push(event.step);
+      else observed[i] = event.step;
+      steps.replaceChildren(stepsBox({steps: observed, live: true}));
+    }
+    log.scrollTop = log.scrollHeight;
+  };
+}
+
 function details(r) {
   const d = el("details");
   d.appendChild(el("summary", "", "Як модель обробила запит"));
@@ -174,7 +224,7 @@ const STATUS = { StepLimit: "ліміт кроків", TimeLimit: "ліміт ч
 function stepsBox(r) {
   const d = el("details", "steps");
   d.open = true;
-  d.appendChild(el("summary", "", `Агент: ${r.steps.length} крок(ів) · ${r.generated_tokens} токенів · ${(r.millis / 1000).toFixed(1)} с`));
+  d.appendChild(el("summary", "", r.live ? `Кроки агента (${r.steps.length})` : `Агент: ${r.steps.length} крок(ів) · ${r.generated_tokens} токенів · ${(r.millis / 1000).toFixed(1)} с`));
   const ol = el("ol");
   for (const s of r.steps) {
     const li = el("li");
@@ -204,7 +254,7 @@ function confirmBox(box, p) {
     yes.disabled = no.disabled = true;
     c.appendChild(el("span", "", "агент продовжує…"));
     try {
-      renderAgent(box, await api("/api/agent/confirm", { method: "POST", body: JSON.stringify({ user_id: user(), run_id: p.run_id, approve }) }));
+      renderAgent(box, await streamReply("/api/agent/confirm", {user_id: user(), run_id: p.run_id, approve}, liveAgent(box)));
     } catch (err) { c.appendChild(el("div", "", "Помилка: " + err.message)); }
   };
   yes.onclick = () => go(true);
@@ -273,13 +323,18 @@ $("f").addEventListener("submit", async (e) => {
   const agentOn = $("agentMode").checked && !$("agentMode").disabled;
   const selected = $("messageModel").value;
   const model = agentOn && selected === "(вбудована)" ? "auto" : selected;
-  const pending = add("bot", agentOn ? "🛠 агент працює…" : "…");
+  const pending = add("bot", agentOn ? "" : "…");
   try {
     if (agentOn) {
-      renderAgent(pending, await api("/api/agent", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model, profile: $("agentProfile").value }) }));
+      renderAgent(pending, await streamReply("/api/agent", {user_id: user(), message: text, model, profile: $("agentProfile").value}, liveAgent(pending)));
       return;
     }
-    const r = await api("/api/chat", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model }) });
+    const r = await streamReply("/api/chat", {user_id: user(), message: text, model}, event => {
+      if (event.kind === "text") {
+        pending.textContent = event.text;
+        log.scrollTop = log.scrollHeight;
+      }
+    });
     pending.textContent = r.reply || "(порожня відповідь)";
     if (r.web) pending.appendChild(sources(r.web));
     pending.appendChild(feedbackBar(r.turn_id));

@@ -52,6 +52,8 @@ enum Msg {
 struct Bot {
     text: String,
     pending: bool,
+    #[serde(skip)]
+    live_status: String,
     error: bool,
     turn_id: Option<String>,
     diag: Vec<String>,
@@ -360,9 +362,13 @@ impl App {
         let model = if agent && self.msg_model == "(вбудована)" { "auto" } else { &self.msg_model };
         let (c, key, m) = (self.client.clone(), self.chat_key(&id), model.to_owned());
         if agent {
-            api::spawn(&self.tx, ctx, move || Event::Agent { chat: id, idx, res: c.agent(&key, &text, &ws, &m, max_ctx, &profile) });
+            api::spawn_reply(&self.tx, ctx, c, id, idx, "/api/agent", serde_json::json!({
+                "user_id":key, "message":text, "workspace":ws, "model":m, "max_ctx":max_ctx, "profile":profile
+            }));
         } else {
-            api::spawn(&self.tx, ctx, move || Event::Chat { chat: id, idx, res: c.chat(&key, &text, &m, max_ctx) });
+            api::spawn_reply(&self.tx, ctx, c, id, idx, "/api/chat", serde_json::json!({
+                "user_id":key, "message":text, "model":m, "max_ctx":max_ctx
+            }));
         }
     }
 
@@ -376,6 +382,28 @@ impl App {
 
     fn handle(&mut self, ctx: &egui::Context, ev: Event) {
         match ev {
+            Event::Progress { chat, idx, event } => {
+                let Some(ch) = self.chat_by_id(&chat) else { return };
+                let Some(Msg::Bot(b)) = ch.log.get_mut(idx) else { return };
+                let text = event["text"].as_str().unwrap_or_default();
+                match event["kind"].as_str() {
+                    Some("text") => b.text = text.to_string(),
+                    Some("thought" | "stage") => b.live_status = text.to_string(),
+                    Some("step") => {
+                        let step = &event["step"];
+                        let n = step["n"].as_u64().unwrap_or(0) as usize;
+                        let view = serde_json::json!({"steps":[step]});
+                        if let Some(line) = api::agent_steps(&view).pop() {
+                            if n == b.steps.len() + 1 {
+                                b.steps.push(line);
+                            } else if let Some(old) = n.checked_sub(1).and_then(|i| b.steps.get_mut(i)) {
+                                *old = line;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Event::Chat { chat, idx, res } => {
                 let Some(ch) = self.chat_by_id(&chat) else { return };
                 ch.busy = false;
@@ -1067,12 +1095,12 @@ impl App {
                     Msg::Bot(b) => {
                         let fill = ui.visuals().faint_bg_color;
                         bubble(ui, fill, width * 0.85, |ui| {
-                            if b.pending {
+                            if b.pending || b.confirm_busy {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label("модель думає…");
+                                    let label = if b.live_status.is_empty() { "Готується відповідь…" } else { &b.live_status };
+                                    ui.add(egui::Label::new(label).wrap().selectable(true));
                                 });
-                                return;
                             }
                             if b.error {
                                 ui.add(egui::Label::new(RichText::new(b.text.as_str()).color(Color32::from_rgb(230, 90, 80))).wrap().selectable(true));
@@ -1097,6 +1125,9 @@ impl App {
                                                 ui.add(egui::Label::new(RichText::new(log).monospace()).wrap().selectable(true));
                                             });
                                     });
+                            }
+                            if b.pending || b.confirm_busy {
+                                return;
                             }
                             if let Some((run_id, desc)) = &b.confirm {
                                 egui::Frame::new().stroke(egui::Stroke::new(1.0, Color32::from_rgb(217, 164, 0))).corner_radius(8.0).inner_margin(8).show(ui, |ui| {
@@ -1180,11 +1211,14 @@ impl App {
             let chat = self.cur();
             if let Some(Msg::Bot(b)) = chat.log.get_mut(idx) {
                 b.confirm_busy = true;
+                b.live_status.clear();
             }
             chat.busy = true;
             let id = chat.id.clone();
             let (c, key) = (self.client.clone(), self.chat_key(&id));
-            api::spawn(&self.tx, &ctx, move || Event::Agent { chat: id, idx, res: c.agent_confirm(&key, &run_id, approve) });
+            api::spawn_reply(&self.tx, &ctx, c, id, idx, "/api/agent/confirm", serde_json::json!({
+                "user_id":key, "run_id":run_id, "approve":approve
+            }));
         }
     }
 

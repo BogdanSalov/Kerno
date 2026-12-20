@@ -84,6 +84,7 @@ pub fn generate(
                 break;
             }
             out.push(t);
+            crate::progress::tokens(&out);
             logits = model.feed_lora(state, &[t], lora);
             stats.passes += 1;
         }
@@ -103,6 +104,7 @@ pub fn generate(
         return (out, stats);
     }
     out.push(first);
+    crate::progress::tokens(&out);
     let t0 = Instant::now();
     logits = model.feed_lora(state, &[first], lora);
     let single = t0.elapsed().as_secs_f64();
@@ -112,6 +114,7 @@ pub fn generate(
         return (out, stats);
     }
     out.push(pending);
+    crate::progress::tokens(&out);
     // Підряд проходів, у яких чернетку відкинуто повністю, і час/токени speculative-проходів:
     // якщо draft-модель не прискорює (рідко вгадує або перевірка дорога), далі без неї.
     let mut misses = 0;
@@ -131,6 +134,7 @@ pub fn generate(
                     break;
                 }
                 out.push(t);
+                crate::progress::tokens(&out);
                 logits = model.feed_lora(state, &[t], lora);
                 stats.passes += 1;
             }
@@ -176,6 +180,7 @@ pub fn generate(
             if i < proposed && t == batch[i + 1] {
                 acc += 1;
                 out.push(t);
+                crate::progress::tokens(&out);
                 if out.len() >= p.max_new {
                     stats.accepted += acc;
                     state.truncate(base + 1 + acc);
@@ -206,6 +211,7 @@ pub fn generate(
             break;
         }
         out.push(t);
+        crate::progress::tokens(&out);
         pending = t;
     }
     (out, stats)

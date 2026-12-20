@@ -2538,6 +2538,7 @@ dependencies = [
  "candle-nn",
  "chrono",
  "clap",
+ "futures-util",
  "half",
  "ignore",
  "libc",

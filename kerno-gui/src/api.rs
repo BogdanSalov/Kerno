@@ -1,6 +1,7 @@
 //! HTTP-клієнт до сервера Kerno. Усі запити блокуючі й виконуються у фонових потоках,
 //! результат повертається в UI через канал.
 
+use std::io::{BufRead, BufReader};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use serde_json::{json, Value};
 
 /// Відповіді фонових запитів.
 pub enum Event {
+    Progress { chat: String, idx: usize, event: Value },
     Chat { chat: String, idx: usize, res: Result<Value, String> },
     /// Відповідь агента (нове завдання або продовження після підтвердження).
     Agent { chat: String, idx: usize, res: Result<Value, String> },
@@ -89,23 +91,31 @@ impl Client {
         if resp.status().is_success() { Ok(text.trim().to_string()) } else { Err(format!("{}: {}", resp.status(), text.trim())) }
     }
 
-    /// `model`: "auto" (сервер вибирає за змістом), "chat", "code" або ім'я моделі.
-    pub fn chat(&self, user: &str, message: &str, model: &str, max_ctx: Option<usize>) -> Result<Value, String> {
-        self.post("/api/chat", &json!({ "user_id": user, "message": message, "model": model, "max_ctx": max_ctx }))
-    }
-
-    /// `workspace`: тека проєкту коду для цього чату ("" — без свого workspace).
-    pub fn agent(&self, user: &str, message: &str, workspace: &str, model: &str, max_ctx: Option<usize>, profile: &str) -> Result<Value, String> {
-        self.post("/api/agent", &json!({ "user_id": user, "message": message, "workspace": workspace, "model": model, "max_ctx": max_ctx, "profile": profile }))
+    fn stream_reply(&self, path: &str, body: &Value, mut update: impl FnMut(Value)) -> Result<Value, String> {
+        let response = self.agent.post(&self.url(path))
+            .header("Accept", "application/x-ndjson")
+            .send_json(body);
+        let mut response = response.map_err(|e| format!("немає з’єднання з сервером: {e}"))?;
+        if !response.status().is_success()
+            || response.headers().get("content-type").and_then(|v| v.to_str().ok()) != Some("application/x-ndjson")
+        {
+            return Self::handle(Ok(response));
+        }
+        for line in BufReader::new(response.body_mut().as_reader()).lines() {
+            let event: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            match event["kind"].as_str() {
+                Some("result") => return Ok(event["result"].clone()),
+                Some("error") => return Err(event["text"].as_str().unwrap_or("Помилка сервера").to_string()),
+                _ => update(event),
+            }
+        }
+        Err("З’єднання завершилося до отримання відповіді.".into())
     }
 
     pub fn set_workspace(&self, user: &str, path: &str) -> Result<Value, String> {
         let path = if path.trim().is_empty() { Value::Null } else { Value::String(path.trim().to_string()) };
         self.post("/api/workspace", &json!({ "user_id": user, "path": path }))
-    }
-
-    pub fn agent_confirm(&self, user: &str, run_id: &str, approve: bool) -> Result<Value, String> {
-        self.post("/api/agent/confirm", &json!({ "user_id": user, "run_id": run_id, "approve": approve }))
     }
 
     pub fn tool(&self, user: &str, tool: &str, args: Value) -> Result<Value, String> {
@@ -158,6 +168,30 @@ impl Client {
 }
 
 /// Запуск запиту у фоновому потоці; після відповіді UI перемальовується.
+pub fn spawn_reply(
+    tx: &Sender<Event>,
+    ctx: &egui::Context,
+    client: Client,
+    chat: String,
+    idx: usize,
+    path: &'static str,
+    body: Value,
+) {
+    let updates = tx.clone();
+    let repaint = ctx.clone();
+    spawn(tx, ctx, move || {
+        let res = client.stream_reply(path, &body, |event| {
+            let _ = updates.send(Event::Progress { chat: chat.clone(), idx, event });
+            repaint.request_repaint();
+        });
+        if path == "/api/chat" {
+            Event::Chat { chat, idx, res }
+        } else {
+            Event::Agent { chat, idx, res }
+        }
+    });
+}
+
 pub fn spawn(tx: &Sender<Event>, ctx: &egui::Context, f: impl FnOnce() -> Event + Send + 'static) {
     let tx = tx.clone();
     let ctx = ctx.clone();

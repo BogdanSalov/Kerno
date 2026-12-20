@@ -54,6 +54,7 @@ pub fn greedy_generate(
     while out.len() < max_new {
         let t = argmax(&model.step(st, last, allow_exit, stats).logits) as u32;
         out.push(t);
+        crate::progress::tokens(&out);
         last = t;
         if t == eos {
             break;
@@ -137,6 +138,7 @@ pub fn speculative_generate(
         match next {
             Some(t) => {
                 res.tokens.push(t);
+                crate::progress::tokens(&res.tokens);
                 last = t;
                 if t == eos {
                     break;

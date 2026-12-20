@@ -948,6 +948,10 @@ impl Engine {
         } else {
             cfg.max_new_simple
         };
+        crate::progress::decoder(|| {
+            let tok = Arc::clone(&tok);
+            Box::new(move |ids| tok.decode(ids).trim_end_matches('\u{FFFD}').to_owned())
+        });
         let res = if spec_on {
             let r = speculative_generate(
                 target,
@@ -1171,6 +1175,10 @@ impl Engine {
             sess.hf_draft_kv
                 .entry(name.clone())
                 .or_insert_with(|| d.new_state())
+        });
+        crate::progress::decoder(|| {
+            let hf = Arc::clone(&hf_arc);
+            Box::new(move |ids| hf.tok.decode(ids).trim_end_matches('\u{FFFD}').to_owned())
         });
         let (out, spec) = crate::hf_spec::generate(
             crate::hf_spec::Target {

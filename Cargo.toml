@@ -48,6 +48,7 @@ serde_json = "1"
 toml = "1"
 # Сервер і CLI
 axum = "0.8"
+futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.7", features = ["cors", "trace"] }
 tracing = "0.1"

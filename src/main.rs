@@ -375,16 +375,47 @@ async fn blocking<T: Send + 'static>(
     Ok(tokio::task::spawn_blocking(move || f(&mut guard)).await??)
 }
 
+const STREAM_TYPE: &str = "application/x-ndjson";
+
+async fn reply_with_progress<T: Send + serde::Serialize + 'static>(
+    headers: &HeaderMap,
+    engine: Shared,
+    f: impl FnOnce(&mut Engine) -> anyhow::Result<T> + Send + 'static,
+) -> Result<Response, AppError> {
+    if headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()) != Some(STREAM_TYPE) {
+        return Ok(Json(blocking(engine, f).await?).into_response());
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        let updates = tx.clone();
+        let result = blocking(engine, move |engine| {
+            kerno::progress::with_sink(move |event| {
+                let _ = updates.blocking_send(event);
+            }, || f(engine))
+        }).await;
+        let event = match result {
+            Ok(result) => serde_json::json!({"kind":"result", "result":result}),
+            Err(error) => serde_json::json!({"kind":"error", "text":error.0.to_string()}),
+        };
+        let _ = tx.send(event).await;
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let event = rx.recv().await?;
+        Some((Ok::<_, std::convert::Infallible>(format!("{event}\n")), rx))
+    });
+    Ok(([(axum::http::header::CONTENT_TYPE, STREAM_TYPE)], axum::body::Body::from_stream(stream)).into_response())
+}
+
 async fn chat(
     State(AppState { engine: e, .. }): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ChatReq>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
     if req.message.trim().is_empty() {
         return Err(anyhow::anyhow!("порожнє повідомлення").into());
     }
     let msg: String = req.message.chars().take(4000).collect();
-    let reply = blocking(e, move |e| e.chat_with_context(&req.user_id, &msg, req.model.as_deref(), req.max_ctx)).await?;
-    Ok(Json(reply))
+    reply_with_progress(&headers, e, move |e| e.chat_with_context(&req.user_id, &msg, req.model.as_deref(), req.max_ctx)).await
 }
 
 async fn end_session(
@@ -576,7 +607,7 @@ async fn agent(
     State(AppState { engine: e, workspaces, github_issues, .. }): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<ChatReq>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
     if req.message.trim().is_empty() {
         return Err(anyhow::anyhow!("порожнє повідомлення").into());
     }
@@ -603,15 +634,12 @@ async fn agent(
     } else {
         None
     };
-    Ok(Json(
-        blocking(e, move |e| {
+    reply_with_progress(&headers, e, move |e| {
             if let Some(ws) = ws {
                 e.set_workspace(&req.user_id, ws);
             }
             e.agent_with_profile(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), req.profile)
-        })
-        .await?,
-    ))
+    }).await
 }
 
 #[derive(Deserialize)]
@@ -649,14 +677,10 @@ struct ConfirmReq {
 
 async fn agent_confirm(
     State(AppState { engine: e, .. }): State<AppState>,
+    headers: HeaderMap,
     Json(r): Json<ConfirmReq>,
-) -> Result<impl IntoResponse, AppError> {
-    Ok(Json(
-        blocking(e, move |e| {
-            e.agent_confirm(&r.user_id, &r.run_id, r.approve)
-        })
-        .await?,
-    ))
+) -> Result<Response, AppError> {
+    reply_with_progress(&headers, e, move |e| e.agent_confirm(&r.user_id, &r.run_id, r.approve)).await
 }
 
 #[derive(Deserialize)]

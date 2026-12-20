@@ -43,3 +43,5 @@ pub mod tokenizer;
 #[cfg(feature = "train")]
 pub mod train;
 pub mod web;
+
+pub mod progress;
