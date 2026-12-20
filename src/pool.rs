@@ -82,6 +82,11 @@ pub fn load_bundle(opts: &HfOptions) -> Result<HfBundle> {
             quant: opts.quant,
         },
     )?;
+    let mut model = model;
+    model.kv_precision = opts.kv;
+    if opts.max_ctx > 0 {
+        model.cfg.max_ctx = model.cfg.max_ctx.min(opts.max_ctx);
+    }
     let tok = HfTokenizer::load(&opts.dir, &model.cfg)?;
     tracing::info!(
         "HF-модель {} ({}, {:.2}B параметрів, {}, ваги {:.0} МБ) завантажена за {:.1} с",

@@ -287,6 +287,8 @@ fn main() -> Result<()> {
                 system: system.clone(),
                 max_new: 0,
                 quant,
+                max_ctx: 0,
+                kv: Default::default(),
             };
             let b = kerno::pool::load_bundle(&opts)?;
             let store = hf_store(adapters_dir, &name);
