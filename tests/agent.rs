@@ -299,12 +299,61 @@ fn chat_context_is_capped_by_limit() {
     }
     let lowered = e.chat_with_context("u", msg, None, Some(80)).unwrap();
     assert!(lowered.stats.context_tokens <= 80);
-    let capped = e.chat_with_context("u", msg, None, Some(4096)).unwrap();
-    assert!(capped.stats.context_tokens <= 200);
     // Кеш не росте далі за ліміт (із запасом буфера на 256 токенів).
     let r = e.chat("u", msg).unwrap();
     assert!(r.stats.state_bytes <= first.max(1) * 4, "{} vs {first}", r.stats.state_bytes);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_hf_context_can_exceed_server_default_but_not_checkpoint_limit() {
+    let dir = model_dir("ctx-override");
+    let model_config = dir.join("config.json");
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(&model_config).unwrap()).unwrap();
+    cfg["max_position_embeddings"] = json!(4096);
+    std::fs::write(&model_config, cfg.to_string()).unwrap();
+    let mut engine = engine_ctx(&dir, Some(dir.clone()), 2048);
+    let hf = engine.info().hf.unwrap();
+    assert_eq!(hf.config.max_ctx, 4096);
+    assert_eq!(hf.default_context, 2048);
+
+    let msg = "x ".repeat(1150);
+    let auto = engine.agent_with_context("auto", &msg, None, None).unwrap();
+    assert_eq!(auto.status, AgentStatus::Error);
+    assert!(auto.answer.contains("2048 токенів"));
+    let explicit = engine.agent_with_context("selected", &msg, None, Some(4096)).unwrap();
+    assert_ne!(explicit.status, AgentStatus::Error, "{}", explicit.answer);
+    assert!(!explicit.steps.is_empty());
+
+    let chat = engine.chat_with_context("chat", &"x ".repeat(1200), None, Some(4096)).unwrap();
+    assert!(chat.stats.context_tokens > 2048);
+    let too_long = "x ".repeat(2300);
+    let limited = engine.agent_with_context("limited", &too_long, None, Some(8192)).unwrap();
+    assert_eq!(limited.status, AgentStatus::Error);
+    assert!(limited.answer.contains("4096 токенів"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn short_workspace_task_fits_by_shrinking_agent_prompt() {
+    use kerno::agent::{code::CodeConfig, system_prompt, tools};
+    use std::time::Duration;
+
+    let dir = model_dir("compact-prompt");
+    let mut engine = engine_ctx(&dir, Some(dir.clone()), 2048);
+    let model = HfModel::load(&dir, ScaleMode::Auto).unwrap();
+    let tokenizer = HfTokenizer::load(&dir, &model.cfg).unwrap();
+    let text = "x".repeat(40);
+    assert_eq!(tokenizer.encode(&text).unwrap().len(), 40);
+    let full_prompt = system_prompt(&tools::specs(false, true), "2026-01-01", "", false);
+    assert!(tokenizer.encode(&full_prompt).unwrap().len() > 2048);
+
+    let workspace = CodeConfig::new(&dir, &[], Duration::from_secs(5)).unwrap();
+    engine.set_workspace("short-task", Some(workspace));
+    let reply = engine.agent("short-task", &text).unwrap();
+    assert_ne!(reply.status, AgentStatus::Error, "{}", reply.answer);
+    assert!(!reply.steps.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

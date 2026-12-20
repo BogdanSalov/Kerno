@@ -194,8 +194,8 @@ struct Args {
     /// Максимум нових токенів у відповіді HF-моделі
     #[arg(long, default_value_t = 512)]
     hf_max_new: usize,
-    /// Ліміт контексту HF-моделі в токенах (0 — скільки дозволяє модель). Старі репліки
-    /// відкидаються, тож пам'ять KV-кешу не росте вище за ліміт
+    /// Контекст HF-моделі в режимі «Авто» (0 — максимум чекпойнта).
+    /// Явний max_ctx запиту може задати інший розмір у межах можливостей моделі.
     #[arg(long, env = "KERNO_CTX", default_value_t = 2048)]
     ctx: usize,
     /// Точність KV-кешу HF-моделі: int8 (~40 КБ/токен для BitNet 2B), f16 (~77 КБ), f32 (~154 КБ)
@@ -354,6 +354,8 @@ struct ChatReq {
     workspace: Option<String>,
     #[serde(default)]
     max_ctx: Option<usize>,
+    #[serde(default)]
+    profile: kerno::agent::AgentProfile,
 }
 
 #[derive(Deserialize)]
@@ -583,12 +585,21 @@ async fn agent(
         Some(p) => Some(workspaces.resolve(Some(p))?),
         None => None,
     };
-    let issue = if let Some(link) = github::IssueLink::from_message(&msg)? {
+    use github::AttachmentKind;
+    use kerno::agent::AgentProfile;
+    let link = github::GithubLink::from_message(&msg)?.filter(|link| match link.kind {
+        AttachmentKind::Issue => true,
+        AttachmentKind::PullRequest => matches!(req.profile, AgentProfile::Review | AgentProfile::RegressionTests | AgentProfile::Documentation),
+        AttachmentKind::ActionsRun => matches!(req.profile, AgentProfile::TestDiagnosis | AgentProfile::RegressionTests),
+    });
+    let attachment = if let Some(link) = link {
         if !github_issues {
             return Err(anyhow::anyhow!("імпорт GitHub вимкнено. Запустіть локальний сервер з --github-issues.").into());
         }
         github::check_local_request(&headers)?;
-        Some(link.load().await?)
+        let data = link.load().await?;
+        let url = msg.lines().next().unwrap_or_default();
+        Some(format!("Source: {url}\n{data}"))
     } else {
         None
     };
@@ -597,7 +608,7 @@ async fn agent(
             if let Some(ws) = ws {
                 e.set_workspace(&req.user_id, ws);
             }
-            e.agent_with_attachment(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, issue.as_deref())
+            e.agent_with_profile(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), req.profile)
         })
         .await?,
     ))

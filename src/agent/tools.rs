@@ -208,6 +208,30 @@ const SPECS: &[ToolSpec] = &[
         code: true,
     },
     ToolSpec {
+        name: "review_diff",
+        args: r#"{"path":"src (optional)"}"#,
+        description: "read the local staged and unstaged tracked diff against HEAD in the workspace",
+        dangerous: false, web: false, code: true,
+    },
+    ToolSpec {
+        name: "dependency_info",
+        args: r#"{"manifest":"Cargo.toml","name":"serde (optional)"}"#,
+        description: "inspect Cargo manifest declarations, a named dependency's locked versions and reverse dependencies",
+        dangerous: false, web: false, code: true,
+    },
+    ToolSpec {
+        name: "benchmark_compare",
+        args: r#"{"baseline":"before.json","candidate":"after.json"}"#,
+        description: "compare matching bench_agent.py reports, including correctness, elapsed time, tokens/s and peak RSS",
+        dangerous: false, web: false, code: true,
+    },
+    ToolSpec {
+        name: "benchmark_run",
+        args: r#"{"binary":"builds/baseline","candidate":"builds/candidate (optional)","model":"models/local","case":"failing_test (optional)","quant":"auto (optional)"}"#,
+        description: "run bench_agent.py with a local model and one or two local binaries; compare the pair with an identical scenario; requires confirmation",
+        dangerous: true, web: false, code: true,
+    },
+    ToolSpec {
         name: "run",
         args: r#"{"command": "cargo test"}"#,
         description: "run an allowed command in the project (cargo check/test/clippy, pytest, npm test, go test, git status/diff/log) and get the exit code and output",
@@ -602,7 +626,8 @@ pub fn run_tool(
             std::fs::remove_file(&p)?;
             done(format!("видалено {rel}"))
         }
-        "code_tree" | "code_search" | "code_symbol" | "code_read" | "code_edit" | "code_edit_batch" | "run" | "run_test" => {
+        "code_tree" | "code_search" | "code_symbol" | "code_read" | "code_edit" | "code_edit_batch" | "run" | "run_test"
+        | "review_diff" | "dependency_info" | "benchmark_compare" | "benchmark_run" => {
             let c = env
                 .code
                 .context("інструменти коду вимкнені: задайте workspace для чату або запустіть сервер з --agent-workspace DIR")?;
@@ -614,6 +639,72 @@ pub fn run_tool(
                 })
             };
             match name {
+                "review_diff" => {
+                    let scope = c.path(path, false)?;
+                    let rel = scope.strip_prefix(&c.root)?.to_str().context("некоректний шлях")?;
+                    let cmd = ["git", "--no-pager", "--literal-pathspecs", "diff", "--no-color",
+                        "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD", "--", rel]
+                        .map(str::to_owned);
+                    let mut args = cmd.to_vec();
+                    if rel.is_empty() { args.pop(); }
+                    let mut report = c.run_argv(&args, "git diff HEAD (tracked files)", MAX_OBSERVATION, true)?;
+                    if report.ok && !report.log.contains("diff --git") {
+                        report.summary.push_str("\nНемає змін у відстежуваних файлах для цього шляху. Нові невідстежувані файли не входять у diff.");
+                    }
+                    Ok(ToolOutcome::Report(report))
+                }
+                "dependency_info" => {
+                    let manifest = args["manifest"].as_str().unwrap_or("Cargo.toml");
+                    done(clip(&super::project_reports::dependencies(c, manifest, args["name"].as_str())?, MAX_OBSERVATION))
+                }
+                "benchmark_compare" => done(clip(&super::project_reports::compare(
+                    c, s_arg(args, "baseline")?, s_arg(args, "candidate")?,
+                )?, MAX_OBSERVATION)),
+                "benchmark_run" => {
+                    let script = c.path("scripts/bench_agent.py", true)?;
+                    let binary = c.path(s_arg(args, "binary")?, true)?;
+                    let model = c.path(s_arg(args, "model")?, true)?;
+                    anyhow::ensure!(script.is_file() && binary.is_file() && model.is_dir(), "потрібні файл скрипту, бінарник і тека моделі");
+                    let case = args["case"].as_str();
+                    let quant = args["quant"].as_str().unwrap_or("auto");
+                    anyhow::ensure!(case.is_none_or(|v| matches!(v, "scaffold" | "failing_test" | "issue")), "невідомий сценарій");
+                    anyhow::ensure!(matches!(quant, "auto" | "none" | "int8" | "int4"), "невідома квантизація");
+                    let mut argv = vec!["python3".into(), script.display().to_string(), "--binary".into(),
+                        binary.display().to_string(), "--model".into(), model.display().to_string(),
+                        "--quant".into(), quant.into()];
+                    if let Some(case) = case {
+                        argv.extend(["--case".into(), case.into()]);
+                    }
+                    let candidate = args.get("candidate").map(|value| {
+                        let path = c.path(value.as_str().context("candidate має бути шляхом")?, true)?;
+                        anyhow::ensure!(path.is_file(), "candidate має бути файлом");
+                        Ok::<_, anyhow::Error>(path)
+                    }).transpose()?;
+                    let description = match &candidate {
+                        Some(other) => format!("Порівняти benchmark у {}: {} і {}", c.root.display(), argv.join(" "), other.display()),
+                        None => format!("Запустити benchmark у {}: {}", c.root.display(), argv.join(" ")),
+                    };
+                    if !confirmed {
+                        return Ok(ToolOutcome::NeedsConfirm(description));
+                    }
+                    let Some(candidate) = candidate else {
+                        return Ok(ToolOutcome::Report(c.run_argv(&argv, &description, MAX_OBSERVATION, true)?));
+                    };
+                    let (before_report, before) = c.run_argv_capture(&argv, "Benchmark baseline", MAX_OBSERVATION, true)?;
+                    let before: Value = match serde_json::from_str(&before) {
+                        Ok(value) => value,
+                        Err(_) => return Ok(ToolOutcome::Report(before_report)),
+                    };
+                    argv[3] = candidate.display().to_string();
+                    let (after_report, after) = c.run_argv_capture(&argv, "Benchmark candidate", MAX_OBSERVATION, true)?;
+                    let summary = serde_json::from_str(&after).map_err(anyhow::Error::from)
+                        .and_then(|after| super::project_reports::compare_results(&before, &after));
+                    Ok(ToolOutcome::Report(super::code::CommandResult {
+                        ok: before_report.ok && after_report.ok && summary.is_ok(),
+                        summary: summary.unwrap_or_else(|err| format!("Не вдалося порівняти звіти: {err:#}")),
+                        log: format!("{}\n\n{}", before_report.log, after_report.log),
+                    }))
+                }
                 "code_tree" => done(clip(
                     &c.tree(path, num("depth").unwrap_or(2) as usize)?,
                     MAX_OBSERVATION,

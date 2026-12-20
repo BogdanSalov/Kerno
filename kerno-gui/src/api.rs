@@ -95,8 +95,8 @@ impl Client {
     }
 
     /// `workspace`: тека проєкту коду для цього чату ("" — без свого workspace).
-    pub fn agent(&self, user: &str, message: &str, workspace: &str, model: &str, max_ctx: Option<usize>) -> Result<Value, String> {
-        self.post("/api/agent", &json!({ "user_id": user, "message": message, "workspace": workspace, "model": model, "max_ctx": max_ctx }))
+    pub fn agent(&self, user: &str, message: &str, workspace: &str, model: &str, max_ctx: Option<usize>, profile: &str) -> Result<Value, String> {
+        self.post("/api/agent", &json!({ "user_id": user, "message": message, "workspace": workspace, "model": model, "max_ctx": max_ctx, "profile": profile }))
     }
 
     pub fn set_workspace(&self, user: &str, path: &str) -> Result<Value, String> {
