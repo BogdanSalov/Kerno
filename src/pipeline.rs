@@ -14,7 +14,7 @@ use crate::agent::tasks::{Task, TaskStore};
 use crate::agent::tools::{self, now_line, run_tool, ToolEnv, ToolOutcome, ToolSpec};
 use crate::agent::{system_prompt, AgentReply, AgentRun, AgentStatus, HfLlm, Limits};
 use crate::checkpoint;
-use crate::hf::{sample, HfModel, HfQuant, HfState, HfTokenizer, Sampling, ScaleMode};
+use crate::hf::{sample, HfModel, HfQuant, HfState, HfTokenizer, KvPrecision, Sampling, ScaleMode};
 use crate::hf_lora::HfLora;
 use crate::pool::{HfPool, RolesConfig};
 use crate::router::{route_role, Role};
@@ -132,7 +132,16 @@ pub struct HfOptions {
     pub max_new: usize,
     /// Квантизація дійсних ваг під час завантаження (int4 — щоб 7–9B влізли в ~5 ГБ).
     pub quant: HfQuant,
+    /// Ліміт контексту в токенах (0 — скільки дозволяє модель). Коли діалог не влазить,
+    /// найстаріші репліки відкидаються, і KV-кеш більше не росте.
+    pub max_ctx: usize,
+    /// Точність KV-кешу.
+    pub kv: KvPrecision,
 }
+
+/// Скільки чатів тримають KV-кеш одночасно. В інших кеш звільняється (історія лишається,
+/// і при поверненні в чат вона подається в модель заново).
+pub const HOT_CHATS: usize = 3;
 
 /// Завантажена HF-модель з токенізатором.
 pub struct HfBundle {
@@ -234,6 +243,8 @@ struct UserSession {
     mem_mtime: Option<std::time::SystemTime>,
     /// Проєкт коду цього чату (замість --agent-workspace).
     workspace: Option<crate::agent::code::CodeConfig>,
+    /// Коли чат востаннє працював з KV-кешем HF-моделі (для звільнення кешу неактивних чатів).
+    kv_used: Instant,
 }
 
 pub struct Engine {
@@ -553,6 +564,7 @@ impl Engine {
                 agent_rng: Rng::new(self.cfg.seed ^ 0xa9e7),
                 mem_mtime: mtime,
                 workspace: None,
+                kv_used: Instant::now(),
             };
             self.users.insert(user.to_string(), s);
         }
@@ -1009,6 +1021,7 @@ impl Engine {
         let log = self.sessions.clone();
         let web = self.web.clone();
         let sess = self.session(&user);
+        sess.kv_used = Instant::now();
 
         let r = route(message);
         let complex = r.complexity == Complexity::Complex;
@@ -1058,8 +1071,10 @@ impl Engine {
         let lora_ref = lora.as_ref().map(|l| &*l.1);
         let max_new = hf.opts.max_new;
         let max_ctx = hf.model.cfg.max_ctx;
-        // Якщо діалог не влазить у контекст, відкидаємо найстаріші пари реплік.
+        // Якщо діалог не влазить у контекст, відкидаємо найстаріші пари реплік — одразу із
+        // запасом (до ¾ ліміту), щоб префікс не зсувався і кеш не перераховувався щоразу.
         let mut skip = 0;
+        let mut limit = max_ctx;
         let ids = loop {
             let mut msgs = Vec::new();
             if let Some(sys) = &hf.opts.system {
@@ -1068,13 +1083,14 @@ impl Engine {
             msgs.extend(history[skip..].iter().cloned());
             msgs.push(("user".to_string(), user_turn.clone()));
             let mut ids = hf.tok.encode(&hf.tok.render(&msgs)?)?;
-            if ids.len() + max_new <= max_ctx || skip >= history.len() {
+            if ids.len() + max_new <= limit || skip >= history.len() {
                 let keep = max_ctx.saturating_sub(max_new).max(1);
                 if ids.len() > keep {
                     ids.drain(..ids.len() - keep);
                 }
                 break ids;
             }
+            limit = max_ctx * 3 / 4;
             skip += 2;
         };
         history.drain(..skip.min(history.len()));
@@ -1085,8 +1101,7 @@ impl Engine {
             .take_while(|(a, b)| a == b)
             .count()
             .min(ids.len() - 1);
-        let kv_dim = hf.model.kv_dim();
-        state.truncate(lcp, kv_dim);
+        state.truncate(lcp);
         let t_prefill = Instant::now();
         let mut logits = hf.model.feed_lora(state, &ids[lcp..], lora_ref);
         let prefill_ms = t_prefill.elapsed().as_millis();
@@ -1110,9 +1125,13 @@ impl Engine {
             out.len() as f32 / gen_s.max(1e-3)
         );
         let reply = hf.tok.decode(&out).trim().to_string();
+        // В історію йде саме повідомлення: факти пам'яті й результати пошуку потрібні лише
+        // для поточної відповіді, а інакше вони накопичувалися б у контексті з кожною реплікою.
         let (state_bytes, context_tokens) = (state.bytes(), state.pos());
-        history.push(("user".into(), user_turn));
+        history.push(("user".into(), message.to_string()));
         history.push(("assistant".into(), reply.clone()));
+        self.evict_idle_kv(&user);
+        let sess = self.session(&user);
 
         let memory_writes = extract_facts(message)
             .into_iter()
@@ -1161,6 +1180,35 @@ impl Engine {
                 millis: started.elapsed().as_millis(),
             },
         })
+    }
+
+    /// Звільняє KV-кеш HF-моделі в чатах, з якими давно не працювали: гарячими лишаються
+    /// [`HOT_CHATS`] найсвіжіших (зокрема `current`). Історія діалогу зберігається.
+    fn evict_idle_kv(&mut self, current: &str) {
+        let mut hot: Vec<(&String, Instant)> = self
+            .users
+            .iter()
+            .filter(|(k, s)| {
+                k.as_str() != current
+                    && (s.hf_kv.values().any(|h| h.pos() > 0) || !s.agent_kv.is_empty())
+            })
+            .map(|(k, s)| (k, s.kv_used))
+            .collect();
+        hot.sort_by(|a, b| b.1.cmp(&a.1));
+        let cold: Vec<String> = hot
+            .into_iter()
+            .skip(HOT_CHATS.saturating_sub(1))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in cold {
+            if let Some(s) = self.users.get_mut(&k) {
+                s.hf_kv.clear();
+                // Незавершене завдання агента тримає свій кеш, доки чекає підтвердження.
+                if s.agent_run.is_none() {
+                    s.agent_kv.clear();
+                }
+            }
+        }
     }
 
     /// Кінець сесії: «сон» пам'яті й скидання робочої пам'яті (стану).
@@ -1348,7 +1396,9 @@ impl Engine {
         let dir = self.agent_dir(user);
         let mem_path = self.memory_path(user);
         let log = self.sessions.clone();
+        self.evict_idle_kv(user);
         let sess = self.session(user);
+        sess.kv_used = Instant::now();
         let tokens_before = run.tokens;
         let status = {
             let mut env = ToolEnv {
