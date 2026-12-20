@@ -830,8 +830,8 @@ impl App {
         let mut check = false;
         let chat = &mut self.chats[self.current];
         let recent: Vec<String> = recent.into_iter().filter(|w| *w != chat.workspace).collect();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&chat.title).strong().size(16.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Label::new(RichText::new(&chat.title).strong().size(16.0)).truncate());
             if ui.small_button("✏").on_hover_text("Перейменувати чат").clicked() {
                 self.renaming = Some((chat.id.clone(), chat.title.clone()));
                 self.settings.show_chats = true;
@@ -871,13 +871,13 @@ impl App {
         if !chat.agent {
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("📁 Workspace");
             let editing = chat.ws_edit.get_or_insert_with(|| chat.workspace.clone());
             let r = ui.add(
                 egui::TextEdit::singleline(editing)
                     .hint_text("/шлях/до/проєкту на машині сервера")
-                    .desired_width((ui.available_width() - if recent.is_empty() { 220.0 } else { 320.0 }).max(140.0)),
+                    .desired_width((ui.available_width() - 24.0).clamp(80.0, 420.0)),
             );
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             match &chat.ws_status {
@@ -1055,7 +1055,7 @@ impl App {
                     Msg::User(t) => {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                             bubble(ui, ui.visuals().selection.bg_fill.gamma_multiply(0.6), width * 0.75, |ui| {
-                                ui.add(egui::Label::new(RichText::new(t.as_str()).color(Color32::WHITE)).selectable(true));
+                                ui.add(egui::Label::new(RichText::new(t.as_str()).color(Color32::WHITE)).wrap().selectable(true));
                             });
                         });
                     }
@@ -1075,7 +1075,7 @@ impl App {
                                 return;
                             }
                             if b.error {
-                                ui.add(egui::Label::new(RichText::new(b.text.as_str()).color(Color32::from_rgb(230, 90, 80))).selectable(true));
+                                ui.add(egui::Label::new(RichText::new(b.text.as_str()).color(Color32::from_rgb(230, 90, 80))).wrap().selectable(true));
                             } else {
                                 rich_text(ui, &b.text, idx);
                             }
@@ -1094,7 +1094,7 @@ impl App {
                                             .id_salt(("agent-log-scroll", idx, step))
                                             .max_height(240.0)
                                             .show(ui, |ui| {
-                                                ui.add(egui::Label::new(RichText::new(log).monospace()).selectable(true));
+                                                ui.add(egui::Label::new(RichText::new(log).monospace()).wrap().selectable(true));
                                             });
                                     });
                             }
@@ -1105,7 +1105,7 @@ impl App {
                                         .id_salt(("confirmation", idx))
                                         .max_height(240.0)
                                         .show(ui, |ui| {
-                                            ui.add(egui::Label::new(RichText::new(desc).monospace()).selectable(true));
+                                            ui.add(egui::Label::new(RichText::new(desc).monospace()).wrap().selectable(true));
                                         });
                                     ui.horizontal(|ui| {
                                         if b.confirm_busy {
@@ -1123,7 +1123,7 @@ impl App {
                                 });
                             }
                             let Some(turn) = b.turn_id.clone() else { return };
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.small_button("Копіювати").on_hover_text("Копіювати відповідь").clicked() {
                                     ui.ctx().copy_text(b.text.clone());
                                 }
@@ -1145,7 +1145,7 @@ impl App {
                                     let r = ui.add(
                                         egui::TextEdit::singleline(&mut b.fix_text)
                                             .hint_text("Як мала б звучати відповідь… (Enter — зберегти)")
-                                            .desired_width(ui.available_width() - 90.0),
+                                            .desired_width((ui.available_width() - 90.0).max(40.0)),
                                     );
                                     if std::mem::take(&mut b.fix_focus) {
                                         r.request_focus();
@@ -1339,7 +1339,7 @@ fn rich_text(ui: &mut egui::Ui, text: &str, idx: usize) {
         if !is_code {
             let t = part.trim_matches('\n');
             if !t.is_empty() {
-                ui.add(egui::Label::new(t).selectable(true));
+                ui.add(egui::Label::new(t).wrap().selectable(true));
             }
             continue;
         }
@@ -1356,9 +1356,14 @@ fn rich_text(ui: &mut egui::Ui, text: &str, idx: usize) {
                         }
                     });
                 });
-                egui::ScrollArea::horizontal().id_salt(("code", idx, n)).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(part.as_str()).monospace()).extend().selectable(true));
-                });
+                egui::ScrollArea::both()
+                    .id_salt(("code", idx, n))
+                    .max_width(ui.available_width())
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(part.as_str()).monospace()).extend().selectable(true));
+                    });
             });
     }
 }
@@ -1413,7 +1418,7 @@ const WELCOME: &str = "Це десктоп-чат для сервера Kerno. �
 
 fn bubble(ui: &mut egui::Ui, fill: Color32, max_w: f32, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().fill(fill).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-        ui.set_max_width(max_w);
+        ui.set_width((max_w - 24.0).max(0.0));
         add(ui);
     });
 }
@@ -1525,13 +1530,14 @@ impl eframe::App for App {
             self.top_bar(ui);
             ui.add_space(4.0);
         });
-        if self.settings.show_chats {
+        let screen_width = ui.available_width();
+        if self.settings.show_chats && screen_width >= 600.0 {
             egui::Panel::left("chats").resizable(true).default_size(230.0).min_size(170.0).show(ui, |ui| {
                 ui.add_space(6.0);
                 self.chats_panel(ui);
             });
         }
-        if self.settings.show_side {
+        if self.settings.show_side && screen_width >= 850.0 {
             egui::Panel::right("side").resizable(true).default_size(300.0).min_size(220.0).show(ui, |ui| {
                 ui.add_space(6.0);
                 self.side_panel(ui);
@@ -1604,6 +1610,30 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_messages_and_code_do_not_expand_bubble() {
+        let ctx = egui::Context::default();
+        for width in [280.0, 600.0, 1000.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))),
+                ..Default::default()
+            };
+            let mut bubble_width = 0.0;
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let response = egui::Frame::new().show(ui, |ui| {
+                        bubble(ui, egui::Color32::GRAY, width * 0.75, |ui| {
+                            rich_text(ui, &format!("{}\n\n```bash\n{}\n```", "long-command".repeat(200), "arg".repeat(800)), 0);
+                        });
+                    });
+                    bubble_width = response.response.rect.width();
+                });
+            });
+            output.textures_delta.clear();
+            assert!(bubble_width <= width * 0.75 + 1.0, "width {width}: bubble {bubble_width}");
+        }
+    }
+
     use super::*;
 
     #[test]
