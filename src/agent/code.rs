@@ -627,6 +627,18 @@ impl CodeConfig {
 
     pub(super) fn run_diagnostic(&self, cmd: &str, max_chars: usize) -> Result<CommandResult> {
         let args = self.parse_command(cmd)?;
+        self.run_argv(&args, cmd, max_chars, false)
+    }
+
+    pub(super) fn run_argv(
+        &self, args: &[String], cmd: &str, max_chars: usize, stdout_summary: bool,
+    ) -> Result<CommandResult> {
+        self.run_argv_capture(args, cmd, max_chars, stdout_summary).map(|(report, _)| report)
+    }
+
+    pub(super) fn run_argv_capture(
+        &self, args: &[String], cmd: &str, max_chars: usize, stdout_summary: bool,
+    ) -> Result<(CommandResult, String)> {
         let started = Instant::now();
         let mut child = Command::new(&args[0])
             .args(&args[1..])
@@ -679,12 +691,16 @@ impl CodeConfig {
             ),
             None => format!("$ {cmd}\nперервано: тайм-аут {} с", self.timeout.as_secs()),
         };
-        let important = diagnostics(&stdout, &stderr);
-        Ok(CommandResult {
+        let important = if stdout_summary && !stdout.trim().is_empty() {
+            stdout.clone()
+        } else {
+            diagnostics(&stdout, &stderr)
+        };
+        Ok((CommandResult {
             ok: status.is_some_and(|s| s.success()),
             summary: format!("{head}\n{}", super::tools::clip(&important, max_chars.saturating_sub(head.chars().count() + 1))),
             log: format!("{head}\n\n[stdout]\n{stdout}\n[stderr]\n{stderr}"),
-        })
+        }, stdout))
     }
 
 }

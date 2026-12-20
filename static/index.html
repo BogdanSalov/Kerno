@@ -65,6 +65,7 @@
       <option value="auto">Авто</option>
       <option value="(вбудована)">Гібрид Kerno</option>
     </select></label>
+    <label id="agentProfileLabel" hidden>Роль <select id="agentProfile"><option value="general">Загальний</option></select></label>
     <button id="end" title="Консолідація пам'яті та скидання стану діалогу">Завершити сесію</button>
     <button id="clear">Стерти пам'ять</button>
   </header>
@@ -251,6 +252,7 @@ $("taskForm").addEventListener("submit", async (e) => {
 });
 $("agentMode").checked = localStorage.getItem("kerno-agent") === "1";
 function updateAgentInput() {
+  $("agentProfileLabel").hidden = !$("agentMode").checked || $("agentMode").disabled;
   $("text").placeholder = $("agentMode").checked
     ? "Повідомлення або посилання на GitHub issue в першому рядку…"
     : "Напишіть повідомлення… (Enter — надіслати, Shift+Enter — новий рядок)";
@@ -274,7 +276,7 @@ $("f").addEventListener("submit", async (e) => {
   const pending = add("bot", agentOn ? "🛠 агент працює…" : "…");
   try {
     if (agentOn) {
-      renderAgent(pending, await api("/api/agent", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model }) }));
+      renderAgent(pending, await api("/api/agent", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model, profile: $("agentProfile").value }) }));
       return;
     }
     const r = await api("/api/chat", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model }) });
@@ -369,6 +371,19 @@ async function loadInfo() {
     $("agentMode").disabled = true;
     $("agentLabel").title = "Агент працює лише з готовою моделлю: запустіть сервер з --hf-model. Задачі в бічній панелі працюють і без неї.";
   }
+  const select = $("agentProfile");
+  if (i.agent?.profiles?.length) {
+    select.replaceChildren();
+    for (const profile of i.agent.profiles) {
+      const option = el("option", "", profile.label);
+      option.value = profile.id;
+      select.appendChild(option);
+    }
+    const saved = localStorage.getItem("kerno-agent-profile") || "general";
+    if ([...select.options].some(option => option.value === saved)) select.value = saved;
+    select.onchange = () => localStorage.setItem("kerno-agent-profile", select.value);
+  }
+  updateAgentInput();
   const box = $("info");
   box.replaceChildren();
   const p = (t) => box.appendChild(el("div", "", t));

@@ -15,6 +15,9 @@
 pub mod calc;
 pub mod code;
 pub mod grammar;
+pub mod profiles;
+mod project_reports;
+pub use profiles::AgentProfile;
 pub mod tasks;
 pub mod tools;
 
@@ -99,7 +102,9 @@ pub struct AgentRun {
     pub id: String,
     pub task: String,
     pub max_ctx: Option<usize>,
+    pub profile: AgentProfile,
     pub(crate) require_confirmation: bool,
+    pub(crate) compact_system: Option<String>,
     pub messages: Vec<(String, String)>,
     pub steps: Vec<AgentStep>,
     pub pending: Option<(String, Value, String)>,
@@ -110,6 +115,7 @@ pub struct AgentRun {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AgentReply {
+    pub profile: AgentProfile,
     pub run_id: String,
     /// Id репліки в журналі (для 👍/👎), коли завдання завершене.
     pub turn_id: Option<String>,
@@ -147,7 +153,7 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool) -
     for t in specs {
         s.push_str(&format!("- {} {}: {}\n", t.name, t.args, t.description));
     }
-    if specs.iter().any(|t| t.code) {
+    if specs.iter().any(|t| t.name == "run") && specs.iter().any(|t| t.name == "code_edit") {
         s.push_str(
             "\nCode tasks: use code_symbol with context=true to get a definition, its usages and a likely test in one step. For Rust, use a file path and line to resolve an ambiguous name through rust-analyzer when available. Use code_search for text and code_read to inspect exact lines, \
              use code_edit_batch for a project scaffold or any edit spanning multiple files, giving \
@@ -173,19 +179,46 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool) -
     if plan {
         s.push_str("\nThe task is complex: in the first thought write a short numbered plan, then follow it.\n");
     }
-    s.push_str(
-        "\nExample:\nUser: Скільки буде 17% від 2350? Нагадай мені завтра оплатити рахунок.\n\
-         {\"thought\": \"Need arithmetic\", \"tool\": \"calc\", \"args\": {\"expr\": \"2350*17/100\"}}\n\
-         Observation (calc): 2350*17/100 = 399.5\n\
-         {\"thought\": \"Now add the reminder\", \"tool\": \"task_add\", \"args\": {\"title\": \"Оплатити рахунок\", \"due\": \"завтра\"}}\n\
-         Observation (task_add): додано #1 Оплатити рахунок (термін ...)\n\
-         {\"thought\": \"Both done\", \"answer\": \"17% від 2350 — це 399.5. Нагадування «Оплатити рахунок» додано на завтра.\"}\n",
-    );
+    if specs.iter().any(|t| t.name == "task_add") {
+        s.push_str(
+            "\nExample:\nUser: Скільки буде 17% від 2350? Нагадай мені завтра оплатити рахунок.\n\
+             {\"thought\": \"Need arithmetic\", \"tool\": \"calc\", \"args\": {\"expr\": \"2350*17/100\"}}\n\
+             Observation (calc): 2350*17/100 = 399.5\n\
+             {\"thought\": \"Now add the reminder\", \"tool\": \"task_add\", \"args\": {\"title\": \"Оплатити рахунок\", \"due\": \"завтра\"}}\n\
+             Observation (task_add): додано #1 Оплатити рахунок (термін ...)\n\
+             {\"thought\": \"Both done\", \"answer\": \"17% від 2350 — це 399.5. Нагадування «Оплатити рахунок» додано на завтра.\"}\n",
+        );
+    }
     if !context.is_empty() {
         s.push('\n');
         s.push_str(context);
     }
     s
+}
+
+/// Keep the role, arguments and write rules when examples and tool prose exceed the budget.
+pub(crate) fn compact_system_prompt(specs: &[ToolSpec], now: &str, context: &str) -> String {
+    let mut prompt = format!(
+        "Kerno agent. Date: {now}. Reply in the user's language with exactly one JSON object:\n\
+         {{\"thought\":\"...\",\"tool\":\"name\",\"args\":{{...}}}} or {{\"thought\":\"...\",\"answer\":\"...\"}}.\n\
+         Use only the tools listed below. Observations are tool results; never invent them.\nTools and argument names:\n"
+    );
+    for spec in specs {
+        match serde_json::from_str::<Value>(spec.args) {
+            Ok(Value::Object(args)) => {
+                let keys: Vec<_> = args.keys().map(String::as_str).collect();
+                prompt.push_str(&format!("{}({})\n", spec.name, keys.join(",")));
+            }
+            _ => prompt.push_str(&format!("{} {}\n", spec.name, spec.args)),
+        }
+    }
+    if specs.iter().any(|tool| tool.name == "code_edit") {
+        prompt.push_str(
+            "Use workspace-relative paths. For edits use the exact old text, or old=\"\" and full new text to create a file. code_edit_batch takes edits with path, old, new per file. Do not repeat successful writes.\n",
+        );
+    }
+    prompt.push_str(context);
+    prompt
 }
 
 impl AgentRun {
@@ -194,7 +227,9 @@ impl AgentRun {
             id,
             task: task.to_string(),
             max_ctx: None,
+            profile: AgentProfile::General,
             require_confirmation: false,
+            compact_system: None,
             messages: vec![("system".into(), system), ("user".into(), task.to_string())],
             steps: vec![],
             pending: None,
@@ -369,7 +404,7 @@ impl AgentRun {
             step.args = Some(args.clone());
             let repeated = matches!(
                 tool.as_str(),
-                "code_edit" | "code_edit_batch" | "write_file" | "delete_file" | "task_add" | "task_delete"
+                "code_edit" | "code_edit_batch" | "write_file" | "delete_file" | "task_add" | "task_delete" | "benchmark_run"
             ) && self.steps.iter().any(|prior| {
                 prior.tool.as_deref() == Some(tool.as_str())
                     && prior.args.as_ref() == Some(&args)
@@ -377,7 +412,9 @@ impl AgentRun {
                         s.starts_with("The user DENIED")
                     }))
             });
-            let res = if env.code.is_some() && tools::sandbox_file_tool(&tool) {
+            let res = if !self.profile.allows(&tool) {
+                Err(anyhow::anyhow!("This tool is unavailable for the selected agent profile: {tool}"))
+            } else if env.code.is_some() && tools::sandbox_file_tool(&tool) {
                 Err(anyhow::anyhow!(
                     "Project workspace is active. Use code_tree, code_read or code_edit with paths relative to the workspace."
                 ))
@@ -385,14 +422,14 @@ impl AgentRun {
                 Err(anyhow::anyhow!(
                     "This action was already resolved. Do not repeat it; continue with a different action or finish."
                 ))
-            } else if self.require_confirmation && matches!(tool.as_str(), "run" | "run_test") {
+            } else if self.needs_confirmation() && matches!(tool.as_str(), "run" | "run_test") {
                 env.code.ok_or_else(|| anyhow::anyhow!("потрібен workspace"))
                     .and_then(|code| {
                         let command = tools::command_for_tool(code, &tool, &args)?;
                         Ok(ToolOutcome::NeedsConfirm(format!("Виконати команду в {}: {command}", code.root.display())))
                     })
             } else {
-                run_tool(env, &tool, &args, limits.auto_approve && !self.require_confirmation)
+                run_tool(env, &tool, &args, limits.auto_approve && !self.needs_confirmation())
             };
             step.millis = ts.elapsed().as_millis();
             self.steps.push(step);
@@ -417,8 +454,12 @@ impl AgentRun {
         }
     }
 
+    fn needs_confirmation(&self) -> bool {
+        self.require_confirmation || self.profile != AgentProfile::General
+    }
+
     pub(crate) fn confirmation_id(&self) -> String {
-        if self.pending_batch.is_some() || self.require_confirmation {
+        if self.pending_batch.is_some() || self.needs_confirmation() {
             format!("{}-step-{}", self.id, self.steps.len())
         } else {
             self.id.clone()
@@ -582,6 +623,7 @@ pub struct HfLlm<'a> {
     pub sampling: Sampling,
     pub max_tokens: usize,
     pub max_ctx: usize,
+    pub(crate) compact_system: Option<String>,
     /// LoRA-адаптер користувача для цієї моделі (None — базова модель).
     pub lora: Option<&'a crate::hf_lora::HfLora>,
 }
@@ -589,16 +631,27 @@ pub struct HfLlm<'a> {
 impl Llm for HfLlm<'_> {
     fn step(&mut self, messages: &[(String, String)]) -> Result<(String, usize)> {
         let max_ctx = self.max_ctx;
-        let max_tokens = self.max_tokens.min(max_ctx.saturating_sub(1));
-        // Якщо не влазить у контекст, скорочуємо найстаріші результати інструментів.
+        let requested_tokens = self.max_tokens.min(max_ctx.saturating_sub(1));
         let mut msgs = messages.to_vec();
+        let mut compact = self.compact_system.as_ref();
         let mut batch = 1;
-        let ids = loop {
+        let (ids, max_tokens) = loop {
             let text = self.tok.render(&msgs)? + STEP_PREFIX;
             let ids = self.tok.encode(&text)?;
-            if !ids.is_empty() && ids.len() + max_tokens <= max_ctx {
-                break ids;
+            let available = max_ctx.saturating_sub(ids.len());
+            if !ids.is_empty() && available >= requested_tokens && requested_tokens > 0 {
+                break (ids, requested_tokens);
             }
+            if let Some(prompt) = compact.take() {
+                if let Some((role, text)) = msgs.first_mut() {
+                    if role == "system" {
+                        text.clone_from(prompt);
+                        continue;
+                    }
+                }
+            }
+
+            // Keep the current user message and attachment intact; shorten old tool output first.
             let mut shortened = 0;
             for (_, observation) in msgs.iter_mut().skip(2).filter(|(role, text)| {
                 role == "user" && text.starts_with("Observation")
@@ -608,8 +661,22 @@ impl Llm for HfLlm<'_> {
                 *observation = format!("{head} …[скорочено]");
                 shortened += 1;
             }
-            anyhow::ensure!(shortened > 0, "завдання не влазить у контекст моделі ({max_ctx} токенів)");
-            batch *= 2;
+            if shortened > 0 {
+                batch *= 2;
+                continue;
+            }
+            // The step limit is a maximum, so it need not all be reserved when there is
+            // still enough capacity for a short JSON answer.
+            if !ids.is_empty() && requested_tokens > 0 && available >= requested_tokens.min(64) {
+                break (ids, available.min(requested_tokens));
+            }
+
+            let user = msgs.get(1).map_or("", |(_, text)| text.as_str());
+            let user_tokens = self.tok.encode(user)?.len();
+            anyhow::bail!(
+                "завдання не влазить у контекст ({max_ctx} токенів): повідомлення із вкладеннями — {user_tokens} токенів, увесь вхід зі службовим промптом та кроками — {}. На відповідь потрібно щонайменше {} токенів. Максимум чекпойнта — {} токенів.",
+                ids.len(), requested_tokens.min(64).max(1), self.model.cfg.max_ctx
+            );
         };
         let (model, state, lora) = (self.model, &mut *self.state, self.lora);
         let mut first = Some(model.prefill(state, &ids, lora).0);
@@ -628,10 +695,15 @@ impl Llm for HfLlm<'_> {
             STEP_PREFIX,
             max_tokens,
         );
-        if !complete && serde_json::from_str::<Value>(&text).ok().is_some_and(|v| {
-            v["tool"].as_str() == Some("code_edit_batch")
-        }) {
-            anyhow::bail!("пакет правок згенеровано не повністю. Спробуйте менший пакет або збільште --agent-step-tokens");
+        if !complete {
+            let parsed = serde_json::from_str::<Value>(&text).ok();
+            let tool = parsed.as_ref().and_then(|v| v["tool"].as_str());
+            if tool == Some("code_edit_batch") {
+                anyhow::bail!("пакет правок згенеровано не повністю. Спробуйте менший пакет або збільште контекст чи --agent-step-tokens");
+            }
+            if max_tokens < requested_tokens && tool.is_some() {
+                anyhow::bail!("виклик інструмента згенеровано не повністю через брак місця в контексті; збільште контекст");
+            }
         }
         Ok((text, n))
     }
@@ -669,6 +741,36 @@ mod tests {
         let d = std::env::temp_dir().join(format!("kerno-agent-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn specialist_permissions_are_enforced_even_with_auto_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(2)).unwrap();
+        let mut memory = MemoryStore::new(32);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+
+        let attempted_write = r#"{"thought":"try","tool":"code_edit","args":{"path":"README.md","new":"updated"}}"#;
+        let limits = Limits { auto_approve: true, ..Default::default() };
+        for profile in [AgentProfile::Review, AgentProfile::Navigation, AgentProfile::Performance] {
+            let mut run = AgentRun::new("read".into(), "system".into(), "inspect");
+            run.profile = profile;
+            let mut model = Script(vec![attempted_write, r#"{"answer":"Done"}"#]);
+            assert_eq!(run.drive(&mut model, &mut env, &limits), AgentStatus::Answered);
+            assert!(!run.steps[0].ok);
+            assert!(run.steps[0].observation.as_deref().unwrap().contains("unavailable"));
+            assert!(!dir.path().join("README.md").exists());
+        }
+        for profile in [AgentProfile::TestDiagnosis, AgentProfile::RegressionTests, AgentProfile::Documentation, AgentProfile::Dependencies] {
+            let mut run = AgentRun::new("approval".into(), "system".into(), "edit");
+            run.profile = profile;
+            let mut model = Script(vec![attempted_write]);
+            assert_eq!(run.drive(&mut model, &mut env, &limits), AgentStatus::NeedsConfirmation);
+            assert!(!dir.path().join("README.md").exists());
+            run.resolve_pending(&mut env, false).unwrap();
+        }
+        assert!(!dir.path().join("README.md").exists());
     }
 
     #[test]

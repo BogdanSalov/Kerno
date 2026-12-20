@@ -82,6 +82,8 @@ struct Chat {
     titled: bool,
     log: Vec<Msg>,
     agent: bool,
+    #[serde(default = "default_agent_profile")]
+    agent_profile: String,
     /// Тека проєкту коду для агента (шлях на машині сервера); порожньо — без неї.
     workspace: String,
     #[serde(default)]
@@ -97,6 +99,10 @@ struct Chat {
     ws_edit: Option<String>,
 }
 
+fn default_agent_profile() -> String {
+    "general".into()
+}
+
 impl Default for Chat {
     fn default() -> Self {
         Self {
@@ -105,6 +111,7 @@ impl Default for Chat {
             titled: false,
             log: Vec::new(),
             agent: false,
+            agent_profile: default_agent_profile(),
             workspace: String::new(),
             max_ctx: None,
             input: String::new(),
@@ -342,6 +349,7 @@ impl App {
         chat.busy = true;
         let (id, ws) = (chat.id.clone(), chat.workspace.clone());
         let max_ctx = chat.max_ctx;
+        let profile = chat.agent_profile.clone();
         // Свіжий чат — угору списку.
         let cur = self.current;
         if cur != 0 {
@@ -352,7 +360,7 @@ impl App {
         let model = if agent && self.msg_model == "(вбудована)" { "auto" } else { &self.msg_model };
         let (c, key, m) = (self.client.clone(), self.chat_key(&id), model.to_owned());
         if agent {
-            api::spawn(&self.tx, ctx, move || Event::Agent { chat: id, idx, res: c.agent(&key, &text, &ws, &m, max_ctx) });
+            api::spawn(&self.tx, ctx, move || Event::Agent { chat: id, idx, res: c.agent(&key, &text, &ws, &m, max_ctx, &profile) });
         } else {
             api::spawn(&self.tx, ctx, move || Event::Chat { chat: id, idx, res: c.chat(&key, &text, &m, max_ctx) });
         }
@@ -808,6 +816,11 @@ impl App {
     fn chat_header(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let avail = self.agent_available();
+        let profiles: Vec<_> = self.info.as_ref()
+            .and_then(|info| info["agent"]["profiles"].as_array())
+            .into_iter().flatten()
+            .filter_map(|profile| Some((profile["id"].as_str()?, profile["label"].as_str()?)))
+            .collect();
         let recent: Vec<String> = {
             let mut v: Vec<String> = self.chats.iter().map(|c| c.workspace.clone()).filter(|w| !w.is_empty()).collect();
             v.sort();
@@ -829,6 +842,17 @@ impl App {
             } else {
                 "Агент працює лише з готовою моделлю Hugging Face: виберіть її в списку «Модель»"
             });
+            if chat.agent && !profiles.is_empty() {
+                let selected = profiles.iter().find(|(id, _)| *id == chat.agent_profile)
+                    .map_or("Загальний", |(_, label)| *label);
+                egui::ComboBox::from_id_salt("agent_profile")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in &profiles {
+                            ui.selectable_value(&mut chat.agent_profile, (*id).to_owned(), *label);
+                        }
+                    });
+            }
             ui.label("Контекст HF");
             egui::ComboBox::from_id_salt("chat_context")
                 .selected_text(chat.max_ctx.map_or_else(|| "Авто".into(), |n| n.to_string()))
@@ -839,7 +863,7 @@ impl App {
                     }
                 })
                 .response
-                .on_hover_text("Ліміт токенів для готових моделей. Сервер враховує межу моделі.");
+                .on_hover_text("«Авто» бере значення сервера. Вибране число діє до межі чекпойнта.");
             if chat.busy {
                 ui.spinner();
             }
@@ -1411,7 +1435,10 @@ fn info_ui(ui: &mut egui::Ui, i: &Value) {
             row("Розмір ваг", human_size(n(&h["weight_bytes"]) as f64));
             row("Шарів / прихований", format!("{} / {}", n(&c["layers"]), n(&c["hidden"])));
             row("Словник", fmt_num(n(&c["vocab"])));
-            row("Контекст", fmt_num(n(&c["max_ctx"])));
+            row("Максимум контексту моделі", fmt_num(n(&c["max_ctx"])));
+            if h["default_context"].is_number() {
+                row("Контекст в «Авто»", fmt_num(n(&h["default_context"])));
+            }
             row("Температура", format!("{:.2}", h["sampling"]["temperature"].as_f64().unwrap_or(0.0)));
         });
         return;
