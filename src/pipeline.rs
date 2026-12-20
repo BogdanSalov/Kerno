@@ -1503,7 +1503,7 @@ impl Engine {
         }
         let plan = route(task).complexity == Complexity::Complex;
         let now = now_line(now);
-        let system = system_prompt(&specs, &now, &context, plan);
+        let system = system_prompt(&specs, &now, &context, plan, self.workspace(&user).as_ref().map(PathBuf::as_path),);
         let mut run = AgentRun::new(format!("{}-{}", now_ms(), user), system, task);
         run.compact_system = Some(crate::agent::compact_system_prompt(&specs, &now, &context));
         run.max_ctx = max_ctx;
