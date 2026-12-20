@@ -71,3 +71,20 @@ fn llama_bitnet_falcon_style_matches_reference() {
 fn plain_llama_matches_reference() {
     check("llama", 1e-3);
 }
+
+#[test]
+fn prefill_projects_only_last_position_without_changing_cache() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hf-llama");
+    let model = HfModel::load(&dir, ScaleMode::Auto).unwrap();
+    let tokens: Vec<u32> = (0..65).map(|i| i % 90 + 3).collect();
+    let mut single = model.new_state();
+    let mut all = model.new_state();
+    let last = model.feed(&mut single, &tokens);
+    let every = model.feed_all(&mut all, &tokens, None);
+    assert_eq!(single.tokens, all.tokens);
+    let max_diff = |a: &[f32], b: &[f32]| {
+        a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)
+    };
+    assert!(max_diff(&last, every.last().unwrap()) < 1e-5);
+    assert_eq!(model.feed(&mut single, &[7]), model.feed(&mut all, &[7]));
+}

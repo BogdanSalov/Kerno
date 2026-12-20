@@ -28,7 +28,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+
+mod github;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -240,6 +242,9 @@ struct Args {
     /// Тайм-аут однієї команди run, секунд
     #[arg(long, default_value_t = 300)]
     agent_cmd_timeout: u64,
+    /// Імпортувати GitHub issue в локальному чаті через серверний профіль gh.
+    #[arg(long)]
+    github_issues: bool,
     /// Seed ініціалізації ваг (для невченої моделі)
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -261,7 +266,8 @@ struct HfLoraSettings {
 #[derive(Clone)]
 struct AppState {
     hf_lora: HfLoraSettings,
-    engine: Arc<Mutex<Engine>>,
+    github_issues: bool,
+    engine: Shared,
     /// Налаштування LoRA для активної моделі (None — модель не чекпойнт Kerno).
     lora: Arc<Mutex<Option<LoraSettings>>>,
     models: Arc<ModelsState>,
@@ -315,7 +321,7 @@ struct LoraSettings {
     on_session_end: bool,
 }
 
-type Shared = Arc<Mutex<Engine>>;
+type Shared = Arc<tokio::sync::Mutex<Engine>>;
 
 struct AppError(anyhow::Error);
 
@@ -346,6 +352,8 @@ struct ChatReq {
     /// Проєкт коду для агента в цьому чаті ("" — прибрати; немає поля — не змінювати).
     #[serde(default)]
     workspace: Option<String>,
+    #[serde(default)]
+    max_ctx: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -361,14 +369,8 @@ async fn blocking<T: Send + 'static>(
     engine: Shared,
     f: impl FnOnce(&mut Engine) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, AppError> {
-    let r = tokio::task::spawn_blocking(move || {
-        let mut e = engine
-            .lock()
-            .map_err(|_| anyhow::anyhow!("engine lock poisoned"))?;
-        f(&mut e)
-    })
-    .await??;
-    Ok(r)
+    let mut guard = engine.lock_owned().await;
+    Ok(tokio::task::spawn_blocking(move || f(&mut guard)).await??)
 }
 
 async fn chat(
@@ -379,7 +381,7 @@ async fn chat(
         return Err(anyhow::anyhow!("порожнє повідомлення").into());
     }
     let msg: String = req.message.chars().take(4000).collect();
-    let reply = blocking(e, move |e| e.chat_with(&req.user_id, &msg, req.model.as_deref())).await?;
+    let reply = blocking(e, move |e| e.chat_with_context(&req.user_id, &msg, req.model.as_deref(), req.max_ctx)).await?;
     Ok(Json(reply))
 }
 
@@ -392,7 +394,7 @@ async fn end_session(
     let current = st.lora.lock().ok().and_then(|l| l.clone());
     let lora = match &current {
         Some(l) if l.on_session_end => spawn_lora(st.engine.clone(), l.clone(), user),
-        None if st.hf_lora.on_session_end => spawn_hf_lora(st.engine.clone(), st.hf_lora.clone(), user),
+        None if st.hf_lora.on_session_end => spawn_hf_lora(st.engine.clone(), st.hf_lora.clone(), user).await,
         _ => "вимкнено".to_string(),
     };
     Ok(Json(
@@ -426,9 +428,7 @@ fn spawn_lora(engine: Shared, l: LoraSettings, user: String) -> String {
                     m.reason
                 );
                 if m.accepted {
-                    if let Ok(mut e) = engine.lock() {
-                        e.reload_user_models(&user);
-                    }
+                    engine.blocking_lock().reload_user_models(&user);
                 }
             }
             Ok(LoraOutcome::Skipped { reason }) => {
@@ -442,17 +442,11 @@ fn spawn_lora(engine: Shared, l: LoraSettings, user: String) -> String {
 
 /// Донавчання LoRA готових моделей (без candle): для кожної завантаженої HF-моделі окремий адаптер
 /// на репліках, на які відповідала саме вона. Ваги моделі спільні з чатом (Arc), чат не блокується.
-fn spawn_hf_lora(engine: Shared, l: HfLoraSettings, user: String) -> String {
+async fn spawn_hf_lora(engine: Shared, l: HfLoraSettings, user: String) -> String {
     use kerno::adapters::LoraOutcome;
     use kerno::hf_lora::{train_hf_adapter, HfLoraJob};
     let user = kerno::pipeline::base_user(&kerno::pipeline::sanitize_user(&user)).to_string();
-    let targets = match engine.try_lock() {
-        Ok(e) => e.loaded_hf(),
-        Err(_) => match engine.lock() {
-            Ok(e) => e.loaded_hf(),
-            Err(_) => return "помилка: рушій недоступний".into(),
-        },
-    };
+    let targets = engine.lock().await.loaded_hf();
     if targets.is_empty() {
         return "недоступно: немає готової моделі (HF) і не задано --checkpoint".into();
     }
@@ -485,9 +479,7 @@ fn spawn_hf_lora(engine: Shared, l: HfLoraSettings, user: String) -> String {
             }
         }
         if changed {
-            if let Ok(mut e) = engine.lock() {
-                e.reload_user_models(&user);
-            }
+            engine.blocking_lock().reload_user_models(&user);
         }
     });
     format!("запущено у фоні ({})", names.join(", "))
@@ -558,7 +550,7 @@ async fn train_now(
     let current = st.lora.lock().ok().and_then(|l| l.clone());
     let msg = match &current {
         Some(l) => spawn_lora(st.engine.clone(), l.clone(), r.user_id),
-        None => spawn_hf_lora(st.engine.clone(), st.hf_lora.clone(), r.user_id),
+        None => spawn_hf_lora(st.engine.clone(), st.hf_lora.clone(), r.user_id).await,
     };
     Ok(Json(serde_json::json!({ "lora": msg })))
 }
@@ -579,7 +571,8 @@ async fn clear_memory(
 }
 
 async fn agent(
-    State(AppState { engine: e, workspaces, .. }): State<AppState>,
+    State(AppState { engine: e, workspaces, github_issues, .. }): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ChatReq>,
 ) -> Result<impl IntoResponse, AppError> {
     if req.message.trim().is_empty() {
@@ -590,12 +583,21 @@ async fn agent(
         Some(p) => Some(workspaces.resolve(Some(p))?),
         None => None,
     };
+    let issue = if let Some(link) = github::IssueLink::from_message(&msg)? {
+        if !github_issues {
+            return Err(anyhow::anyhow!("імпорт GitHub вимкнено. Запустіть локальний сервер з --github-issues.").into());
+        }
+        github::check_local_request(&headers)?;
+        Some(link.load().await?)
+    } else {
+        None
+    };
     Ok(Json(
         blocking(e, move |e| {
             if let Some(ws) = ws {
                 e.set_workspace(&req.user_id, ws);
             }
-            e.agent_with(&req.user_id, &msg, req.model.as_deref())
+            e.agent_with_attachment(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, issue.as_deref())
         })
         .await?,
     ))
@@ -716,10 +718,11 @@ async fn select_model(State(st): State<AppState>, Json(r): Json<SelectReq>) -> R
     if let (Some(dir), Some(avail)) = (&entry.dir, kerno::pool::mem_available()) {
         let need = kerno::hf::HfConfig::estimate_dir(dir, ms.hf_template.quant).unwrap_or(entry.size_bytes);
         if avail < need + (1 << 30) {
-            if let Ok(mut e) = st.engine.lock() {
-                tracing::info!("пам'яті замало для двох моделей одночасно: вивантажую поточну");
-                e.unload_hf();
-            }
+            tracing::info!("пам'яті замало для двох моделей одночасно: вивантажую поточну");
+            blocking(st.engine.clone(), |engine| {
+                engine.unload_hf();
+                Ok(())
+            }).await?;
         }
     }
     tracing::info!("завантаження моделі {} ({:?})…", entry.name, entry.kind);
@@ -728,10 +731,10 @@ async fn select_model(State(st): State<AppState>, Json(r): Json<SelectReq>) -> R
     ms.loading.store(false, Ordering::SeqCst);
     let engine = built??;
     let info = engine.info();
-    {
-        let mut e = st.engine.lock().map_err(|_| anyhow::anyhow!("engine lock poisoned"))?;
-        *e = engine;
-    }
+    blocking(st.engine.clone(), move |current| {
+        *current = engine;
+        Ok(())
+    }).await?;
     if let Ok(mut l) = st.lora.lock() {
         *l = match (&entry.kind, &entry.dir) {
             (kerno::models::Kind::Kerno, Some(dir)) => Some(LoraSettings {
@@ -1017,6 +1020,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    anyhow::ensure!(!args.github_issues || addr.ip().is_loopback(), "--github-issues потребує локальної адреси --host");
     let app = Router::new()
         .route(
             "/",
@@ -1041,6 +1045,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(AppState {
+            github_issues: args.github_issues,
             hf_lora: HfLoraSettings {
                 sessions_dir: args.sessions_dir.clone(),
                 control: args.lora_control.clone(),
@@ -1051,7 +1056,7 @@ async fn main() -> anyhow::Result<()> {
                 include_unrated: args.lora_include_unrated,
                 on_session_end: args.online_lora,
             },
-            engine: Arc::new(Mutex::new(engine)),
+            engine: Arc::new(tokio::sync::Mutex::new(engine)),
             lora: Arc::new(Mutex::new(lora)),
             models: Arc::new(ModelsState {
                 dir: settings.models_dir.clone(),

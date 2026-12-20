@@ -17,7 +17,7 @@ pub enum Event {
     SessionEnd { chat: String, res: Result<Value, String> },
     MemoryCleared(Result<Value, String>),
     Facts(Result<Value, String>),
-    Adapters(Result<Value, String>),
+    Adapters(String, String, Result<Value, String>),
     Info(Result<Value, String>),
     Feedback { chat: String, idx: usize, what: Feedback, res: Result<Value, String> },
     Rollback(Result<Value, String>),
@@ -90,13 +90,13 @@ impl Client {
     }
 
     /// `model`: "auto" (сервер вибирає за змістом), "chat", "code" або ім'я моделі.
-    pub fn chat(&self, user: &str, message: &str, model: &str) -> Result<Value, String> {
-        self.post("/api/chat", &json!({ "user_id": user, "message": message, "model": model }))
+    pub fn chat(&self, user: &str, message: &str, model: &str, max_ctx: Option<usize>) -> Result<Value, String> {
+        self.post("/api/chat", &json!({ "user_id": user, "message": message, "model": model, "max_ctx": max_ctx }))
     }
 
     /// `workspace`: тека проєкту коду для цього чату ("" — без свого workspace).
-    pub fn agent(&self, user: &str, message: &str, workspace: &str, model: &str) -> Result<Value, String> {
-        self.post("/api/agent", &json!({ "user_id": user, "message": message, "workspace": workspace, "model": model }))
+    pub fn agent(&self, user: &str, message: &str, workspace: &str, model: &str, max_ctx: Option<usize>) -> Result<Value, String> {
+        self.post("/api/agent", &json!({ "user_id": user, "message": message, "workspace": workspace, "model": model, "max_ctx": max_ctx }))
     }
 
     pub fn set_workspace(&self, user: &str, path: &str) -> Result<Value, String> {
@@ -128,12 +128,12 @@ impl Client {
         self.delete(&format!("/api/memory?user_id={}", encode(user)))
     }
 
-    pub fn adapters(&self, user: &str) -> Result<Value, String> {
-        self.get(&format!("/api/adapters?user_id={}", encode(user)))
+    pub fn adapters(&self, user: &str, model: &str) -> Result<Value, String> {
+        self.get(&format!("/api/adapters?user_id={}&model={}", encode(user), encode(model)))
     }
 
-    pub fn rollback(&self, user: &str) -> Result<Value, String> {
-        self.post("/api/adapters/rollback", &json!({ "user_id": user, "version": null }))
+    pub fn rollback(&self, user: &str, model: &str) -> Result<Value, String> {
+        self.post("/api/adapters/rollback", &json!({ "user_id": user, "version": null, "model": model }))
     }
 
     pub fn models(&self) -> Result<Value, String> {
@@ -281,7 +281,7 @@ pub fn diagnostics(r: &Value) -> Vec<String> {
 /// Кроки агента для показу: думка, виклик інструмента, результат.
 pub fn agent_steps(r: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for s in r["steps"].as_array().cloned().unwrap_or_default() {
+    for s in r["steps"].as_array().into_iter().flatten() {
         let mut line = format!("{}.", s["n"].as_u64().unwrap_or(0));
         if let Some(t) = s["thought"].as_str().filter(|t| !t.is_empty()) {
             line.push_str(&format!(" 💭 {t}"));

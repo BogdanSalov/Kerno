@@ -93,3 +93,30 @@ fn sampling_with_draft_produces_valid_tokens() {
     // відкидається; прийнятих має бути помітно більше за нуль.
     assert!(st.accepted > 0, "{st:?}");
 }
+
+#[test]
+fn draft_resynchronizes_after_prompt_changes() {
+    let target = load("hf-llama");
+    let draft = load("hf-falcon");
+    let sampling = Sampling { temperature: 0.0, ..Sampling::default() };
+    let params = GenParams {
+        sampling: &sampling, stop: &[], max_new: 17, max_ctx: 128, k: 4, adaptive: false
+    };
+    let mut target_state = target.new_state();
+    let mut draft_state = draft.new_state();
+    let mut plain_state = target.new_state();
+    for prompt in [vec![1, 9, 8, 7], vec![1, 9, 6, 7, 12], vec![1, 9]] {
+        let (logits, _) = target.prefill(&mut target_state, &prompt, None);
+        let (plain, _) = target.prefill(&mut plain_state, &prompt, None);
+        let (want, _) = generate(
+            Target { model: &target, state: &mut plain_state, lora: None },
+            None, plain, &params, &mut Rng::new(1),
+        );
+        let (actual, _) = generate(
+            Target { model: &target, state: &mut target_state, lora: None },
+            Some(Draft { model: &draft, state: &mut draft_state }),
+            logits, &params, &mut Rng::new(1),
+        );
+        assert_eq!(actual, want);
+    }
+}

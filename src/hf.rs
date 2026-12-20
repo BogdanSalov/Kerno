@@ -651,17 +651,36 @@ impl HfLinear {
     }
 
     /// Кілька шарів з тим самим входом (q/k/v, gate/up): тернарні BitLinear рахуються за один
-    /// паралельний прохід з одним квантуванням входу, решта — по одному.
+    /// паралельний прохід. Тернарні й звичайні Q8-шари повторно використовують квантування
+    /// входу в межах відповідної групи, якщо не мають власної вхідної нормалізації.
     pub(crate) fn forward_many(lins: &[&HfLinear], xs: &[Vec<f32>]) -> Vec<Vec<Vec<f32>>> {
         let fused = lins
             .iter()
             .all(|l| l.act_quant && l.pre_norm.is_none() && l.bias.is_none());
-        if !fused || lins.len() < 2 {
-            return lins.iter().map(|l| l.forward(xs)).collect();
+        if lins.len() >= 2 && fused {
+            let q: Vec<(Vec<i8>, f32)> = xs.iter().map(|x| quantize_act_i8(x)).collect();
+            let ls: Vec<&Linear> = lins.iter().map(|l| &l.lin).collect();
+            return Linear::forward_many_i8(&ls, &q);
         }
-        let q: Vec<(Vec<i8>, f32)> = xs.iter().map(|x| quantize_act_i8(x)).collect();
-        let ls: Vec<&Linear> = lins.iter().map(|l| &l.lin).collect();
-        Linear::forward_many_i8(&ls, &q)
+        let mut shared = None;
+        let eligible = |l: &HfLinear| !l.act_quant && l.pre_norm.is_none() && l.lin.supports_q8();
+        let share = lins.iter().filter(|l| eligible(l)).take(2).count() == 2;
+        lins.iter().map(|l| {
+            if !share || !eligible(l) {
+                return l.forward(xs);
+            }
+            let acts = shared.get_or_insert_with(|| xs.iter()
+                .map(|x| crate::quant::quantize_act_q8(x)).collect::<Vec<_>>());
+            let mut ys = l.lin.forward_prequantized_q8(acts);
+            if let Some(bias) = &l.bias {
+                for y in &mut ys {
+                    for (v, b) in y.iter_mut().zip(bias) {
+                        *v += b;
+                    }
+                }
+            }
+            ys
+        }).collect()
     }
 
     /// dx = ∂y/∂x · dy (ваги заморожені; квантизація активацій — straight-through).
@@ -1020,7 +1039,7 @@ impl PrefixCache {
     }
 }
 
-fn common_prefix(a: &[u32], b: &[u32]) -> usize {
+pub(crate) fn common_prefix(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
@@ -1118,6 +1137,16 @@ fn dot8(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + ra.iter().zip(rb).map(|(x, y)| x * y).sum::<f32>()
 }
 
+#[derive(Default)]
+struct AttentionScratch {
+    row: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+thread_local! {
+    static ATTENTION_SCRATCH: std::cell::RefCell<AttentionScratch> = Default::default();
+}
+
 /// Увага голів однієї групи `qs` (group · hd) на позиції `js` кешу.
 #[allow(clippy::too_many_arguments)]
 fn attend_span(
@@ -1129,15 +1158,18 @@ fn attend_span(
     js: std::ops::Range<usize>,
     scale: f32,
     softcap: Option<f32>,
+    scratch: &mut AttentionScratch,
 ) -> AttnPart {
     let group = qs.len() / hd;
     let len = js.len();
-    let mut row = vec![0f32; hd];
-    let mut sc = vec![0f32; group * len];
+    scratch.row.resize(hd, 0.0);
+    scratch.scores.resize(group * len, 0.0);
+    let row = &mut scratch.row;
+    let sc = &mut scratch.scores;
     for (jj, j) in js.clone().enumerate() {
-        kc.read(j, off, &mut row);
+        kc.read(j, off, row);
         for g in 0..group {
-            let s = dot8(&qs[g * hd..(g + 1) * hd], &row) * scale;
+            let s = dot8(&qs[g * hd..(g + 1) * hd], row) * scale;
             sc[g * len + jj] = match softcap {
                 Some(cap) => cap * (s / cap).tanh(),
                 None => s,
@@ -1158,10 +1190,10 @@ fn attend_span(
     }
     let mut acc = vec![0f32; group * hd];
     for (jj, j) in js.enumerate() {
-        vc.read(j, off, &mut row);
+        vc.read(j, off, row);
         for g in 0..group {
             let w = sc[g * len + jj];
-            for (o, vv) in acc[g * hd..(g + 1) * hd].iter_mut().zip(&row) {
+            for (o, vv) in acc[g * hd..(g + 1) * hd].iter_mut().zip(row.iter()) {
                 *o += w * vv;
             }
         }
@@ -1201,6 +1233,20 @@ pub(crate) fn rope_half_dir(v: &mut [f32], pos: usize, inv_freq: &[f32], sign: f
     }
 }
 
+fn rope_table(start: usize, count: usize, inv: &[f32]) -> Vec<(f32, f32)> {
+    (start..start + count).flat_map(|pos| {
+        inv.iter().map(move |&f| (pos as f32 * f).sin_cos())
+    }).collect()
+}
+
+fn rope_cached(v: &mut [f32], angles: &[(f32, f32)]) {
+    let (a, b) = v.split_at_mut(v.len() / 2);
+    for ((a, b), &(s, c)) in a.iter_mut().zip(b).zip(angles) {
+        (*a, *b) = (*a * c - *b * s, *b * c + *a * s);
+    }
+}
+
+#[cfg(test)]
 fn rope_half(v: &mut [f32], pos: usize, inv_freq: &[f32]) {
     rope_half_dir(v, pos, inv_freq, 1.0)
 }
@@ -1540,11 +1586,17 @@ impl HfModel {
 
     /// Як [`HfModel::feed`], але з LoRA-адаптером користувача (не вливається у ваги).
     pub fn feed_lora(&self, st: &mut HfState, tokens: &[u32], lora: Option<&HfLora>) -> Vec<f32> {
-        let mut logits = vec![];
+        let Some((_, prefix)) = tokens.split_last() else { return Vec::new() };
+        // Keep the previous batch boundaries, but project only the final hidden state.
+        let final_start = (prefix.len() / 32) * 32;
+        self.advance(st, &tokens[..final_start], lora);
+        self.forward_chunk(st, &tokens[final_start..], lora, 1).pop().unwrap()
+    }
+
+    pub(crate) fn advance(&self, st: &mut HfState, tokens: &[u32], lora: Option<&HfLora>) {
         for chunk in tokens.chunks(32) {
-            logits = self.forward_chunk(st, chunk, lora, false).pop().unwrap();
+            self.forward_chunk(st, chunk, lora, 0);
         }
-        logits
     }
 
     /// Як [`HfModel::feed_lora`], але логіти після кожного з токенів (перевірка чернетки
@@ -1557,7 +1609,7 @@ impl HfModel {
     ) -> Vec<Vec<f32>> {
         tokens
             .chunks(32)
-            .flat_map(|c| self.forward_chunk(st, c, lora, true))
+            .flat_map(|c| self.forward_chunk(st, c, lora, c.len()))
             .collect()
     }
 
@@ -1566,7 +1618,7 @@ impl HfModel {
         st: &mut HfState,
         tokens: &[u32],
         lora: Option<&HfLora>,
-        all: bool,
+        logits_count: usize,
     ) -> Vec<Vec<f32>> {
         let c = &self.cfg;
         let (hd, nh, nkv) = (c.head_dim, c.heads, c.kv_heads);
@@ -1575,6 +1627,9 @@ impl HfModel {
         let t_n = tokens.len();
         let mut xs: Vec<Vec<f32>> = tokens.iter().map(|&t| self.embed_row(t)).collect();
         let scale = c.query_scale;
+        let angles = rope_table(start, t_n, &self.inv_freq);
+        let local_angles = (self.inv_freq_local != self.inv_freq)
+            .then(|| rope_table(start, t_n, &self.inv_freq_local));
         for (li, l) in self.layers.iter().enumerate() {
             let hs: Vec<Vec<f32>> = xs.iter().map(|x| rms_norm(x, &l.in_norm, c.eps)).collect();
             let mut qkv = HfLinear::forward_many(&[&l.q, &l.k, &l.v], &hs).into_iter();
@@ -1587,21 +1642,23 @@ impl HfModel {
                 lo.apply(li, LoraProj::Q, &hs, &mut q);
                 lo.apply(li, LoraProj::V, &hs, &mut v);
             }
-            let inv = self.inv_freq_for(l);
+            let table = if l.sliding { local_angles.as_ref().unwrap_or(&angles) } else { &angles };
+            let half = hd / 2;
             for t in 0..t_n {
+                let rotation = &table[t * half..(t + 1) * half];
                 for hq in q[t].chunks_mut(hd) {
                     if let Some(w) = &l.q_norm {
                         let n = rms_norm(hq, w, c.eps);
                         hq.copy_from_slice(&n);
                     }
-                    rope_half(hq, start + t, inv);
+                    rope_cached(hq, rotation);
                 }
                 for hk in k[t].chunks_mut(hd) {
                     if let Some(w) = &l.k_norm {
                         let n = rms_norm(hk, w, c.eps);
                         hk.copy_from_slice(&n);
                     }
-                    rope_half(hk, start + t, inv);
+                    rope_cached(hk, rotation);
                 }
                 st.k[li].push(&k[t]);
                 st.v[li].push(&v[t]);
@@ -1624,17 +1681,19 @@ impl HfModel {
                         .map(move |b| (idx, b, (b + ATT_BLOCK).min(n)))
                 })
                 .collect();
-            let parts: Vec<(usize, AttnPart)> = spans
-                .into_par_iter()
-                .map(|(idx, b, e)| {
-                    let (t, kvh) = (idx / nkv, idx % nkv);
-                    let qs = &q[t][kvh * group * hd..(kvh + 1) * group * hd];
-                    (
-                        idx,
-                        attend_span(qs, kc, vc, kvh * hd, hd, b..e, scale, softcap),
-                    )
-                })
-                .collect();
+            let attend = |(idx, b, e): (usize, usize, usize)| {
+                let (t, kvh) = (idx / nkv, idx % nkv);
+                let qs = &q[t][kvh * group * hd..(kvh + 1) * group * hd];
+                let part = ATTENTION_SCRATCH.with_borrow_mut(|scratch| {
+                    attend_span(qs, kc, vc, kvh * hd, hd, b..e, scale, softcap, scratch)
+                });
+                (idx, part)
+            };
+            let parts: Vec<_> = if spans.len() <= 2 {
+                spans.into_iter().map(attend).collect()
+            } else {
+                spans.into_par_iter().map(attend).collect()
+            };
             let mut groups: Vec<Option<AttnPart>> = (0..t_n * nkv).map(|_| None).collect();
             for (idx, p) in parts {
                 groups[idx] = Some(match groups[idx].take() {
@@ -1683,11 +1742,11 @@ impl HfModel {
             }
         }
         st.tokens.extend_from_slice(tokens);
-        let outs: Vec<Vec<f32>> = if all {
-            xs.iter().map(|x| rms_norm(x, &self.norm, c.eps)).collect()
-        } else {
-            vec![rms_norm(xs.last().unwrap(), &self.norm, c.eps)]
-        };
+        if logits_count == 0 {
+            return Vec::new();
+        }
+        let outs: Vec<Vec<f32>> = xs[xs.len() - logits_count..].iter()
+            .map(|x| rms_norm(x, &self.norm, c.eps)).collect();
         self.head(&outs)
     }
 
@@ -1697,7 +1756,7 @@ impl HfModel {
         tokens
             .iter()
             .map(|&t| {
-                self.forward_chunk(&mut st, &[t], None, false)
+                self.forward_chunk(&mut st, &[t], None, 1)
                     .pop()
                     .unwrap()
             })
@@ -2108,6 +2167,19 @@ mod tests {
     }
 
     #[test]
+    fn cached_rope_matches_direct_rotation_for_each_position() {
+        let inv = [1.0, 0.03125, 0.0001];
+        let table = rope_table(4040, 2, &inv);
+        for i in 0..2 {
+            let mut direct = [0.125, -2.0, 1.0, 2.0, 3.0, -1.0];
+            let mut cached = direct;
+            rope_half(&mut direct, 4040 + i, &inv);
+            rope_cached(&mut cached, &table[i * inv.len()..]);
+            assert_eq!(cached, direct);
+        }
+    }
+
+    #[test]
     fn ternary_i8_matches_float() {
         let mut rng = Rng::new(3);
         let (i, o) = (192, 8);
@@ -2127,6 +2199,24 @@ mod tests {
             assert!((y[0][r] - want).abs() < 1e-4, "{} vs {want}", y[0][r]);
             assert_eq!(y[0][r], y[1][r]);
         }
+    }
+
+    #[test]
+    fn shared_q8_activations_match_individual_projections_with_bias() {
+        use crate::quant::Precision;
+
+        let mut rng = Rng::new(13);
+        let make = |rng: &mut Rng, out, precision| HfLinear {
+            lin: Linear::new(64, out, rng).quantized(precision),
+            bias: Some(vec![0.25; out]),
+            pre_norm: None,
+            act_quant: false,
+        };
+        let q = make(&mut rng, 32, Precision::Int8);
+        let k = make(&mut rng, 16, Precision::Int4);
+        let v = make(&mut rng, 16, Precision::F32);
+        let xs = vec![vec![1.0; 64], (0..64).map(|i| i as f32 / 64.0).collect()];
+        assert_eq!(HfLinear::forward_many(&[&q, &k, &v], &xs), vec![q.forward(&xs), k.forward(&xs), v.forward(&xs)]);
     }
 
     #[test]

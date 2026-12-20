@@ -10,13 +10,17 @@
 //! Агент не бачить нічого поза текою проєкту: шляхи лише відносні, без `..`, без прихованих
 //! файлів (`.env`, `.git`), а символьні посилання назовні відкидаються.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+
+mod index;
+mod rust_analyzer;
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Теки, які не показуються й не обшукуються.
 const SKIP_DIRS: &[&str] = &[
@@ -66,6 +70,144 @@ pub struct CodeConfig {
     pub allow: Vec<String>,
     #[serde(skip)]
     pub timeout: Duration,
+    #[serde(skip)]
+    index: Arc<Mutex<index::SymbolIndex>>,
+    #[serde(skip)]
+    analyzer: Arc<Mutex<Option<rust_analyzer::Analyzer>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileEdit {
+    path: String,
+    #[serde(default)]
+    old: String,
+    new: String,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedEdit {
+    path: PathBuf,
+    original: Option<String>,
+    updated: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedBatch {
+    root: PathBuf,
+    edits: Vec<PreparedEdit>,
+    pub(crate) preview: String,
+}
+
+impl PreparedBatch {
+    fn verify(&self, edit: &PreparedEdit) -> Result<()> {
+        anyhow::ensure!(
+            batch_original(&self.root, &edit.path)? == edit.original,
+            "{} змінився після попереднього перегляду. Підготуйте новий пакет.",
+            edit.path.display()
+        );
+        Ok(())
+    }
+
+    pub(super) fn apply(self, code: Option<&CodeConfig>) -> Result<String> {
+        anyhow::ensure!(
+            code.is_some_and(|c| c.root == self.root),
+            "workspace змінився після попереднього перегляду"
+        );
+        // Перевіряємо весь пакет до створення тек і запису файлів.
+        for edit in &self.edits {
+            self.verify(edit)?;
+        }
+        let mut staged = Vec::with_capacity(self.edits.len());
+        for edit in &self.edits {
+            let parent = edit.path.parent().context("відсутня батьківська тека")?;
+            std::fs::create_dir_all(parent)?;
+            self.verify(edit)?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            temp.write_all(edit.updated.as_bytes())?;
+            if edit.original.is_some() {
+                temp.as_file().set_permissions(std::fs::metadata(&edit.path)?.permissions())?;
+            }
+            staged.push(temp);
+        }
+        for edit in &self.edits {
+            self.verify(edit)?;
+        }
+        let mut written = Vec::new();
+        for (edit, temp) in self.edits.iter().zip(staged) {
+            let write = || -> Result<()> {
+                self.verify(edit)?;
+                if edit.original.is_some() {
+                    temp.persist(&edit.path)?;
+                } else {
+                    temp.persist_noclobber(&edit.path)?;
+                }
+                Ok(())
+            };
+            if let Err(error) = write() {
+                bail!(
+                    "Запис перервано біля {}. Уже записані файли: {}. {error:#}",
+                    edit.path.display(),
+                    if written.is_empty() { "немає".to_string() } else { written.join(", ") }
+                );
+            }
+            written.push(edit.path.display().to_string());
+        }
+        Ok(format!("Записано {} файлів:\n{}", written.len(), written.join("\n")))
+    }
+}
+
+fn batch_original(root: &Path, path: &Path) -> Result<Option<String>> {
+    // Відкидаємо посилання на будь-якому рівні, щоб пакет не мав кількох імен для одного шляху.
+    for part in path.ancestors().take_while(|p| *p != root) {
+        match part.symlink_metadata() {
+            Ok(meta) if part == path => {
+                anyhow::ensure!(meta.is_file(), "{} — не звичайний файл", part.display());
+                anyhow::ensure!(meta.len() <= MAX_EDIT_FILE as u64, "{} — файл завеликий", part.display());
+            }
+            Ok(meta) => anyhow::ensure!(meta.is_dir(), "{} — не звичайна тека", part.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("перевірка {}", part.display())),
+        }
+    }
+    anyhow::ensure!(
+        root.canonicalize()? == root && root.is_dir(),
+        "розташування workspace змінилося"
+    );
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("читання {}", path.display())),
+    }
+}
+
+fn edit_text(rel: &str, original: Option<&str>, old: &str, new: &str) -> Result<(String, usize)> {
+    let result = if let Some(text) = original {
+        anyhow::ensure!(!old.is_empty(), "файл {rel} уже є: передайте фрагмент old");
+        let mut matches = text.match_indices(old);
+        let (pos, _) = matches.next().with_context(|| format!("фрагмент old не знайдено в {rel}"))?;
+        let extra = matches.count();
+        anyhow::ensure!(
+            extra == 0,
+            "фрагмент old трапляється в {rel} {} рази: додайте сусідні рядки, щоб він став унікальним",
+            extra + 1
+        );
+        (text.replacen(old, new, 1), text[..pos].matches('\n').count() + 1)
+    } else {
+        anyhow::ensure!(old.is_empty(), "файлу {rel} немає; для створення передайте порожній old");
+        (new.to_owned(), 1)
+    };
+    anyhow::ensure!(result.0.len() <= MAX_EDIT_FILE, "файл завеликий");
+    Ok(result)
+}
+
+fn append_diff(diff: &mut String, prefix: char, text: &str) {
+    for line in text.split_inclusive('\n') {
+        diff.push_str(&format!("{prefix} {line}"));
+        if !line.ends_with('\n') {
+            diff.push_str("\n\\ Немає переносу рядка в кінці фрагмента\n");
+        }
+    }
 }
 
 impl CodeConfig {
@@ -85,6 +227,8 @@ impl CodeConfig {
             root,
             allow,
             timeout,
+            index: Arc::default(),
+            analyzer: Arc::default(),
         })
     }
 
@@ -99,7 +243,7 @@ impl CodeConfig {
             match c {
                 Component::Normal(s) => {
                     let s = s.to_str().context("шлях має бути UTF-8")?;
-                    if s.starts_with('.') {
+                    if s.starts_with('.') && s != ".gitignore" {
                         bail!("приховані файли й теки (.env, .git…) недоступні агенту");
                     }
                     out.push(s);
@@ -110,6 +254,9 @@ impl CodeConfig {
         // Найближчий наявний предок не повинен виводити з проєкту через симлінк.
         let mut probe = out.as_path();
         while !probe.exists() {
+            if probe.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                bail!("шлях містить символьне посилання без цілі");
+            }
             probe = probe.parent().context("неправильний шлях")?;
         }
         if !probe.canonicalize()?.starts_with(&self.root) {
@@ -186,6 +333,75 @@ impl CodeConfig {
         Ok(s)
     }
 
+    pub(crate) fn reuse_index(&mut self, previous: &Self) {
+        if self.root == previous.root {
+            self.index = Arc::clone(&previous.index);
+            self.analyzer = Arc::clone(&previous.analyzer);
+        }
+    }
+
+    pub fn symbols(&self, name: &str, rel: &str) -> Result<String> {
+        self.symbol_context(name, rel, false)
+    }
+
+    pub fn symbol_context(&self, name: &str, rel: &str, context: bool) -> Result<String> {
+        anyhow::ensure!(index::valid_name(name), "вкажіть одне ім'я символу");
+        let scope = self.path(rel, true)?;
+        let mut index = self.index.lock().map_err(|_| anyhow::anyhow!("індекс workspace недоступний"))?;
+        Ok(index.query(&self.root, &scope, name, context))
+    }
+
+    pub(super) fn semantic_symbol(
+        &self,
+        name: &str,
+        rel: &str,
+        line: usize,
+        column: Option<usize>,
+        context: bool,
+    ) -> Result<String> {
+        anyhow::ensure!(index::valid_name(name), "вкажіть одне ім'я символу");
+        let file = self.path(rel, true)?;
+        anyhow::ensure!(file.extension().is_some_and(|ext| ext == "rs"), "семантичний пошук потребує Rust-файлу в path");
+        anyhow::ensure!(std::fs::metadata(&file)?.len() <= MAX_SEARCH_FILE, "Rust-файл завеликий для пошуку");
+        let text = std::fs::read_to_string(&file)?;
+        let line = line.checked_sub(1).context("номери рядків починаються з 1")?;
+        let source = text.lines().nth(line).context("рядок за межами файлу")?;
+        let pattern = regex::Regex::new(&format!(r"\b{}\b", regex::escape(name)))?;
+        let hit = pattern.find_iter(source).find(|hit| {
+            column.is_none_or(|column| source[..hit.start()].chars().count() + 1 == column)
+        }).context("на вибраній позиції немає символу з указаним ім'ям")?;
+        let column = source[..hit.start()].encode_utf16().count();
+        let mut analyzer = self.analyzer.lock().map_err(|_| anyhow::anyhow!("rust-analyzer недоступний"))?;
+        if analyzer.is_none() {
+            *analyzer = Some(rust_analyzer::Analyzer::start(&self.root)?);
+        }
+        let lookup = analyzer.as_mut().unwrap().lookup(&file, &text, line, column);
+        if lookup.is_err() {
+            *analyzer = None;
+        }
+        let (definitions, references) = lookup?;
+        let mut output = String::new();
+        for (kind, hits) in [("Визначення", definitions), ("Посилання", references)] {
+            for location in hits.iter().filter(|hit| hit.path.starts_with(&self.root)).take(6) {
+                let rel = self.rel(&location.path);
+                if self.path(&rel, true).is_err() {
+                    continue;
+                }
+                output.push_str(&format!("{kind} {rel}:{}\n", location.line + 1));
+                if context {
+                    if let Ok(snippet) = self.read(&rel, location.line + 1, Some(location.line + 4)) {
+                        output.push_str(&super::tools::clip(&snippet, 200));
+                        output.push('\n');
+                    }
+                }
+            }
+        }
+        if output.is_empty() {
+            return Ok("rust-analyzer не знайшов визначень або посилань усередині workspace".into());
+        }
+        Ok(output)
+    }
+
     pub fn search(&self, pattern: &str, rel: &str, is_regex: bool) -> Result<String> {
         anyhow::ensure!(!pattern.is_empty(), "порожній pattern");
         let re = if is_regex {
@@ -199,23 +415,13 @@ impl CodeConfig {
                 .build()?
         };
         let start = self.path(rel, true)?;
-        let mut files = Vec::new();
-        if start.is_file() {
-            files.push((start, false, 0));
-        } else {
-            self.walk(&start, 0, 12, &mut files);
-        }
         let mut out = Vec::new();
         let mut total = 0;
-        for (p, is_dir, _) in &files {
-            if *is_dir
-                || std::fs::metadata(p)
-                    .map(|m| m.len() > MAX_SEARCH_FILE)
-                    .unwrap_or(true)
-            {
+        for p in index::visible_files(&self.root, &start) {
+            if !std::fs::metadata(&p).is_ok_and(|m| m.len() <= MAX_SEARCH_FILE) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(p) else {
+            let Ok(text) = std::fs::read_to_string(&p) else {
                 continue; // бінарний файл
             };
             for (i, line) in text.lines().enumerate() {
@@ -223,7 +429,7 @@ impl CodeConfig {
                     total += 1;
                     if out.len() < MAX_MATCHES {
                         let l: String = line.trim().chars().take(160).collect();
-                        out.push(format!("{}:{}: {l}", self.rel(p), i + 1));
+                        out.push(format!("{}:{}: {l}", self.rel(&p), i + 1));
                     }
                 }
             }
@@ -262,53 +468,53 @@ impl CodeConfig {
         Ok(s)
     }
 
-    /// Готує правку: повертає (новий вміст, опис із diff). Нічого не записує.
-    pub fn prepare_edit(
-        &self,
-        rel: &str,
-        old: &str,
-        new: &str,
-    ) -> Result<(PathBuf, String, String)> {
-        let p = self.path(rel, false)?;
-        if !p.exists() {
+    pub(super) fn prepare_batch(&self, edits: Vec<FileEdit>) -> Result<PreparedBatch> {
+        anyhow::ensure!((1..=16).contains(&edits.len()), "пакет має містити від 1 до 16 файлів");
+        let mut batch = PreparedBatch {
+            root: self.root.clone(),
+            preview: format!("Записати {} файлів у {}?\n", edits.len(), self.root.display()),
+            edits: Vec::with_capacity(edits.len()),
+        };
+        for FileEdit { path, old, new } in edits {
+            let target = self.path(&path, false)?;
+            anyhow::ensure!(target != self.root, "вкажіть шлях до файлу");
             anyhow::ensure!(
-                old.is_empty(),
-                "файлу {rel} немає; щоб створити його, передайте порожній old"
+                !batch.edits.iter().any(|e| target.starts_with(&e.path) || e.path.starts_with(&target)),
+                "повтор або конфлікт шляхів у пакеті: {path}"
             );
-            anyhow::ensure!(new.len() <= MAX_EDIT_FILE, "файл завеликий");
+            let original = batch_original(&self.root, &target)?;
+            let (updated, line) = edit_text(&path, original.as_deref(), &old, &new)?;
+            anyhow::ensure!(original.as_deref() != Some(&updated), "немає змін у {path}");
+            batch.preview.push_str(&format!("\n{} (рядок {line})\n", target.display()));
+            append_diff(&mut batch.preview, '-', &old);
+            append_diff(&mut batch.preview, '+', &new);
+            anyhow::ensure!(batch.preview.len() <= 24 * 1024, "diff пакета більший за 24 КБ");
+            batch.edits.push(PreparedEdit { path: target, original, updated });
+        }
+        Ok(batch)
+    }
+
+    /// Готує правку: повертає (новий вміст, опис із diff). Нічого не записує.
+    pub fn prepare_edit(&self, rel: &str, old: &str, new: &str) -> Result<(PathBuf, String, String)> {
+        let p = self.path(rel, false)?;
+        let original = if p.exists() {
+            Some(std::fs::read_to_string(&p).context("файл не текстовий")?)
+        } else {
+            None
+        };
+        let (updated, line) = edit_text(rel, original.as_deref(), old, new)?;
+        let diff = if original.is_none() {
             let preview: String = new.lines().take(20).map(|l| format!("+ {l}\n")).collect();
-            return Ok((
-                p,
-                new.to_string(),
-                format!(
-                    "Створити файл {rel} ({} рядків):\n{preview}",
-                    new.lines().count()
-                ),
-            ));
-        }
-        anyhow::ensure!(
-            !old.is_empty(),
-            "файл {rel} уже є: передайте фрагмент old, який треба замінити"
-        );
-        let text = std::fs::read_to_string(&p).context("файл не текстовий")?;
-        let n = text.matches(old).count();
-        if n == 0 {
-            bail!("фрагмент old не знайдено в {rel}: скопіюйте його точно (code_read), з тими самими пробілами");
-        }
-        if n > 1 {
-            bail!("фрагмент old трапляється в {rel} {n} рази: додайте сусідні рядки, щоб він став унікальним");
-        }
-        let pos = text.find(old).unwrap();
-        let line = text[..pos].matches('\n').count() + 1;
-        let updated = text.replacen(old, new, 1);
-        anyhow::ensure!(updated.len() <= MAX_EDIT_FILE, "файл завеликий");
-        let mut diff = format!("Змінити {rel}, рядок {line}:\n");
-        for l in old.lines().take(30) {
-            diff.push_str(&format!("- {l}\n"));
-        }
-        for l in new.lines().take(30) {
-            diff.push_str(&format!("+ {l}\n"));
-        }
+            format!("Створити файл {rel} ({} рядків):\n{preview}", new.lines().count())
+        } else {
+            let mut diff = format!("Змінити {rel}, рядок {line}:\n");
+            for (prefix, text) in [('-', old), ('+', new)] {
+                for line in text.lines().take(30) {
+                    diff.push_str(&format!("{prefix} {line}\n"));
+                }
+            }
+            diff
+        };
         Ok((p, updated, diff))
     }
 
@@ -364,8 +570,62 @@ impl CodeConfig {
         Ok(args)
     }
 
-    /// Виконує команду в теці проєкту з тайм-аутом; повертає код виходу й кінець виводу.
+    /// Формує точковий запуск за існуючим файлом або текою в workspace.
+    pub(super) fn test_command(&self, path: &str, test: Option<&str>) -> Result<String> {
+        let path = self.path(path, true)?;
+        let test = test.unwrap_or_default();
+        anyhow::ensure!(
+            test.len() <= 160 && test.chars().all(|c| c.is_alphanumeric() || "_:".contains(c))
+                && (test.is_empty() || test.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_')),
+            "некоректне ім'я тесту"
+        );
+        let quote_path = |p: &Path| -> Result<String> {
+            let rel = p.strip_prefix(&self.root)?.to_str().context("шлях має бути UTF-8")?;
+            anyhow::ensure!(!rel.contains(['\'', '\r', '\n']), "непідтримувані символи в шляху тесту");
+            Ok(format!("./{rel}"))
+        };
+        let cmd = if path.extension().is_some_and(|ext| ext == "py") && path.is_file() {
+            let mut selector = quote_path(&path)?;
+            if !test.is_empty() {
+                selector.push_str(&format!("::{test}"));
+            }
+            format!("pytest '{selector}'")
+        } else {
+            anyhow::ensure!(
+                path.is_dir() || path.extension().is_some_and(|ext| ext == "rs") || path.ends_with("Cargo.toml"),
+                "вкажіть файл Python/Rust або теку Rust-пакета"
+            );
+            let manifest = path.ancestors().take_while(|p| p.starts_with(&self.root))
+                .map(|p| p.join("Cargo.toml")).find(|p| p.is_file())
+                .context("для цього шляху не знайдено Cargo.toml")?;
+            let manifest = self.path(&self.rel(&manifest), true)?;
+            let mut cmd = format!("cargo test --manifest-path '{}'", quote_path(&manifest)?);
+            if path.extension().is_some_and(|ext| ext == "rs")
+                && path.parent() == manifest.parent().map(|p| p.join("tests")).as_deref()
+            {
+                let target = path.file_stem().and_then(|s| s.to_str()).context("ім'я тестового файлу")?;
+                anyhow::ensure!(
+                    target.chars().all(|c| c.is_alphanumeric() || "_-".contains(c)),
+                    "непідтримуване ім'я інтеграційного тесту"
+                );
+                cmd.push_str(&format!(" --test '{target}'"));
+            }
+            if !test.is_empty() {
+                cmd.push(' ');
+                cmd.push_str(test);
+            }
+            cmd
+        };
+        self.parse_command(&cmd)?;
+        Ok(cmd)
+    }
+
+    /// Виконує дозволену команду без shell. Лог зберігається окремо від короткого підсумку.
     pub fn run(&self, cmd: &str, max_chars: usize) -> Result<String> {
+        Ok(self.run_diagnostic(cmd, max_chars)?.summary)
+    }
+
+    pub(super) fn run_diagnostic(&self, cmd: &str, max_chars: usize) -> Result<CommandResult> {
         let args = self.parse_command(cmd)?;
         let started = Instant::now();
         let mut child = Command::new(&args[0])
@@ -378,15 +638,14 @@ impl CodeConfig {
             .env("NO_COLOR", "1")
             .spawn()
             .with_context(|| format!("не вдалося запустити {}", args[0]))?;
-        let read = |mut r: Box<dyn Read + Send>| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = r.by_ref().take(8 * 1024 * 1024).read_to_end(&mut buf);
-                buf
-            })
-        };
-        let out = read(Box::new(child.stdout.take().unwrap()));
-        let err = read(Box::new(child.stderr.take().unwrap()));
+        let out = std::thread::spawn({
+            let reader = child.stdout.take().unwrap();
+            move || capture(reader)
+        });
+        let err = std::thread::spawn({
+            let reader = child.stderr.take().unwrap();
+            move || capture(reader)
+        });
         let status = loop {
             if let Some(s) = child.try_wait()? {
                 break Some(s);
@@ -398,47 +657,99 @@ impl CodeConfig {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        let mut text = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
-        let e = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
-        if !e.trim().is_empty() {
-            text.push_str(&e);
+        // Descendants can keep a pipe open after their parent stops. Do not wait indefinitely.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while (!out.is_finished() || !err.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        let collect = |handle: std::thread::JoinHandle<String>| {
+            if handle.is_finished() {
+                handle.join().unwrap_or_default()
+            } else {
+                "[потік залишився відкритим після завершення команди]".into()
+            }
+        };
+        let stdout = collect(out);
+        let stderr = collect(err);
         let head = match status {
             Some(s) => format!(
-                "$ {cmd}\nкод виходу {} за {:.1} с\n",
-                s.code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "сигнал".into()),
+                "$ {cmd}\nкод виходу {} за {:.1} с",
+                s.code().map(|c| c.to_string()).unwrap_or_else(|| "сигнал".into()),
                 started.elapsed().as_secs_f32()
             ),
-            None => format!(
-                "$ {cmd}\nперервано: тайм-аут {} с\n",
-                self.timeout.as_secs()
-            ),
+            None => format!("$ {cmd}\nперервано: тайм-аут {} с", self.timeout.as_secs()),
         };
-        Ok(head + &tail(&text, max_chars.saturating_sub(120)))
+        let important = diagnostics(&stdout, &stderr);
+        Ok(CommandResult {
+            ok: status.is_some_and(|s| s.success()),
+            summary: format!("{head}\n{}", super::tools::clip(&important, max_chars.saturating_sub(head.chars().count() + 1))),
+            log: format!("{head}\n\n[stdout]\n{stdout}\n[stderr]\n{stderr}"),
+        })
+    }
+
+}
+
+#[derive(Debug)]
+pub struct CommandResult {
+    pub summary: String,
+    pub log: String,
+    pub ok: bool,
+}
+
+fn capture(mut reader: impl Read) -> String {
+    const HALF: usize = 32 * 1024;
+    let mut head = Vec::new();
+    let mut tail = std::collections::VecDeque::new();
+    let mut omitted = false;
+    let mut buf = [0; 8192];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let keep = (HALF - head.len()).min(n);
+        head.extend_from_slice(&buf[..keep]);
+        let drop = (tail.len() + n - keep).saturating_sub(HALF);
+        if drop > 0 {
+            omitted = true;
+            tail.drain(..drop);
+        }
+        tail.extend(&buf[keep..n]);
+    }
+    if omitted {
+        format!("{}\n[… середину логу обрізано …]\n{}", String::from_utf8_lossy(&head), String::from_utf8_lossy(tail.make_contiguous()))
+    } else {
+        head.extend(tail);
+        String::from_utf8_lossy(&head).into_owned()
     }
 }
 
-/// Кінець виводу: помилки компілятора й тестів зазвичай унизу. Рядки з `error`/`FAILED`
-/// із середини виводу піднімаються наперед.
-fn tail(s: &str, n: usize) -> String {
-    let count = s.chars().count();
-    if count <= n {
-        return s.to_string();
+fn diagnostics(stdout: &str, stderr: &str) -> String {
+    let mut important = Vec::new();
+    for text in [stderr, stdout] {
+        let mut following: usize = 0;
+        for line in text.lines() {
+            let line = line.trim();
+            let significant = line.starts_with("error") || line.starts_with("E  ")
+                || line.starts_with("thread ") || line.starts_with("FAILED")
+                || line.starts_with("test result:") || line.contains("AssertionError")
+                || line.contains(" ... FAILED");
+            if significant || following > 0 {
+                if !line.is_empty() && !important.contains(&line) {
+                    important.push(line);
+                }
+                if important.len() == 14 {
+                    return important.join("\n");
+                }
+            }
+            following = if significant { 3 } else { following.saturating_sub(1) };
+        }
     }
-    let important: Vec<&str> = s
-        .lines()
-        .filter(|l| l.starts_with("error") || l.contains("FAILED") || l.contains("panicked"))
-        .take(8)
-        .collect();
-    let mut head = String::new();
-    if !important.is_empty() {
-        head = format!("[головне]\n{}\n[кінець виводу]\n", important.join("\n"));
+    if important.is_empty() {
+        let text = if stdout.trim().is_empty() { stderr } else { stdout };
+        let lines: Vec<_> = text.lines().rev().take(6).collect();
+        return lines.into_iter().rev().collect::<Vec<_>>().join("\n");
     }
-    let keep = n.saturating_sub(head.chars().count()).max(200);
-    let t: String = s.chars().skip(count.saturating_sub(keep)).collect();
-    format!("{head}…{t}")
+    important.join("\n")
 }
 
 #[cfg(test)]
@@ -495,6 +806,54 @@ mod tests {
     }
 
     #[test]
+    fn symbol_search_prioritizes_exact_definitions_in_workspace() {
+        let (dir, code) = project("symbols");
+        std::fs::write(
+            dir.join("src/a.rs"),
+            "// add()\nfn add_extra() {}\nfn caller() { add(1, 2); }\n",
+        ).unwrap();
+        let result = code.symbols("add", "src").unwrap();
+        assert!(result.starts_with("Визначення src/lib.rs:1:"), "{result}");
+        assert!(result.contains("Згадка src/a.rs:3:"), "{result}");
+        assert!(!result.contains("add_extra") && !result.contains("src/a.rs:1:"));
+        assert!(code.symbols("add", "../").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn symbol_context_refreshes_changed_files_and_respects_ignore() {
+        let (dir, code) = project("symbol-context");
+        std::fs::write(dir.join(".gitignore"), "hidden.rs\n").unwrap();
+        std::fs::write(dir.join("src/hidden.rs"), "fn add() {}\n").unwrap();
+        std::fs::write(dir.join("src/use.rs"), "fn caller() { add(1, 2); }\nfn test_add_all() { add(0, 0); }\n").unwrap();
+        let result = code.symbol_context("add", "src", true).unwrap();
+        assert!(result.contains("Визначення src/lib.rs:1"), "{result}");
+        assert!(result.contains("Згадка src/use.rs:1"), "{result}");
+        assert!(result.contains("Можливий тест src/use.rs:2"), "{result}");
+        assert!(result.contains("2|     a - b"));
+        assert!(!result.contains("hidden.rs"));
+        assert!(!code.search("fn add()", "", false).unwrap().contains("hidden.rs"));
+        std::fs::write(dir.join("src/use.rs"), "fn caller() { sub(1, 2); }\n").unwrap();
+        assert!(!code.symbol_context("add", "src", true).unwrap().contains("src/use.rs"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn selects_nearest_cargo_package_and_python_node() {
+        let (dir, code) = project("targeted-test");
+        std::fs::create_dir_all(dir.join("nested/tests")).unwrap();
+        std::fs::write(dir.join("nested/Cargo.toml"), "[package]\nname = \"nested\"\n").unwrap();
+        std::fs::write(dir.join("nested/tests/basic.rs"), "").unwrap();
+        std::fs::write(dir.join("nested/tests/test_basic.py"), "").unwrap();
+        assert_eq!(code.test_command("nested/tests/basic.rs", Some("works")).unwrap(),
+            "cargo test --manifest-path './nested/Cargo.toml' --test 'basic' works");
+        assert_eq!(code.test_command("nested/tests/test_basic.py", Some("test_works")).unwrap(),
+            "pytest './nested/tests/test_basic.py::test_works'");
+        assert!(code.test_command("nested/tests/test_basic.py", Some("--help")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn edit_requires_unique_match() {
         let (d, c) = project("edit");
         assert!(c
@@ -545,15 +904,12 @@ mod tests {
     }
 
     #[test]
-    fn tail_keeps_errors() {
-        let long = format!(
-            "error[E0308]: mismatched types\n{}\nend",
-            "x\n".repeat(2000)
-        );
-        let t = tail(&long, 400);
-        assert!(
-            t.contains("[головне]\nerror[E0308]") && t.ends_with("end"),
-            "{t}"
-        );
+    fn diagnostic_highlights_compile_errors_and_locations() {
+        let stderr = "noise\nerror[E0308]: mismatched types\n --> src/lib.rs:4:2\nexpected integer\n";
+        let summary = diagnostics("test result: FAILED", stderr);
+        assert!(summary.contains("error[E0308]"));
+        assert!(summary.contains("src/lib.rs:4:2"));
+        assert!(summary.contains("test result: FAILED"));
+        assert!(!summary.contains("noise"));
     }
 }
