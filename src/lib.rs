@@ -21,6 +21,8 @@ pub mod attention;
 pub mod buf;
 pub mod checkpoint;
 pub mod cpu;
+mod gguf;
+mod gguf_quant;
 pub mod hf;
 pub mod hf_lora;
 pub mod hf_spec;

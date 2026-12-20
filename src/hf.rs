@@ -454,6 +454,9 @@ impl HfConfig {
 
     /// Оцінка пам'яті моделі з теки (None — не HF-модель або помилка в config.json).
     pub fn estimate_dir(dir: &Path, quant: HfQuant) -> Option<u64> {
+        if crate::gguf::is_path(dir) {
+            return Some(dir.metadata().ok()?.len());
+        }
         let j: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()?;
         HfConfig::from_json(&j).ok().map(|c| c.estimate_bytes(quant))
     }
@@ -464,6 +467,7 @@ impl HfConfig {
 struct TensorRef {
     shard: usize,
     dtype: Dtype,
+    gguf_quant: Option<crate::quant::GgufQuant>,
     shape: Vec<usize>,
     offset: usize,
     len: usize,
@@ -475,6 +479,23 @@ struct Shards {
 }
 
 impl Shards {
+    fn from_gguf(gguf: &crate::gguf::Gguf) -> Self {
+        use crate::gguf::Encoding;
+        let index = gguf.tensors.iter().filter_map(|(name, t)| {
+            let name = gguf_tensor_name(name)?;
+            let (dtype, gguf_quant) = match t.encoding {
+                Encoding::F32 => (Dtype::F32, None),
+                Encoding::F16 => (Dtype::F16, None),
+                Encoding::Bf16 => (Dtype::BF16, None),
+                Encoding::Quant(q) => (Dtype::I8, Some(q)),
+            };
+            Some((name, TensorRef {
+                shard: 0, dtype, gguf_quant, shape: t.shape.clone(), offset: t.offset, len: t.len,
+            }))
+        }).collect();
+        Self { maps: vec![Arc::clone(&gguf.map)], index }
+    }
+
     fn open(dir: &Path) -> Result<Self> {
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -501,6 +522,7 @@ impl Shards {
                     TensorRef {
                         shard,
                         dtype: view.dtype(),
+                        gguf_quant: None,
                         shape: view.shape().to_vec(),
                         offset,
                         len: view.data().len(),
@@ -559,6 +581,9 @@ impl Shards {
             "{name}: форма {:?}, очікувалось [{out_dim}, {in_dim}]",
             t.shape
         );
+        if let Some(format) = t.gguf_quant {
+            return Linear::from_raw(in_dim, out_dim, Weights::Gguf { data: self.buf(t), format });
+        }
         let w = match t.dtype {
             Dtype::BF16 => Weights::Bf16(self.buf(t)),
             Dtype::F16 => Weights::F16(self.buf(t)),
@@ -720,6 +745,7 @@ pub(crate) struct Layer {
 }
 
 enum Embedding {
+    MappedLinear(Linear),
     Bf16(Buf<u16>),
     F16(Buf<u16>),
     F32(Buf<f32>),
@@ -746,6 +772,7 @@ pub struct LoadOptions {
 }
 
 pub struct HfModel {
+    interleaved_rope: bool,
     pub cfg: HfConfig,
     pub dir: PathBuf,
     embed: Embedding,
@@ -1239,6 +1266,14 @@ fn rope_table(start: usize, count: usize, inv: &[f32]) -> Vec<(f32, f32)> {
     }).collect()
 }
 
+fn rope_interleaved(v: &mut [f32], angles: &[(f32, f32)]) {
+    for (pair, &(s, c)) in v.chunks_exact_mut(2).zip(angles) {
+        let (a, b) = (pair[0], pair[1]);
+        pair[0] = a * c - b * s;
+        pair[1] = b * c + a * s;
+    }
+}
+
 fn rope_cached(v: &mut [f32], angles: &[(f32, f32)]) {
     let (a, b) = v.split_at_mut(v.len() / 2);
     for ((a, b), &(s, c)) in a.iter_mut().zip(b).zip(angles) {
@@ -1302,9 +1337,105 @@ fn libm_erf(x: f32) -> f32 {
 const PREFIXES: &[&str] = &["model.", "model.language_model.", "language_model.model.", ""];
 const HEADS: &[&str] = &["lm_head.weight", "language_model.lm_head.weight"];
 
+fn gguf_tensor_name(name: &str) -> Option<String> {
+    let top = match name {
+        "token_embd.weight" => Some("model.embed_tokens.weight"),
+        "output_norm.weight" => Some("model.norm.weight"),
+        "output.weight" => Some("lm_head.weight"),
+        "rope_freqs.weight" => Some("rope_freqs.weight"),
+        _ => None,
+    };
+    if let Some(name) = top {
+        return Some(name.into());
+    }
+    let (i, tail) = name.strip_prefix("blk.")?.split_once('.')?;
+    let (proj, field) = tail.rsplit_once('.')?;
+    let proj = match proj {
+        "attn_norm" => "input_layernorm",
+        "ffn_norm" => "post_attention_layernorm",
+        "attn_q" => "self_attn.q_proj",
+        "attn_k" => "self_attn.k_proj",
+        "attn_v" => "self_attn.v_proj",
+        "attn_output" => "self_attn.o_proj",
+        "attn_q_norm" => "self_attn.q_norm",
+        "attn_k_norm" => "self_attn.k_norm",
+        "ffn_gate" => "mlp.gate_proj",
+        "ffn_up" => "mlp.up_proj",
+        "ffn_down" => "mlp.down_proj",
+        _ => return None,
+    };
+    Some(format!("model.layers.{i}.{proj}.{field}"))
+}
+
+fn gguf_config(gguf: &crate::gguf::Gguf) -> Result<HfConfig> {
+    let m = &gguf.metadata;
+    let arch = m.get("general.architecture").and_then(Value::as_str)
+        .context("GGUF: немає general.architecture")?;
+    let field = |suffix| m.get(&format!("{arch}.{suffix}"));
+    let num = |suffix| field(suffix).and_then(Value::as_u64);
+    let nn = |suffix| -> Result<u64> {
+        num(suffix).filter(|&n| n > 0 && n <= 1_048_576)
+            .with_context(|| format!("GGUF: некоректне значення {arch}.{suffix}"))
+    };
+    let architecture = match arch {
+        "llama" if num("attention.sliding_window").unwrap_or(0) > 0 => "MistralForCausalLM",
+        "llama" => "LlamaForCausalLM",
+        "qwen2" => "Qwen2ForCausalLM",
+        "qwen3" => "Qwen3ForCausalLM",
+        _ => bail!("GGUF: архітектура {arch:?} поки не підтримується"),
+    };
+    ensure!(num("expert_count").unwrap_or(0) == 0, "GGUF: MoE поки не підтримується");
+    let (hidden, heads) = (nn("embedding_length")?, nn("attention.head_count")?);
+    let kv_heads = num("attention.head_count_kv").unwrap_or(heads);
+    let head_dim = num("attention.key_length").unwrap_or(hidden / heads);
+    ensure!(kv_heads > 0 && heads % kv_heads == 0 && head_dim > 0 && head_dim % 2 == 0
+        && heads.checked_mul(head_dim).is_some_and(|d| d <= 1_048_576)
+        && num("attention.value_length").is_none_or(|d| d == head_dim)
+        && num("rope.dimension_count").is_none_or(|d| d == head_dim),
+        "GGUF: непідтримувані розміри уваги або RoPE");
+    let tensor = gguf.tensors.get("token_embd.weight").context("GGUF: немає token_embd.weight")?;
+    ensure!(tensor.shape.len() == 2 && tensor.shape[0] <= 1_048_576 && tensor.shape[1] == hidden as usize,
+        "GGUF: некоректна форма token_embd.weight");
+    let vocab = tensor.shape[0];
+    let eos: Vec<_> = ["eos_token_id", "eot_token_id", "eom_token_id"].iter().filter_map(|key|
+        m.get(&format!("tokenizer.ggml.{key}")).and_then(Value::as_u64).filter(|&id| id < vocab as u64)).collect();
+    let mut config = serde_json::json!({
+        "architectures":[architecture],
+        "hidden_size":hidden,
+        "num_attention_heads":heads,
+        "num_key_value_heads":kv_heads,
+        "head_dim":head_dim,
+        "intermediate_size":nn("feed_forward_length")?,
+        "num_hidden_layers":nn("block_count")?,
+        "vocab_size":vocab,
+        "max_position_embeddings":nn("context_length")?,
+        "rms_norm_eps":field("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).unwrap_or(1e-5),
+        "rope_theta":field("rope.freq_base").and_then(Value::as_f64).unwrap_or(10_000.0),
+        "tie_word_embeddings":!gguf.tensors.contains_key("output.weight"),
+        "bos_token_id":m.get("tokenizer.ggml.bos_token_id").and_then(Value::as_u64).filter(|&id| id < vocab as u64),
+        "eos_token_id":eos,
+        "sliding_window":num("attention.sliding_window").filter(|&n| n > 0)
+    });
+    match field("rope.scaling.type").and_then(Value::as_str).unwrap_or("none") {
+        "none" => {}
+        "linear" => {
+            let factor = field("rope.scaling.factor").and_then(Value::as_f64)
+                .filter(|f| *f > 0.0).context("GGUF: некоректний rope.scaling.factor")?;
+            config["rope_scaling"] = serde_json::json!({"type":"linear","factor":factor});
+        }
+        kind => bail!("GGUF: масштабування RoPE {kind:?} поки не підтримується"),
+    }
+    ensure!(num("block_count").is_some_and(|n| n <= gguf.tensors.len() as u64 / 7),
+        "GGUF: не вистачає тензорів для вказаної кількості шарів");
+    HfConfig::from_json(&config)
+}
+
 impl HfModel {
     /// Чи схожа тека на HF-модель (є config.json з `architectures`).
     pub fn looks_like_hf(dir: &Path) -> bool {
+        if crate::gguf::is_path(dir) {
+            return dir.is_file();
+        }
         std::fs::read_to_string(dir.join("config.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -1323,6 +1454,9 @@ impl HfModel {
     }
 
     pub fn load_with(dir: &Path, opts: LoadOptions) -> Result<Self> {
+        if crate::gguf::is_path(dir) {
+            return Self::from_gguf(dir, &crate::gguf::Gguf::open(dir)?, opts);
+        }
         let raw = std::fs::read_to_string(dir.join("config.json"))
             .with_context(|| format!("не вдалося прочитати {}/config.json", dir.display()))?;
         let j: Value = serde_json::from_str(&raw)?;
@@ -1345,7 +1479,58 @@ impl HfModel {
                 }
             }
         }
-        let st = Shards::open(dir)?;
+        Self::from_shards(dir, cfg, Shards::open(dir)?, opts, false)
+    }
+
+    pub(crate) fn from_gguf(dir: &Path, gguf: &crate::gguf::Gguf, mut opts: LoadOptions) -> Result<Self> {
+        ensure!(matches!(opts.quant, HfQuant::None | HfQuant::Auto),
+            "GGUF використовує квантизацію з файлу. Вкажіть --hf-quant none або auto");
+        let cfg = gguf_config(gguf)?;
+        let interleaved = cfg.family == "llama" || cfg.family == "mistral";
+        opts.quant = HfQuant::None;
+        let st = Shards::from_gguf(gguf);
+        let shape = |name: &str, shape: &[usize]| -> Result<()> {
+            let tensor = st.get(name)?;
+            ensure!(tensor.shape == shape, "{name}: очікувана форма {shape:?}, отримано {:?}", tensor.shape);
+            Ok(())
+        };
+        shape("model.norm.weight", &[cfg.hidden])?;
+        if st.has("lm_head.weight") {
+            shape("lm_head.weight", &[cfg.vocab, cfg.hidden])?;
+        }
+        for i in 0..cfg.layers {
+            let prefix = format!("model.layers.{i}");
+            for name in ["input_layernorm", "post_attention_layernorm"] {
+                shape(&format!("{prefix}.{name}.weight"), &[cfg.hidden])?;
+            }
+            let q = cfg.heads * cfg.head_dim;
+            let kv = cfg.kv_heads * cfg.head_dim;
+            for (name, out, input) in [
+                ("self_attn.q_proj", q, cfg.hidden),
+                ("self_attn.k_proj", kv, cfg.hidden),
+                ("self_attn.v_proj", kv, cfg.hidden),
+                ("self_attn.o_proj", cfg.hidden, q),
+                ("mlp.gate_proj", cfg.intermediate, cfg.hidden),
+                ("mlp.up_proj", cfg.intermediate, cfg.hidden),
+                ("mlp.down_proj", cfg.hidden, cfg.intermediate),
+            ] {
+                shape(&format!("{prefix}.{name}.weight"), &[out, input])?;
+                let bias = format!("{prefix}.{name}.bias");
+                if st.has(&bias) {
+                    shape(&bias, &[out])?;
+                }
+            }
+            for name in ["q_norm", "k_norm"] {
+                let name = format!("{prefix}.self_attn.{name}.weight");
+                if st.has(&name) || cfg.family == "qwen3" {
+                    shape(&name, &[cfg.head_dim])?;
+                }
+            }
+        }
+        Self::from_shards(dir, cfg, st, opts, interleaved)
+    }
+
+    fn from_shards(dir: &Path, mut cfg: HfConfig, st: Shards, opts: LoadOptions, interleaved_rope: bool) -> Result<Self> {
         let pre = PREFIXES
             .iter()
             .find(|p| st.has(&format!("{p}embed_tokens.weight")))
@@ -1370,8 +1555,10 @@ impl HfModel {
         let head_name = HEADS.iter().find(|n| st.has(n)).copied();
         let tied = cfg.tie_embeddings || head_name.is_none();
         let lm_head = st.float_or_quant(head_name.filter(|_| !tied).unwrap_or(&ename), h, cfg.vocab, quant)?;
-        let embed = if tied && quant.is_some() && lm_head.supports_q8() {
+        let embed = if tied && (et.gguf_quant.is_some() || (quant.is_some() && lm_head.supports_q8())) {
             Embedding::Head
+        } else if et.gguf_quant.is_some() {
+            Embedding::MappedLinear(st.float_linear(&ename, h, cfg.vocab)?)
         } else {
             match et.dtype {
                 Dtype::BF16 => Embedding::Bf16(st.buf(et)),
@@ -1447,12 +1634,21 @@ impl HfModel {
                 tracing::info!("HF-модель: шар 0 завантажено, масштаб тернарних ваг: {resolved:?}");
             }
         }
-        let inv_freq = rope_inv_freq(hd, cfg.rope_theta, &cfg.rope_scaling);
+        let mut inv_freq = rope_inv_freq(hd, cfg.rope_theta, &cfg.rope_scaling);
+        if crate::gguf::is_path(dir) && st.has("rope_freqs.weight") {
+            let factors = st.f32_vec("rope_freqs.weight")?;
+            ensure!(factors.len() == inv_freq.len() && factors.iter().all(|v| v.is_finite() && *v > 0.0),
+                "некоректні RoPE factors у GGUF");
+            for (freq, factor) in inv_freq.iter_mut().zip(factors) {
+                *freq /= factor;
+            }
+        }
         let inv_freq_local = match cfg.rope_local_theta {
             Some(t) => rope_inv_freq(hd, t, &RopeScaling::None),
             None => inv_freq.clone(),
         };
         Ok(HfModel {
+            interleaved_rope,
             norm: norm(&format!("{pre}norm.weight"))?,
             dir: dir.to_path_buf(),
             embed,
@@ -1466,6 +1662,19 @@ impl HfModel {
             prefix_cache: PrefixCache::default(),
             cfg,
         })
+    }
+
+    pub(crate) fn rotate_for_training(&self, head: &mut [f32], pos: usize, inv: &[f32], sign: f32) {
+        if self.interleaved_rope {
+            for (pair, &freq) in head.chunks_exact_mut(2).zip(inv) {
+                let (sin, cos) = (pos as f32 * freq).sin_cos();
+                let (a, b) = (pair[0], pair[1]);
+                pair[0] = a * cos - b * sin * sign;
+                pair[1] = b * cos + a * sin * sign;
+            }
+        } else {
+            rope_half_dir(head, pos, inv, sign);
+        }
     }
 
     pub fn kv_dim(&self) -> usize {
@@ -1496,6 +1705,7 @@ impl HfModel {
                 .collect(),
             Embedding::F32(b) => b[r..r + h].to_vec(),
             Embedding::Head => self.lm_head.row_f32(row),
+            Embedding::MappedLinear(lin) => lin.row_f32(row),
         };
         if self.cfg.embed_scale != 1.0 {
             e.iter_mut().for_each(|v| *v *= self.cfg.embed_scale);
@@ -1508,6 +1718,7 @@ impl HfModel {
             Embedding::Bf16(b) | Embedding::F16(b) => b.len() * 2,
             Embedding::F32(b) => b.len() * 4,
             Embedding::Head => 0,
+            Embedding::MappedLinear(lin) => lin.bytes(),
         };
         let layers: usize = self
             .layers
@@ -1627,6 +1838,7 @@ impl HfModel {
         let t_n = tokens.len();
         let mut xs: Vec<Vec<f32>> = tokens.iter().map(|&t| self.embed_row(t)).collect();
         let scale = c.query_scale;
+        let rotate = if self.interleaved_rope { rope_interleaved } else { rope_cached };
         let angles = rope_table(start, t_n, &self.inv_freq);
         let local_angles = (self.inv_freq_local != self.inv_freq)
             .then(|| rope_table(start, t_n, &self.inv_freq_local));
@@ -1651,14 +1863,14 @@ impl HfModel {
                         let n = rms_norm(hq, w, c.eps);
                         hq.copy_from_slice(&n);
                     }
-                    rope_cached(hq, rotation);
+                    rotate(hq, rotation);
                 }
                 for hk in k[t].chunks_mut(hd) {
                     if let Some(w) = &l.k_norm {
                         let n = rms_norm(hk, w, c.eps);
                         hk.copy_from_slice(&n);
                     }
-                    rope_cached(hk, rotation);
+                    rotate(hk, rotation);
                 }
                 st.k[li].push(&k[t]);
                 st.v[li].push(&v[t]);
@@ -1899,8 +2111,49 @@ fn token_str(v: Option<&Value>) -> String {
 
 impl HfTokenizer {
     pub fn load(dir: &Path, cfg: &HfConfig) -> Result<Self> {
-        let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
-            .map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
+        if crate::gguf::is_path(dir) {
+            return Self::from_gguf(dir, cfg, &crate::gguf::Gguf::open(dir)?);
+        }
+        Self::load_from_file(&dir.join("tokenizer.json"), dir, cfg)
+    }
+
+    pub(crate) fn from_gguf(path: &Path, cfg: &HfConfig, gguf: &crate::gguf::Gguf) -> Result<Self> {
+        let meta = &gguf.metadata;
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let companion = path.with_extension("tokenizer.json");
+        let sidecar = if companion.is_file() { companion } else { dir.join("tokenizer.json") };
+        let mut tok = match crate::gguf::tokenizer(meta) {
+            Ok(tok) => Self::with_stop(tok, None, String::new(), String::new(), cfg),
+            Err(error) if sidecar.is_file() => {
+                let side = Self::load_from_file(&sidecar, dir, cfg)
+                    .with_context(|| format!("вбудований токенізатор: {error:#}"))?;
+                if let Some(pieces) = meta.get("tokenizer.ggml.tokens").and_then(Value::as_array) {
+                    let types = meta.get("tokenizer.ggml.token_type").and_then(Value::as_array);
+                    ensure!(pieces.iter().enumerate().all(|(i, tok)| {
+                        types.and_then(|a| a.get(i)).and_then(Value::as_u64) == Some(5)
+                            || side.tok.id_to_token(i as u32).as_deref() == tok.as_str()
+                    }), "{} не відповідає словнику моделі GGUF", sidecar.display());
+                }
+                side
+            }
+            Err(error) => return Err(error).context("додайте сумісний tokenizer.json поруч з GGUF"),
+        };
+        ensure!(tok.tok.get_vocab_size(true) <= cfg.vocab, "словник GGUF більший за матрицю ембедінгів");
+        if let Some(template) = meta.get("tokenizer.chat_template").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+            tok.template = Some(template.to_owned());
+        }
+        if tok.template.is_some() || meta.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(cfg.family == "llama" || cfg.family == "mistral") {
+            tok.bos_token = cfg.bos.and_then(|id| tok.tok.id_to_token(id)).unwrap_or(tok.bos_token);
+        } else {
+            tok.bos_token.clear();
+        }
+        tok.eos_token = cfg.eos.first().and_then(|&id| tok.tok.id_to_token(id)).unwrap_or(tok.eos_token);
+        Ok(tok)
+    }
+
+    fn load_from_file(file: &Path, dir: &Path, cfg: &HfConfig) -> Result<Self> {
+        let tok = tokenizers::Tokenizer::from_file(file)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
         let tc: Value = std::fs::read_to_string(dir.join("tokenizer_config.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -1921,6 +2174,10 @@ impl HfTokenizer {
         }
         let bos_token = token_str(tc.get("bos_token"));
         let eos_token = token_str(tc.get("eos_token"));
+        Ok(Self::with_stop(tok, template, bos_token, eos_token, cfg))
+    }
+
+    fn with_stop(tok: tokenizers::Tokenizer, template: Option<String>, bos_token: String, eos_token: String, cfg: &HfConfig) -> Self {
         let mut stop = cfg.eos.clone();
         for name in [
             eos_token.as_str(),
@@ -1937,13 +2194,7 @@ impl HfTokenizer {
                 }
             }
         }
-        Ok(HfTokenizer {
-            tok,
-            template,
-            bos_token,
-            eos_token,
-            stop,
-        })
+        HfTokenizer { tok, template, bos_token, eos_token, stop }
     }
 
     pub fn has_template(&self) -> bool {

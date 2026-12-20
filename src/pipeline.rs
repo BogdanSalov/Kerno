@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::adapters::{AdapterMeta, AdapterStore};
 use crate::agent::tasks::{Task, TaskStore};
 use crate::agent::tools::{self, now_line, run_tool, ToolEnv, ToolOutcome, ToolSpec};
-use crate::agent::{system_prompt, AgentReply, AgentRun, AgentStatus, HfLlm, Limits};
+use crate::agent::{system_prompt, AgentReply, AgentRun, AgentStatus, AgentStep, HfLlm, Limits};
 use crate::checkpoint;
 use crate::hf::{HfModel, HfQuant, HfState, HfTokenizer, KvPrecision, Sampling, ScaleMode};
 use crate::hf_lora::HfLora;
@@ -1429,9 +1429,38 @@ impl Engine {
         attachment: Option<&str>,
         profile: crate::agent::AgentProfile,
     ) -> anyhow::Result<AgentReply> {
-        use crate::agent::AgentProfile;
+        use crate::agent::{workspace_tasks, AgentProfile};
         let user = sanitize_user(user_id);
-        let ws = self.code_for(&user).is_some();
+        let code = self.code_for(&user);
+        let ws = code.is_some();
+        if attachment.is_none() {
+            if let Some((tool, args)) = workspace_tasks::direct(task)? {
+                anyhow::ensure!(ws, "задайте workspace проєкту");
+                anyhow::ensure!(profile.allows(tool), "ця дія недоступна для вибраної ролі");
+                let started = Instant::now();
+                let outcome = self.invoke_agent_tool(&user, tool, &args, false)?;
+                let (answer, log, ok) = match outcome {
+                    ToolOutcome::Done(text) => (text, None, true),
+                    ToolOutcome::Report(report) => (report.summary, Some(report.log), report.ok),
+                    _ => anyhow::bail!("ця команда потребує підтвердження"),
+                };
+                let millis = started.elapsed().as_millis();
+                let step = AgentStep::local(tool, args, answer.clone(), log, ok, millis);
+                return Ok(AgentReply {
+                    profile,
+                    run_id: format!("{}-{user}", now_ms()),
+                    turn_id: None,
+                    status: if ok { AgentStatus::Answered } else { AgentStatus::Error },
+                    answer,
+                    steps: vec![step],
+                    pending: None,
+                    reminders: self.tasks(&user).reminders,
+                    generated_tokens: 0,
+                    millis,
+                    model: None,
+                });
+            }
+        }
         anyhow::ensure!((profile == AgentProfile::General && attachment.is_none()) || ws, "для цієї ролі або GitHub-вкладення задайте workspace проєкту");
         let (idx, _role) = self.pick_slot(model, task, Some(ws))?.ok_or_else(|| {
             anyhow::anyhow!(
@@ -1442,7 +1471,6 @@ impl Engine {
         let now = chrono::Local::now();
         let tasks = TaskStore::load(&self.agent_dir(&user).join("tasks.json"));
         let due = tasks.due_soon(now.naive_local(), 24);
-        let code = self.code_for(&user);
         let mut specs = tools::specs(self.web.is_some(), code.is_some());
         specs.retain(|tool| profile.allows(tool.name));
         let sess = self.session(&user);
@@ -1551,6 +1579,11 @@ impl Engine {
             if let Some(approve) = decision {
                 run.resolve_pending(&mut env, approve)?;
             }
+            let workspace_evidence = if run.steps.is_empty() && run.messages[1].1 == run.task {
+                env.code.and_then(|code| crate::agent::workspace_tasks::evidence(code, &run.task))
+            } else {
+                None
+            };
             let state = sess
                 .agent_kv
                 .entry(name.to_string())
@@ -1565,6 +1598,7 @@ impl Engine {
                 max_tokens: acfg.limits.max_step_tokens,
                 max_ctx: hf.context_limit(run.max_ctx),
                 compact_system: run.compact_system.clone(),
+                workspace_evidence,
                 lora: lora.as_ref().map(|l| &*l.1),
             };
             run.drive(&mut llm, &mut env, &acfg.limits)
@@ -1627,11 +1661,26 @@ impl Engine {
         args: &serde_json::Value,
     ) -> anyhow::Result<String> {
         let user = sanitize_user(user_id);
+        Ok(match self.invoke_agent_tool(&user, tool, args, true)? {
+            ToolOutcome::Done(s) => s,
+            ToolOutcome::Report(report) => report.summary,
+            ToolOutcome::NeedsConfirm(d) => d,
+            ToolOutcome::NeedsBatchConfirm(batch) => batch.preview,
+        })
+    }
+
+    fn invoke_agent_tool(
+        &mut self,
+        user: &str,
+        tool: &str,
+        args: &serde_json::Value,
+        confirmed: bool,
+    ) -> anyhow::Result<ToolOutcome> {
         let web = self.web.clone();
-        let code = self.code_for(&user);
-        let dir = self.agent_dir(&user);
-        let mem_path = self.memory_path(&user);
-        let sess = self.session(&user);
+        let code = self.code_for(user);
+        let dir = self.agent_dir(user);
+        let mem_path = self.memory_path(user);
+        let sess = self.session(user);
         let mut env = ToolEnv {
             memory: &mut sess.memory,
             web: web.as_deref(),
@@ -1640,12 +1689,7 @@ impl Engine {
             now: chrono::Local::now(),
             code: code.as_ref(),
         };
-        let out = match run_tool(&mut env, tool, args, true)? {
-            ToolOutcome::Done(s) => s,
-            ToolOutcome::Report(report) => report.summary,
-            ToolOutcome::NeedsConfirm(d) => d,
-            ToolOutcome::NeedsBatchConfirm(batch) => batch.preview,
-        };
+        let out = run_tool(&mut env, tool, args, confirmed)?;
         sess.memory.save(&mem_path)?;
         Ok(out)
     }

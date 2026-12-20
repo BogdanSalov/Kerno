@@ -754,7 +754,7 @@ pub fn run_tool(
                     let new = args
                         .get("new")
                         .and_then(Value::as_str)
-                        .context("потрібен аргумент \"new\"")?;
+                        .context("потрібен аргумент \"new\" із новим текстом. old — наявний фрагмент із code_read; new — його заміна")?;
                     let (p, body, diff) = c.prepare_edit(rel, old, new)?;
                     if !confirmed {
                         return Ok(ToolOutcome::NeedsConfirm(format!("{}\n{}", p.display(), clip(&diff, 1500))));

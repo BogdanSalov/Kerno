@@ -168,7 +168,7 @@ struct Args {
     /// Дозволити завантаження сторінок із локальної мережі (небезпечно, лише для тестів)
     #[arg(long)]
     web_allow_private: bool,
-    /// Готова модель з Hugging Face (тека з config.json, *.safetensors, tokenizer.json):
+    /// Готова модель (файл GGUF або тека з config.json, *.safetensors, tokenizer.json):
     /// BitNet b1.58 (microsoft/bitnet-b1.58-2B-4T), Falcon3-*-1.58bit або звичайна Llama-подібна
     #[arg(long, env = "KERNO_HF_MODEL")]
     hf_model: Option<PathBuf>,
@@ -221,10 +221,10 @@ struct Args {
     #[arg(long, default_value_t = 8)]
     agent_max_steps: usize,
     /// Ліміт часу на одне завдання агента, секунд
-    #[arg(long, default_value_t = 180)]
+    #[arg(long, default_value_t = 600)]
     agent_timeout: u64,
     /// Максимум токенів на один крок агента
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 768)]
     agent_step_tokens: usize,
     /// Температура кроків агента (0 — жадібно, найстабільніші виклики інструментів)
     #[arg(long, default_value_t = 0.0)]
@@ -891,7 +891,8 @@ async fn main() -> anyhow::Result<()> {
     }
     // Модель для коду: --code-model (ім'я з models_dir або тека) або [models] code з kerno.toml.
     let code = match args.code_model.clone().or_else(|| settings.models.code.clone()) {
-        Some(c) if std::path::Path::new(&c).join("config.json").is_file() => {
+        Some(c) if std::path::Path::new(&c).join("config.json").is_file()
+            || kerno::hf::HfModel::looks_like_hf(std::path::Path::new(&c)) => {
             let dir = PathBuf::from(&c);
             let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(c);
             Some((name, kerno::pipeline::HfOptions { dir, ..hf_template.clone() }))

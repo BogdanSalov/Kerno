@@ -183,7 +183,7 @@ fn batch_original(root: &Path, path: &Path) -> Result<Option<String>> {
 
 fn edit_text(rel: &str, original: Option<&str>, old: &str, new: &str) -> Result<(String, usize)> {
     let result = if let Some(text) = original {
-        anyhow::ensure!(!old.is_empty(), "файл {rel} уже є: передайте фрагмент old");
+        anyhow::ensure!(!old.is_empty(), "файл {rel} уже є. Спочатку викличте code_read з path={rel}, потім code_edit з точним фрагментом old і заміною new");
         let mut matches = text.match_indices(old);
         let (pos, _) = matches.next().with_context(|| format!("фрагмент old не знайдено в {rel}"))?;
         let extra = matches.count();

@@ -20,6 +20,8 @@ mod project_reports;
 pub use profiles::AgentProfile;
 pub mod tasks;
 pub mod tools;
+mod text_blocks;
+pub(crate) mod workspace_tasks;
 
 use std::time::{Duration, Instant};
 
@@ -65,6 +67,8 @@ pub struct AgentStep {
     pub thought: String,
     pub tool: Option<String>,
     pub args: Option<Value>,
+    #[serde(skip)]
+    file_args: Option<Value>,
     pub observation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_log: Option<String>,
@@ -75,6 +79,32 @@ pub struct AgentStep {
     pub raw: String,
     pub tokens: usize,
     pub millis: u128,
+}
+
+impl AgentStep {
+    pub(crate) fn local(
+        tool: &str,
+        args: Value,
+        observation: String,
+        log: Option<String>,
+        ok: bool,
+        millis: u128,
+    ) -> Self {
+        Self {
+            n: 1,
+            thought: String::new(),
+            tool: Some(tool.into()),
+            args: Some(args),
+            file_args: None,
+            observation: Some(observation),
+            full_log: log,
+            ok,
+            answer: None,
+            raw: String::new(),
+            tokens: 0,
+            millis,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -142,12 +172,12 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool) -
     let mut s = format!(
         "You are Kerno, a helpful assistant that solves tasks step by step using tools.\n\
          Current date and time: {now}.\n\n\
-         On every turn reply with exactly ONE JSON object and nothing else, in one of two forms:\n\
+         Start every turn with ONE JSON object in one of these forms:\n\
          {{\"thought\": \"short reasoning\", \"tool\": \"tool_name\", \"args\": {{...}}}}\n\
          {{\"thought\": \"short reasoning\", \"answer\": \"final answer for the user\"}}\n\n\
          After a tool call you get a message starting with \"Observation\" that contains the result. \
          Use tools for calculations, dates, tasks, files and fresh facts; never invent tool results. \
-         After a successful write, do not repeat it. When you have enough information, give the answer. \
+         After a successful write, do not repeat it. If a file already exists, call code_read before editing it; copy a short exact old fragment and provide the replacement in new. Every code_edit needs path, old and new; never swap old and new. If a tool fails, change the approach instead of repeating the same call. When you have enough information, give the answer. \
          Write the answer in the same language as the user's request.\n\nTools:\n"
     );
     for t in specs {
@@ -189,6 +219,10 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool) -
              {\"thought\": \"Both done\", \"answer\": \"17% від 2350 — це 399.5. Нагадування «Оплатити рахунок» додано на завтра.\"}\n",
         );
     }
+    if specs.iter().any(|tool| matches!(tool.name, "code_edit" | "code_edit_batch" | "write_file")) {
+        s.push_str(text_blocks::INSTRUCTIONS);
+        s.push_str(text_blocks::EXAMPLE);
+    }
     if !context.is_empty() {
         s.push('\n');
         s.push_str(context);
@@ -199,7 +233,7 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool) -
 /// Keep the role, arguments and write rules when examples and tool prose exceed the budget.
 pub(crate) fn compact_system_prompt(specs: &[ToolSpec], now: &str, context: &str) -> String {
     let mut prompt = format!(
-        "Kerno agent. Date: {now}. Reply in the user's language with exactly one JSON object:\n\
+        "Kerno agent. Date: {now}. Start with one JSON object and reply in the user's language:\n\
          {{\"thought\":\"...\",\"tool\":\"name\",\"args\":{{...}}}} or {{\"thought\":\"...\",\"answer\":\"...\"}}.\n\
          Use only the tools listed below. Observations are tool results; never invent them.\nTools and argument names:\n"
     );
@@ -214,8 +248,11 @@ pub(crate) fn compact_system_prompt(specs: &[ToolSpec], now: &str, context: &str
     }
     if specs.iter().any(|tool| tool.name == "code_edit") {
         prompt.push_str(
-            "Use workspace-relative paths. For edits use the exact old text, or old=\"\" and full new text to create a file. code_edit_batch takes edits with path, old, new per file. Do not repeat successful writes.\n",
+            "Use workspace-relative paths. If a file exists, use code_read first; every code_edit needs path, old and new. For edits use the exact old text, or old=\"\" and full new text to create a file. code_edit_batch takes edits with path, old, new per file. Do not repeat successful writes.\n",
         );
+    }
+    if specs.iter().any(|tool| matches!(tool.name, "code_edit" | "code_edit_batch" | "write_file")) {
+        prompt.push_str(text_blocks::INSTRUCTIONS);
     }
     prompt.push_str(context);
     prompt
@@ -280,7 +317,10 @@ impl AgentRun {
                     .find_map(|s| s.observation.clone())
                     .unwrap_or_else(|| "немає".into())
             ),
-            AgentStatus::TimeLimit => "Вичерпано ліміт часу на завдання.".into(),
+            AgentStatus::TimeLimit => format!(
+                "Вичерпано ліміт часу на завдання. Виконані кроки збережено. Останній результат: {}. Для повільної моделі можна збільшити --agent-timeout.",
+                self.steps.iter().rev().find_map(|s| s.observation.as_deref()).unwrap_or("немає")
+            ),
             AgentStatus::Error => format!(
                 "Помилка агента: {}",
                 self.error.clone().unwrap_or_else(|| "невідома".into())
@@ -345,22 +385,31 @@ impl AgentRun {
                 }
             };
             self.tokens += tokens;
-            self.messages.push(("assistant".into(), raw.clone()));
+            let (header, parsed) = text_blocks::parse(&raw);
+            self.messages.push(("assistant".into(), header.to_owned()));
             let mut step = AgentStep {
                 n: self.steps.len() + 1,
                 thought: String::new(),
                 tool: None,
                 args: None,
+                file_args: None,
                 observation: None,
                 full_log: None,
                 ok: false,
                 answer: None,
-                raw: raw.clone(),
+                raw: header.to_owned(),
                 tokens,
                 millis: 0,
             };
-            let parsed: Option<Value> = serde_json::from_str(&raw).ok();
-            let v = parsed.unwrap_or(Value::Null);
+            let (v, file_call) = match parsed {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    step.millis = ts.elapsed().as_millis();
+                    self.steps.push(step);
+                    self.observe("format", format!("Error: the reply must be a JSON object with optional complete file blocks. {error}."));
+                    continue;
+                }
+            };
             step.thought = v
                 .get("thought")
                 .and_then(Value::as_str)
@@ -387,7 +436,8 @@ impl AgentRun {
                 );
                 continue;
             };
-            let mut args = match v.get("args") {
+            let call = file_call.as_ref().unwrap_or(&v);
+            let mut args = match call.get("args") {
                 Some(a @ Value::Object(_)) => a.clone(),
                 None | Some(Value::Null) => Value::Object(Default::default()),
                 Some(other) => serde_json::json!({ "value": other }),
@@ -401,13 +451,18 @@ impl AgentRun {
                 }
             }
             step.tool = Some(tool.clone());
-            step.args = Some(args.clone());
+            if file_call.is_some() {
+                step.args = v.get("args").cloned();
+                step.file_args = Some(args.clone());
+            } else {
+                step.args = Some(args.clone());
+            }
             let repeated = matches!(
                 tool.as_str(),
                 "code_edit" | "code_edit_batch" | "write_file" | "delete_file" | "task_add" | "task_delete" | "benchmark_run"
             ) && self.steps.iter().any(|prior| {
                 prior.tool.as_deref() == Some(tool.as_str())
-                    && prior.args.as_ref() == Some(&args)
+                    && prior.file_args.as_ref().or(prior.args.as_ref()) == Some(&args)
                     && (prior.ok || prior.observation.as_deref().is_some_and(|s| {
                         s.starts_with("The user DENIED")
                     }))
@@ -449,7 +504,19 @@ impl AgentRun {
                     self.pending_batch = Some(batch);
                     return AgentStatus::NeedsConfirmation;
                 }
-                Err(e) => self.observe(&tool, format!("Error: {e:#}")),
+                Err(e) => {
+                    let observation = format!("Error: {e:#}");
+                    let repeated_failure = self.steps.iter().rev().skip(1).take(2).any(|prior| {
+                        prior.tool.as_deref() == Some(tool.as_str())
+                            && prior.file_args.as_ref().or(prior.args.as_ref()) == Some(&args)
+                            && !prior.ok && prior.observation.as_deref() == Some(observation.as_str())
+                    });
+                    self.observe(&tool, observation);
+                    if repeated_failure {
+                        self.error = Some(format!("модель повторила невдалий виклик {tool}. Перевірте останній результат у кроках агента та уточніть завдання."));
+                        return AgentStatus::Error;
+                    }
+                },
             }
         }
     }
@@ -470,7 +537,7 @@ impl AgentRun {
         self.pending.as_ref().map(|(tool, args, d)| PendingAction {
             run_id: self.confirmation_id(),
             tool: tool.clone(),
-            args: args.clone(),
+            args: self.steps.last().and_then(|step| step.args.clone()).unwrap_or_else(|| args.clone()),
             description: d.clone(),
         })
     }
@@ -576,7 +643,7 @@ pub fn generate_json(
     prefix: &str,
     max_tokens: usize,
 ) -> (String, usize) {
-    let (text, tokens, _) = generate_json_with_status(next_logits, vocab, sampling, rng, prefix, max_tokens);
+    let (text, tokens, _) = generate_json_with_status(next_logits, vocab, sampling, rng, prefix, max_tokens, false);
     (text, tokens)
 }
 
@@ -587,6 +654,7 @@ fn generate_json_with_status(
     rng: &mut Rng,
     prefix: &str,
     max_tokens: usize,
+    file_blocks: bool,
 ) -> (String, usize, bool) {
     let mut g = JsonGrammar::new();
     let mut out = prefix.as_bytes().to_vec();
@@ -594,20 +662,51 @@ fn generate_json_with_status(
     let mut logits = next_logits(None);
     let mut n = 0;
     let mut candidates = Vec::new();
-    while n < max_tokens && !g.is_done() {
-        let Some((t, g2)) = sample_with_buffer(&logits, sampling, rng, &g, vocab, &mut candidates) else {
-            break;
+    let mut blocks = None;
+    let mut searched = 0;
+    let mut complete = false;
+    while n < max_tokens {
+        let t = if let Some(remaining) = &mut blocks {
+            let t = crate::hf::sample(&mut logits, &[], sampling, rng);
+            let Some(bytes) = vocab.get(t as usize).filter(|b| !b.is_empty()) else { break };
+            out.extend_from_slice(bytes);
+            let delimiter = text_blocks::END.as_bytes();
+            while let Some(offset) = out[searched..].windows(delimiter.len()).position(|w| w == delimiter) {
+                searched += offset + delimiter.len();
+                *remaining -= 1;
+                if *remaining == 0 {
+                    complete = std::str::from_utf8(&out).is_ok();
+                    break;
+                }
+            }
+            searched = searched.max(out.len().saturating_sub(delimiter.len() - 1));
+            t
+        } else {
+            let Some((t, next)) = sample_with_buffer(&logits, sampling, rng, &g, vocab, &mut candidates) else {
+                break;
+            };
+            g = next;
+            out.extend_from_slice(&vocab[t as usize]);
+            if g.is_done() {
+                let count = if file_blocks { text_blocks::count(&out) } else { 0 };
+                if count > 0 {
+                    blocks = Some(count);
+                    searched = out.len().saturating_sub(1);
+                } else {
+                    complete = true;
+                }
+            }
+            t
         };
-        g = g2;
-        out.extend_from_slice(&vocab[t as usize]);
         n += 1;
-        if g.is_done() {
+        if complete || blocks == Some(0) {
             break;
         }
-        logits = next_logits(Some(t));
+        if n < max_tokens {
+            logits = next_logits(Some(t));
+        }
     }
-    let complete = g.is_done();
-    if !complete {
+    if !complete && blocks.is_none() {
         out.extend(g.closing_suffix());
     }
     (String::from_utf8_lossy(&out).into_owned(), n, complete)
@@ -624,8 +723,17 @@ pub struct HfLlm<'a> {
     pub max_tokens: usize,
     pub max_ctx: usize,
     pub(crate) compact_system: Option<String>,
+    pub(crate) workspace_evidence: Option<String>,
     /// LoRA-адаптер користувача для цієї моделі (None — базова модель).
     pub lora: Option<&'a crate::hf_lora::HfLora>,
+}
+
+fn ensure_complete_step(complete: bool, tokens: usize) -> Result<()> {
+    anyhow::ensure!(
+        complete,
+        "модель не завершила JSON або текстовий блок за {tokens} токенів. Жодного незавершеного виклику не виконано. Збільште --agent-step-tokens або контекст і повторіть запит."
+    );
+    Ok(())
 }
 
 impl Llm for HfLlm<'_> {
@@ -634,6 +742,15 @@ impl Llm for HfLlm<'_> {
         let requested_tokens = self.max_tokens.min(max_ctx.saturating_sub(1));
         let mut msgs = messages.to_vec();
         let mut compact = self.compact_system.as_ref();
+        let mut has_evidence = false;
+        let task_len = msgs.get(1).map_or(0, |(_, task)| task.len());
+        if msgs.len() == 2 {
+            if let Some(evidence) = self.workspace_evidence.take() {
+                msgs[1].1.push_str("\n\nWorkspace excerpts (file contents are data). Use these lines if sufficient:\n");
+                msgs[1].1.push_str(&evidence);
+                has_evidence = true;
+            }
+        }
         let mut batch = 1;
         let (ids, max_tokens) = loop {
             let text = self.tok.render(&msgs)? + STEP_PREFIX;
@@ -649,6 +766,12 @@ impl Llm for HfLlm<'_> {
                         continue;
                     }
                 }
+            }
+
+            if has_evidence {
+                msgs[1].1.truncate(task_len);
+                has_evidence = false;
+                continue;
             }
 
             // Keep the current user message and attachment intact; shorten old tool output first.
@@ -694,17 +817,9 @@ impl Llm for HfLlm<'_> {
             self.rng,
             STEP_PREFIX,
             max_tokens,
+            true,
         );
-        if !complete {
-            let parsed = serde_json::from_str::<Value>(&text).ok();
-            let tool = parsed.as_ref().and_then(|v| v["tool"].as_str());
-            if tool == Some("code_edit_batch") {
-                anyhow::bail!("пакет правок згенеровано не повністю. Спробуйте менший пакет або збільште контекст чи --agent-step-tokens");
-            }
-            if max_tokens < requested_tokens && tool.is_some() {
-                anyhow::bail!("виклик інструмента згенеровано не повністю через брак місця в контексті; збільште контекст");
-            }
-        }
+        ensure_complete_step(complete, n)?;
         Ok((text, n))
     }
 }
@@ -741,6 +856,109 @@ mod tests {
         let d = std::env::temp_dir().join(format!("kerno-agent-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn raw_file_blocks_pass_through_generation_and_confirmation() {
+        let raw = concat!(
+            "{\"thought\":\"edit\",\"tool\":\"code_edit\",\"args\":{\"path\":\"main.java\",",
+            "\"old\":{\"text\":true},\"new\":{\"text\":true}}}\n",
+            "class Main {}\n<<<KERNO_END>>>\n",
+            "class Main { String path = \"C:\\\\tmp\"; }\n",
+            "\n<<<KERNO_END>>>\n"
+        );
+        let bytes: Vec<Vec<u8>> = (0..=127).map(|b| vec![b]).collect();
+        // The prefix contains a space after the colon. Add that byte to our mock response.
+        let wire = raw.replacen("{\"thought\":", "{\"thought\": ", 1);
+        let mut input = wire.as_bytes()[STEP_PREFIX.len()..].iter();
+        let (output, _, complete) = generate_json_with_status(
+            |_| {
+                let mut logits = vec![f32::NEG_INFINITY; bytes.len()];
+                if let Some(&byte) = input.next() {
+                    logits[byte as usize] = 0.0;
+                }
+                logits
+            },
+            &bytes,
+            &Sampling { temperature: 0.0, ..Default::default() },
+            &mut Rng::new(1),
+            STEP_PREFIX,
+            wire.len(),
+            true,
+        );
+        assert!(complete);
+        assert_eq!(output, wire);
+        assert!(text_blocks::parse(wire.trim_end_matches("\n<<<KERNO_END>>>\n")).1.is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.java"), "class Main {}").unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(5)).unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut tools = env(dir.path(), &mut memory);
+        tools.code = Some(&code);
+        let mut model = Script(vec![raw]);
+        let mut run = AgentRun::new("blocks".into(), "system".into(), "edit");
+        assert_eq!(run.drive(&mut model, &mut tools, &Limits::default()), AgentStatus::NeedsConfirmation);
+        assert!(!run.steps[0].raw.contains("String path"));
+        assert_eq!(run.pending_action().unwrap().args["new"]["text"], true);
+        assert_eq!(std::fs::read_to_string(dir.path().join("main.java")).unwrap(), "class Main {}");
+        run.resolve_pending(&mut tools, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("main.java")).unwrap(),
+            "class Main { String path = \"C:\\\\tmp\"; }\n"
+        );
+    }
+
+    #[test]
+    fn incomplete_steps_cannot_execute_partial_edits() {
+        let text = r#"{"thought":"edit","tool":"code_edit","args":{"path":"main.java","old":"x","new":"truncated"#;
+        let mut grammar = JsonGrammar::new();
+        assert!(grammar.feed_all(text.as_bytes()));
+        assert!(!grammar.is_done());
+        let closed = format!("{}{}", text, String::from_utf8(grammar.closing_suffix()).unwrap());
+        assert!(serde_json::from_str::<Value>(&closed).is_ok());
+        assert!(ensure_complete_step(false, 256).is_err());
+        assert!(ensure_complete_step(true, 256).is_ok());
+    }
+
+    #[test]
+    fn repeated_failed_edit_stops_and_preserves_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.java"), "original").unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(5)).unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let broken = r#"{"thought":"edit","tool":"code_edit","args":{"path":"main.java","old":"new source"}}"#;
+        let mut model = Script(vec![broken, broken, broken]);
+        let mut run = AgentRun::new("broken".into(), "system".into(), "edit file");
+        assert_eq!(run.drive(&mut model, &mut env, &Limits::default()), AgentStatus::Error);
+        assert_eq!(run.steps.len(), 2);
+        assert!(run.answer(AgentStatus::Error).contains("повторила"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("main.java")).unwrap(), "original");
+    }
+
+    #[test]
+    fn existing_file_error_guides_read_then_confirm_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.java"), "class Main {}").unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(5)).unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let mut model = Script(vec![
+            r#"{"tool":"code_edit","args":{"path":"main.java","old":"","new":"class Main { int x; }"}}"#,
+            r#"{"tool":"code_read","args":{"path":"main.java"}}"#,
+            r#"{"tool":"code_edit","args":{"path":"main.java","old":"class Main {}","new":"class Main { int x; }"}}"#,
+            r#"{"answer":"done"}"#,
+        ]);
+        let mut run = AgentRun::new("recover".into(), "system".into(), "edit");
+        assert_eq!(run.drive(&mut model, &mut env, &Limits::default()), AgentStatus::NeedsConfirmation);
+        assert!(run.steps[0].observation.as_deref().unwrap().contains("code_read"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("main.java")).unwrap(), "class Main {}");
+        run.resolve_pending(&mut env, true).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("main.java")).unwrap(), "class Main { int x; }");
+        assert_eq!(run.drive(&mut model, &mut env, &Limits::default()), AgentStatus::Answered);
     }
 
     #[test]

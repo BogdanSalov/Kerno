@@ -273,6 +273,7 @@ pub fn save_model(m: &Model, dir: &Path) -> Result<()> {
         let l = m.linear(&name).unwrap();
         let (o, i) = (l.out_dim, l.in_dim);
         match &l.weights {
+            Weights::Gguf { .. } => anyhow::bail!("GGUF weights cannot be saved as a Kerno checkpoint"),
             Weights::F64(w) => tensors.push((
                 format!("{name}.weight"),
                 Dtype::F64,

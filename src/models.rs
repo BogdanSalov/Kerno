@@ -182,6 +182,15 @@ fn weights_size(dir: &Path) -> u64 {
 /// Розпізнає одну теку як модель (None — це не модель).
 pub fn inspect(dir: &Path) -> Option<ModelEntry> {
     let name = dir.file_name()?.to_string_lossy().to_string();
+    if crate::gguf::is_path(dir) && dir.is_file() {
+        return Some(ModelEntry {
+            name,
+            kind: Kind::Hf,
+            dir: Some(dir.to_path_buf()),
+            size_bytes: dir.metadata().ok()?.len(),
+            description: "GGUF · mmap".into(),
+        });
+    }
     if !dir.join(checkpoint::CONFIG_FILE).is_file() {
         return None;
     }
@@ -209,7 +218,7 @@ pub fn inspect(dir: &Path) -> Option<ModelEntry> {
 pub fn scan(models_dir: Option<&Path>) -> Vec<ModelEntry> {
     let mut out: Vec<ModelEntry> = models_dir
         .and_then(|d| std::fs::read_dir(d).ok())
-        .map(|it| it.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).filter_map(|p| inspect(&p)).collect())
+        .map(|it| it.filter_map(|e| e.ok()).map(|e| e.path()).filter_map(|p| inspect(&p)).collect())
         .unwrap_or_default();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.insert(0, ModelEntry::builtin());
@@ -257,7 +266,7 @@ pub fn code_model(models_dir: Option<&Path>, name: &str, hf_template: &HfOptions
 /// Тека готової моделі за іменем з models_dir або шляхом до теки з config.json.
 pub fn hf_dir(models_dir: Option<&Path>, name: &str) -> Result<PathBuf> {
     let p = Path::new(name);
-    if p.join("config.json").is_file() {
+    if p.join("config.json").is_file() || (crate::gguf::is_path(p) && p.is_file()) {
         return Ok(p.to_path_buf());
     }
     let m = scan(models_dir)

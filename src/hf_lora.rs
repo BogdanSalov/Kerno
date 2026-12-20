@@ -23,7 +23,7 @@ use safetensors::{Dtype, SafeTensors};
 use serde::Deserialize;
 
 use crate::adapters::{AdapterMeta, AdapterStore, LoraOutcome, LoraSpec};
-use crate::hf::{act, act_grad, rms_norm, rms_norm_backward, rope_half_dir, HfModel, HfTokenizer};
+use crate::hf::{act, act_grad, rms_norm, rms_norm_backward, HfModel, HfTokenizer};
 use crate::sessions::{now_ms, select_training_pairs, SessionLog, TrainPair};
 use crate::tensor::Rng;
 
@@ -332,14 +332,14 @@ fn layer_forward(
                 let n = rms_norm(hq, w, c.eps);
                 hq.copy_from_slice(&n);
             }
-            rope_half_dir(hq, t, inv, 1.0);
+            m.rotate_for_training(hq, t, inv, 1.0);
         }
         for hk in k[t].chunks_mut(hd) {
             if let Some(w) = &l.k_norm {
                 let n = rms_norm(hk, w, c.eps);
                 hk.copy_from_slice(&n);
             }
-            rope_half_dir(hk, t, inv, 1.0);
+            m.rotate_for_training(hk, t, inv, 1.0);
         }
     }
     let window = if l.sliding { c.sliding_window } else { None };
@@ -569,7 +569,7 @@ fn layer_backward(
     let inv = m.inv_freq_for(l);
     for t in 0..t_n {
         for (hi, hq) in dq[t].chunks_mut(hd).enumerate() {
-            rope_half_dir(hq, t, inv, -1.0);
+            m.rotate_for_training(hq, t, inv, -1.0);
             if let Some(w) = &l.q_norm {
                 let x = &cache.q_pre[t][hi * hd..(hi + 1) * hd];
                 let g = rms_norm_backward(x, w, c.eps, hq);
@@ -577,7 +577,7 @@ fn layer_backward(
             }
         }
         for (hi, hk) in dk[t].chunks_mut(hd).enumerate() {
-            rope_half_dir(hk, t, inv, -1.0);
+            m.rotate_for_training(hk, t, inv, -1.0);
             if let Some(w) = &l.k_norm {
                 let x = &cache.k_pre[t][hi * hd..(hi + 1) * hd];
                 let g = rms_norm_backward(x, w, c.eps, hk);

@@ -90,9 +90,12 @@ impl Drop for PlaceholderGuard {
     }
 }
 
+pub use crate::gguf_quant::GgufQuant;
+
 /// Сховище ваг шару.
 #[derive(Clone)]
 pub enum Weights {
+    Gguf { data: Buf<u8>, format: GgufQuant },
     F64(Buf<f64>),
     F32(Buf<f32>),
     /// Сирі біти bfloat16.
@@ -521,6 +524,10 @@ impl Linear {
         let n = in_dim * out_dim;
         let groups = n.div_ceil(GROUP);
         let ok = match &weights {
+            Weights::Gguf { data, format } => {
+                let (block, bytes) = format.layout();
+                in_dim % block == 0 && n / block * bytes == data.len()
+            }
             Weights::F64(w) => w.len() == n,
             Weights::F32(w) => w.len() == n,
             Weights::Bf16(w) | Weights::F16(w) => w.len() == n,
@@ -551,6 +558,10 @@ impl Linear {
 
     pub fn precision(&self) -> Precision {
         match self.weights {
+            Weights::Gguf { format, .. } => match format {
+                GgufQuant::Q4_0 | GgufQuant::Q4K => Precision::Int4,
+                _ => Precision::Int8,
+            },
             Weights::F64(_) => Precision::F64,
             Weights::F32(_) => Precision::F32,
             Weights::Bf16(_) => Precision::Bf16,
@@ -568,6 +579,7 @@ impl Linear {
     /// Скільки байтів займають ваги (у RAM або у файлі mmap).
     pub fn bytes(&self) -> usize {
         match &self.weights {
+            Weights::Gguf { data, .. } => data.len(),
             Weights::F64(w) => w.len() * 8,
             Weights::F32(w) => w.len() * 4,
             Weights::Bf16(w) | Weights::F16(w) => w.len() * 2,
@@ -579,6 +591,7 @@ impl Linear {
 
     pub fn is_mapped(&self) -> bool {
         match &self.weights {
+            Weights::Gguf { data, .. } => data.is_mapped(),
             Weights::F64(w) => w.is_mapped(),
             Weights::F32(w) => w.is_mapped(),
             Weights::Bf16(w) | Weights::F16(w) => w.is_mapped(),
@@ -593,6 +606,7 @@ impl Linear {
         let n = self.params();
         match &self.weights {
             Weights::F32(w) => w.to_vec(),
+            Weights::Gguf { .. } => (0..self.out_dim).flat_map(|r| self.row_f32(r)).collect(),
             _ => (0..n).map(|i| self.weight(i)).collect(),
         }
     }
@@ -608,6 +622,13 @@ impl Linear {
     #[inline]
     fn weight(&self, idx: usize) -> f32 {
         match &self.weights {
+            Weights::Gguf { data, format } => {
+                let (block, bytes) = format.layout();
+                let offset = idx / block * bytes;
+                let mut decoded = [0.0; 256];
+                format.decode(&data[offset..offset + bytes], &mut decoded[..block]);
+                decoded[idx % block]
+            }
             Weights::F64(w) => w[idx] as f32,
             Weights::F32(w) => w[idx],
             Weights::Bf16(w) => bf16_to_f32(w[idx]),
@@ -652,6 +673,16 @@ impl Linear {
         debug_assert_eq!(x.len(), self.in_dim);
         let n = self.in_dim;
         match &self.weights {
+            Weights::Gguf { data, format } => self.rows(|r| {
+                let (block, bytes) = format.layout();
+                let row_bytes = n / block * bytes;
+                let mut decoded = [0.0; 256];
+                data[r * row_bytes..(r + 1) * row_bytes].chunks_exact(bytes).zip(x.chunks_exact(block))
+                    .map(|(weights, input)| {
+                        format.decode(weights, &mut decoded[..block]);
+                        dot_f32(&decoded[..block], input)
+                    }).sum()
+            }),
             Weights::F64(w) => {
                 let x64: Vec<f64> = x.iter().map(|&v| v as f64).collect();
                 self.rows(|r| dot_f64(&w[r * n..(r + 1) * n], &x64) as f32)
@@ -726,6 +757,17 @@ impl Linear {
         }
         let n = self.in_dim;
         let cols: Vec<Vec<f32>> = match &self.weights {
+            Weights::Gguf { data, format } => self.rows_multi(xs.len(), |r, out| {
+                let (block, bytes) = format.layout();
+                let row_bytes = n / block * bytes;
+                let mut decoded = [0.0; 256];
+                for (i, weights) in data[r * row_bytes..(r + 1) * row_bytes].chunks_exact(bytes).enumerate() {
+                    format.decode(weights, &mut decoded[..block]);
+                    for (acc, x) in out.iter_mut().zip(xs) {
+                        *acc += dot_f32(&decoded[..block], &x[i * block..(i + 1) * block]);
+                    }
+                }
+            }),
             Weights::Ternary { q, scale } => {
                 let bpr = n / 4;
                 self.rows_multi(xs.len(), |r, out| {
@@ -882,7 +924,7 @@ impl Linear {
 
     /// Повертає копію шару з іншою точністю.
     pub fn quantized(&self, p: Precision) -> Linear {
-        if p == self.precision() {
+        if p == self.precision() && !matches!(self.weights, Weights::Gguf { .. }) {
             return self.clone();
         }
         if p == Precision::Ternary && self.in_dim % TERNARY_BLOCK != 0 {
@@ -1381,6 +1423,21 @@ impl Linear {
         let n = self.in_dim;
         let base = r * n + c0;
         match &self.weights {
+            Weights::Gguf { data, format } => {
+                let (block, bytes) = format.layout();
+                let mut decoded = [0.0; 256];
+                let mut offset = base;
+                let mut output = out;
+                while !output.is_empty() {
+                    let pos = offset / block * bytes;
+                    format.decode(&data[pos..pos + bytes], &mut decoded[..block]);
+                    let start = offset % block;
+                    let count = output.len().min(block - start);
+                    output[..count].copy_from_slice(&decoded[start..start + count]);
+                    output = &mut output[count..];
+                    offset += count;
+                }
+            }
             Weights::F32(w) => out.copy_from_slice(&w[base..base + out.len()]),
             Weights::F64(w) => out.iter_mut().zip(&w[base..]).for_each(|(o, v)| *o = *v as f32),
             Weights::Bf16(w) => out.iter_mut().zip(&w[base..]).for_each(|(o, v)| *o = bf16_to_f32(*v)),

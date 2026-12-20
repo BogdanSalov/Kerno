@@ -75,16 +75,7 @@ pub fn mem_available() -> Option<u64> {
 /// Завантажує HF-модель з токенізатором (з квантизацією з `opts.quant`).
 pub fn load_bundle(opts: &HfOptions) -> Result<HfBundle> {
     let t0 = Instant::now();
-    let model = HfModel::load_with(
-        &opts.dir,
-        LoadOptions {
-            scale: opts.scale,
-            quant: opts.quant,
-        },
-    )?;
-    let mut model = model;
-    model.kv_precision = opts.kv;
-    let tok = HfTokenizer::load(&opts.dir, &model.cfg)?;
+    let (model, tok) = load_model(&opts.dir, opts)?;
     tracing::info!(
         "HF-модель {} ({}, {:.2}B параметрів, {}, ваги {:.0} МБ) завантажена за {:.1} с",
         opts.dir.display(),
@@ -101,6 +92,22 @@ pub fn load_bundle(opts: &HfOptions) -> Result<HfBundle> {
         opts: opts.clone(),
         draft,
     })
+}
+
+fn load_model(path: &std::path::Path, opts: &HfOptions) -> Result<(HfModel, HfTokenizer)> {
+    let load = LoadOptions { scale: opts.scale, quant: opts.quant };
+    let (mut model, tok) = if crate::gguf::is_path(path) {
+        let gguf = crate::gguf::Gguf::open(path)?;
+        let model = HfModel::from_gguf(path, &gguf, load)?;
+        let tok = HfTokenizer::from_gguf(path, &model.cfg, &gguf)?;
+        (model, tok)
+    } else {
+        let model = HfModel::load_with(path, load)?;
+        let tok = HfTokenizer::load(path, &model.cfg)?;
+        (model, tok)
+    };
+    model.kv_precision = opts.kv;
+    Ok((model, tok))
 }
 
 static DRAFTS: std::sync::OnceLock<std::collections::HashMap<PathBuf, PathBuf>> =
@@ -127,15 +134,7 @@ fn load_draft(opts: &HfOptions, model: &HfModel, tok: &HfTokenizer) -> Option<Hf
     })?;
     let t0 = Instant::now();
     let check = || -> Result<HfModel> {
-        let mut d = HfModel::load_with(
-            &dir,
-            LoadOptions {
-                scale: opts.scale,
-                quant: opts.quant,
-            },
-        )?;
-        d.kv_precision = opts.kv;
-        let dtok = HfTokenizer::load(&dir, &d.cfg)?;
+        let (d, dtok) = load_model(&dir, opts)?;
         let sample = "Привіт! Hello, world. fn main() { println!(\"{}\", 2 + 2); } 1234567890";
         anyhow::ensure!(
             dtok.encode(sample)? == tok.encode(sample)?
