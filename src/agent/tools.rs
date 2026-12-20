@@ -168,6 +168,14 @@ const SPECS: &[ToolSpec] = &[
         code: true,
     },
     ToolSpec {
+        name: "code_symbol",
+        args: r#"{"name":"parse","path":"src","context":true}"#,
+        description: "find an exact identifier; context=true adds definition, usage and test snippets; for semantic Rust results give a Rust file path and 1-based line (optional 1-based column)",
+        dangerous: false,
+        web: false,
+        code: true,
+    },
+    ToolSpec {
         name: "code_read",
         args: r#"{"path": "src/main.rs", "start": 1, "end": 80}"#,
         description: "read a project file with line numbers (up to 80 lines per call)",
@@ -180,6 +188,22 @@ const SPECS: &[ToolSpec] = &[
         args: r#"{"path": "src/main.rs", "old": "exact unique text to replace", "new": "replacement"}"#,
         description: "replace a unique fragment of a project file (copy old exactly from code_read, without line numbers); empty old creates a new file; the user confirms the diff",
         dangerous: true,
+        web: false,
+        code: true,
+    },
+    ToolSpec {
+        name: "code_edit_batch",
+        args: r#"{"edits":[{"path":"Cargo.toml","old":"","new":"..."},{"path":"src/main.rs","old":"","new":"..."}]}"#,
+        description: "create or edit multiple project files with one confirmation; use the same path, old and new as code_edit, once per file",
+        dangerous: true,
+        web: false,
+        code: true,
+    },
+    ToolSpec {
+        name: "run_test",
+        args: r#"{"path":"src/lib.rs","test":"test_add"}"#,
+        description: "run the named Cargo or pytest test selected from a workspace source or test path; omit test to check the containing package or Python test file",
+        dangerous: false,
         web: false,
         code: true,
     },
@@ -197,17 +221,23 @@ const SPECS: &[ToolSpec] = &[
 pub fn specs(web: bool, code: bool) -> Vec<ToolSpec> {
     SPECS
         .iter()
-        .filter(|s| (web || !s.web) && (code || !s.code))
+        .filter(|s| (web || !s.web) && (code || !s.code) && !(code && sandbox_file_tool(s.name)))
         .cloned()
         .collect()
+}
+
+pub(super) fn sandbox_file_tool(name: &str) -> bool {
+    matches!(name, "list_files" | "read_file" | "write_file" | "delete_file")
 }
 
 /// Результат виклику.
 #[derive(Debug)]
 pub enum ToolOutcome {
     Done(String),
+    Report(super::code::CommandResult),
     /// Дія небезпечна: потрібне підтвердження користувача (опис дії).
     NeedsConfirm(String),
+    NeedsBatchConfirm(super::code::PreparedBatch),
 }
 
 /// Усе, до чого мають доступ інструменти одного користувача.
@@ -330,6 +360,21 @@ pub fn now_line(now: DateTime<Local>) -> String {
 }
 
 /// Виконує інструмент. `confirmed` — користувач уже дозволив небезпечну дію.
+pub(super) fn command_for_tool(
+    code: &super::code::CodeConfig,
+    name: &str,
+    args: &Value,
+) -> Result<String> {
+    if name == "run_test" {
+        let test = args.get("test").map(|value| value.as_str().context("test має бути рядком")).transpose()?;
+        code.test_command(s_arg(args, "path")?, test)
+    } else {
+        let command = s_arg(args, "command")?;
+        code.parse_command(command)?;
+        Ok(command.to_owned())
+    }
+}
+
 pub fn run_tool(
     env: &mut ToolEnv,
     name: &str,
@@ -557,7 +602,7 @@ pub fn run_tool(
             std::fs::remove_file(&p)?;
             done(format!("видалено {rel}"))
         }
-        "code_tree" | "code_search" | "code_read" | "code_edit" | "run" => {
+        "code_tree" | "code_search" | "code_symbol" | "code_read" | "code_edit" | "code_edit_batch" | "run" | "run_test" => {
             let c = env
                 .code
                 .context("інструменти коду вимкнені: задайте workspace для чату або запустіть сервер з --agent-workspace DIR")?;
@@ -580,6 +625,15 @@ pub fn run_tool(
                         MAX_OBSERVATION,
                     ))
                 }
+                "code_symbol" => {
+                    let symbol = s_arg(args, "name")?;
+                    let context = args["context"].as_bool().unwrap_or(false);
+                    let text = match num("line") {
+                        Some(line) => c.semantic_symbol(symbol, path, line as usize, num("column").map(|n| n as usize), context)?,
+                        None => c.symbol_context(symbol, path, context)?,
+                    };
+                    done(clip(&text, MAX_OBSERVATION))
+                }
                 "code_read" => {
                     let start = num("start").unwrap_or(1) as usize;
                     let end = num("end").map(|e| e as usize);
@@ -587,6 +641,21 @@ pub fn run_tool(
                         &c.read(s_arg(args, "path")?, start, end)?,
                         MAX_OBSERVATION,
                     ))
+                }
+                "code_edit_batch" => {
+                    let edits = serde_json::from_value(args["edits"].clone())
+                        .context("потрібен масив edits з полями path, old і new")?;
+                    let batch = c.prepare_batch(edits)?;
+                    if confirmed {
+                        let log = batch.preview.clone();
+                        Ok(ToolOutcome::Report(super::code::CommandResult {
+                            summary: batch.apply(Some(c))?,
+                            log,
+                            ok: true,
+                        }))
+                    } else {
+                        Ok(ToolOutcome::NeedsBatchConfirm(batch))
+                    }
                 }
                 "code_edit" => {
                     let rel = s_arg(args, "path")?;
@@ -597,15 +666,32 @@ pub fn run_tool(
                         .context("потрібен аргумент \"new\"")?;
                     let (p, body, diff) = c.prepare_edit(rel, old, new)?;
                     if !confirmed {
-                        return Ok(ToolOutcome::NeedsConfirm(clip(&diff, 1500)));
+                        return Ok(ToolOutcome::NeedsConfirm(format!("{}\n{}", p.display(), clip(&diff, 1500))));
                     }
                     if let Some(d) = p.parent() {
                         std::fs::create_dir_all(d)?;
                     }
                     std::fs::write(&p, body)?;
-                    done(format!("готово. {}", clip(&diff, 600)))
+                    Ok(ToolOutcome::Report(super::code::CommandResult {
+                        summary: format!("Записано {}", p.display()),
+                        log: diff,
+                        ok: true,
+                    }))
                 }
-                _ => done(c.run(s_arg(args, "command")?, MAX_OBSERVATION)?),
+                _ => {
+                    let command = command_for_tool(c, name, args)?;
+                    let mut report = c.run_diagnostic(&command, MAX_OBSERVATION)?;
+                    if name == "run_test" && report.ok && command.starts_with("cargo test")
+                        && !report.log.lines().any(|line| {
+                            line.strip_prefix("test result: ok. ").and_then(|rest| rest.split_once(" passed"))
+                                .and_then(|(count, _)| count.parse::<usize>().ok()).is_some_and(|n| n > 0)
+                        })
+                    {
+                        report.ok = false;
+                        report.summary.push_str("\nНе виконано жодного тесту. Перевірте ім'я та шлях.");
+                    }
+                    Ok(ToolOutcome::Report(report))
+                }
             }
         }
         _ => bail!(

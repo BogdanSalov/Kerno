@@ -43,6 +43,7 @@
   .steps pre { margin:2px 0 0; padding:4px 6px; background:var(--bg); border-radius:6px; white-space:pre-wrap; max-height:160px; overflow:auto; font-size:12px; }
   .confirm { margin-top:8px; padding:8px 10px; border:1px solid #d9a400; border-radius:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:13.5px; }
   .confirm div { flex-basis:100%; }
+  .confirm-preview { width:100%; max-height:18rem; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
   #tasks li { list-style:none; margin-left:-18px; }
   .due { color:var(--muted); font-size:12px; }
   .late { color:#d33; }
@@ -60,11 +61,15 @@
     <h1>Гібрид SSM + увага + MoE + пам'ять</h1>
     <label>Користувач <input id="user" value="default"></label>
     <label class="agent" id="agentLabel" title="Агент думає по кроках і викликає інструменти: калькулятор, дата, задачі, файли, пам'ять, пошук"><input type="checkbox" id="agentMode"> 🛠 Агент</label>
+    <label>Модель <select id="messageModel">
+      <option value="auto">Авто</option>
+      <option value="(вбудована)">Гібрид Kerno</option>
+    </select></label>
     <button id="end" title="Консолідація пам'яті та скидання стану діалогу">Завершити сесію</button>
     <button id="clear">Стерти пам'ять</button>
   </header>
   <div id="log">
-    <div class="msg sys">Ваги моделі не навчені, тому текст відповіді поки що випадковий. Зате видно, як працює весь конвеєр: роутер, пам'ять, speculative decoding, early exit і MoE. Розкажіть про себе («Мене звати…», «Я живу в…»), завершіть сесію і спитайте «Як мене звати?».</div>
+    <div class="msg sys">Ваги вбудованої демомоделі не навчені, тому її текст випадковий. Зате видно, як працює весь конвеєр: роутер, пам'ять, speculative decoding, early exit і MoE. Розкажіть про себе («Мене звати…», «Я живу в…»), завершіть сесію і спитайте «Як мене звати?».</div>
   </div>
   <form id="f">
     <textarea id="text" placeholder="Напишіть повідомлення… (Enter — надіслати, Shift+Enter — новий рядок)"></textarea>
@@ -177,6 +182,11 @@ function stepsBox(r) {
     if (!s.tool && s.answer == null) li.appendChild(el("pre", "", "⚠ ні інструмента, ні відповіді: " + s.raw));
     else if (s.observation) li.appendChild(el("pre", "", s.observation));
     else if (s.tool) li.appendChild(el("div", "", "⏸ чекає підтвердження"));
+    if (s.full_log) {
+      const log = el("details");
+      log.append(el("summary", "", "Лог або diff"), el("pre", "", s.full_log));
+      li.appendChild(log);
+    }
     if (s.answer != null) li.appendChild(el("div", "", "✅ відповідь"));
     ol.appendChild(li);
   }
@@ -186,7 +196,8 @@ function stepsBox(r) {
 
 function confirmBox(box, p) {
   const c = el("div", "confirm");
-  c.appendChild(el("div", "", "⚠ Агент хоче: " + p.description + ". Дозволити?"));
+  c.appendChild(el("div", "", "⚠ Підтвердити дію агента?"));
+  c.appendChild(el("pre", "confirm-preview", p.description));
   const yes = el("button", "primary", "Дозволити"), no = el("button", "", "Відхилити");
   const go = async (approve) => {
     yes.disabled = no.disabled = true;
@@ -239,7 +250,16 @@ $("taskForm").addEventListener("submit", async (e) => {
   } catch (err) { add("sys", "Задачу не додано: " + err.message); }
 });
 $("agentMode").checked = localStorage.getItem("kerno-agent") === "1";
-$("agentMode").addEventListener("change", () => localStorage.setItem("kerno-agent", $("agentMode").checked ? "1" : "0"));
+function updateAgentInput() {
+  $("text").placeholder = $("agentMode").checked
+    ? "Повідомлення або посилання на GitHub issue в першому рядку…"
+    : "Напишіть повідомлення… (Enter — надіслати, Shift+Enter — новий рядок)";
+}
+$("agentMode").addEventListener("change", () => {
+  localStorage.setItem("kerno-agent", $("agentMode").checked ? "1" : "0");
+  updateAgentInput();
+});
+updateAgentInput();
 
 $("f").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -249,13 +269,15 @@ $("f").addEventListener("submit", async (e) => {
   add("user", text);
   $("send").disabled = true;
   const agentOn = $("agentMode").checked && !$("agentMode").disabled;
+  const selected = $("messageModel").value;
+  const model = agentOn && selected === "(вбудована)" ? "auto" : selected;
   const pending = add("bot", agentOn ? "🛠 агент працює…" : "…");
   try {
     if (agentOn) {
-      renderAgent(pending, await api("/api/agent", { method: "POST", body: JSON.stringify({ user_id: user(), message: text }) }));
+      renderAgent(pending, await api("/api/agent", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model }) }));
       return;
     }
-    const r = await api("/api/chat", { method: "POST", body: JSON.stringify({ user_id: user(), message: text }) });
+    const r = await api("/api/chat", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model }) });
     pending.textContent = r.reply || "(порожня відповідь)";
     if (r.web) pending.appendChild(sources(r.web));
     pending.appendChild(feedbackBar(r.turn_id));
@@ -301,7 +323,10 @@ async function loadFacts() {
 }
 
 async function loadAdapters() {
-  const a = await api("/api/adapters?user_id=" + encodeURIComponent(user())).catch(() => null);
+  const model = $("messageModel").value;
+  const key = user();
+  const a = await api("/api/adapters?user_id=" + encodeURIComponent(key) + "&model=" + encodeURIComponent(model)).catch(() => null);
+  if (model !== $("messageModel").value || key !== user()) return;
   const box = $("adapters");
   box.replaceChildren();
   if (!a || !a.versions.length) { box.textContent = "ще не навчено (потрібна навчена модель і оцінки відповідей)"; return; }
@@ -316,12 +341,27 @@ async function loadAdapters() {
   box.appendChild(ul);
   const rb = el("button", "", "Відкотити до попередньої");
   rb.onclick = async () => {
-    const r = await api("/api/adapters/rollback", { method: "POST", body: JSON.stringify({ user_id: user(), version: null }) });
+    const r = await api("/api/adapters/rollback", { method: "POST", body: JSON.stringify({ user_id: key, version: null, model }) });
     add("sys", "Адаптер відкочено. Активна: " + (r.active ? "v" + r.active : "базова модель") + ".");
     loadAdapters();
   };
   box.appendChild(rb);
 }
+
+async function loadMessageModels() {
+  const {models, roles} = await api("/api/models");
+  const names = new Set();
+  for (const m of models || []) if (m.kind === "hf") names.add(m.name);
+  for (const name of [roles?.chat, roles?.code]) if (name && name !== "(вбудована)") names.add(name);
+  const select = $("messageModel");
+  for (const name of names) {
+    const option = el("option", "", name);
+    option.value = name;
+    select.appendChild(option);
+  }
+}
+loadMessageModels().catch(() => {});
+$("messageModel").addEventListener("change", loadAdapters);
 
 async function loadInfo() {
   const i = await api("/api/info");

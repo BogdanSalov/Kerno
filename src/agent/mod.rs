@@ -63,6 +63,8 @@ pub struct AgentStep {
     pub tool: Option<String>,
     pub args: Option<Value>,
     pub observation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_log: Option<String>,
     /// Інструмент відпрацював без помилки.
     pub ok: bool,
     pub answer: Option<String>,
@@ -96,9 +98,12 @@ pub struct PendingAction {
 pub struct AgentRun {
     pub id: String,
     pub task: String,
+    pub max_ctx: Option<usize>,
+    pub(crate) require_confirmation: bool,
     pub messages: Vec<(String, String)>,
     pub steps: Vec<AgentStep>,
     pub pending: Option<(String, Value, String)>,
+    pending_batch: Option<code::PreparedBatch>,
     pub tokens: usize,
     pub error: Option<String>,
 }
@@ -136,7 +141,7 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool) -
          {{\"thought\": \"short reasoning\", \"answer\": \"final answer for the user\"}}\n\n\
          After a tool call you get a message starting with \"Observation\" that contains the result. \
          Use tools for calculations, dates, tasks, files and fresh facts; never invent tool results. \
-         When you have enough information, give the answer. \
+         After a successful write, do not repeat it. When you have enough information, give the answer. \
          Write the answer in the same language as the user's request.\n\nTools:\n"
     );
     for t in specs {
@@ -144,9 +149,12 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool) -
     }
     if specs.iter().any(|t| t.code) {
         s.push_str(
-            "\nCode tasks: locate code with code_search or code_tree, look at the exact text with code_read, \
-             change it with code_edit using a small unique old fragment (copied exactly, without line numbers), \
-             then run the tests or the compiler with run and fix the errors until they pass. \
+            "\nCode tasks: use code_symbol with context=true to get a definition, its usages and a likely test in one step. For Rust, use a file path and line to resolve an ambiguous name through rust-analyzer when available. Use code_search for text and code_read to inspect exact lines, \
+             use code_edit_batch for a project scaffold or any edit spanning multiple files, giving \
+             complete new file contents and one edit per path. Use code_edit for a single file. \
+             create new project files with code_edit (empty old and full file content in new), \
+             or change existing files with code_edit using a small unique old fragment (copied exactly, without line numbers), \
+             then use run_test for the affected Cargo or pytest test and run for broader checks. \
              Never claim that code works without running it. Keep edits minimal.\n\
              Example:\nUser: тест test_add падає, виправ\n\
              {\"thought\": \"Run tests to see the failure\", \"tool\": \"run\", \"args\": {\"command\": \"cargo test\"}}\n\
@@ -185,9 +193,12 @@ impl AgentRun {
         AgentRun {
             id,
             task: task.to_string(),
+            max_ctx: None,
+            require_confirmation: false,
             messages: vec![("system".into(), system), ("user".into(), task.to_string())],
             steps: vec![],
             pending: None,
+            pending_batch: None,
             tokens: 0,
             error: None,
         }
@@ -197,10 +208,25 @@ impl AgentRun {
         if let Some(s) = self.steps.last_mut() {
             s.observation = Some(obs.clone());
         }
+        if matches!(tool, "code_edit" | "code_edit_batch")
+            && self.steps.last().is_some_and(|s| s.ok)
+        {
+            if let Some((_, text)) = self.messages.last_mut().filter(|(role, _)| role == "assistant") {
+                *text = serde_json::json!({"tool": tool, "result": "applied; see affected paths in observation"}).to_string();
+            }
+        }
         self.messages.push((
             "user".into(),
             format!("Observation ({tool}):\n{}", clip(&obs, MAX_OBSERVATION)),
         ));
+    }
+
+    fn record_report(&mut self, tool: &str, report: code::CommandResult) {
+        if let Some(step) = self.steps.last_mut() {
+            step.ok = report.ok;
+            step.full_log = Some(report.log);
+        }
+        self.observe(tool, report.summary);
     }
 
     /// Фінальна відповідь, або пояснення, чому її немає.
@@ -234,20 +260,29 @@ impl AgentRun {
             .pending
             .take()
             .ok_or_else(|| anyhow::anyhow!("немає дії, що чекає підтвердження"))?;
-        let (obs, ok) = if approve {
-            match run_tool(env, &tool, &args, true) {
-                Ok(ToolOutcome::Done(s)) => (s, true),
-                Ok(ToolOutcome::NeedsConfirm(d)) => {
-                    (format!("Error: still needs confirmation: {d}"), false)
-                }
-                Err(e) => (format!("Error: {e:#}"), false),
+        let batch = self.pending_batch.take();
+        let outcome = match (approve, batch) {
+            (false, _) => None,
+            (true, Some(batch)) => Some(batch.apply(env.code).map(ToolOutcome::Done)),
+            (true, None) => Some(run_tool(env, &tool, &args, true)),
+        };
+        let (obs, ok) = match outcome {
+            Some(Ok(ToolOutcome::Done(s))) => (s, true),
+            Some(Ok(ToolOutcome::Report(report))) => {
+                self.record_report(&tool, report);
+                return Ok(());
             }
-        } else {
-            (
-                "The user DENIED this action. Do not retry it; continue without it or explain in the answer."
-                    .to_string(),
+            Some(Ok(ToolOutcome::NeedsConfirm(d))) => {
+                (format!("Error: still needs confirmation: {d}"), false)
+            }
+            Some(Ok(ToolOutcome::NeedsBatchConfirm(_))) => {
+                ("Error: batch requires confirmation".into(), false)
+            }
+            Some(Err(e)) => (format!("Error: {e:#}"), false),
+            None => (
+                "The user DENIED this action. Do not retry it; continue without it or explain in the answer.".into(),
                 false,
-            )
+            ),
         };
         if let Some(s) = self.steps.last_mut() {
             s.ok = ok;
@@ -282,6 +317,7 @@ impl AgentRun {
                 tool: None,
                 args: None,
                 observation: None,
+                full_log: None,
                 ok: false,
                 answer: None,
                 raw: raw.clone(),
@@ -316,14 +352,48 @@ impl AgentRun {
                 );
                 continue;
             };
-            let args = match v.get("args") {
+            let mut args = match v.get("args") {
                 Some(a @ Value::Object(_)) => a.clone(),
                 None | Some(Value::Null) => Value::Object(Default::default()),
                 Some(other) => serde_json::json!({ "value": other }),
             };
+            if matches!(tool.as_str(), "code_edit" | "write_file" | "delete_file") {
+                if let Some(path) = args["path"].as_str() {
+                    // Такі варіанти шляху мають однакове значення для файлових інструментів.
+                    let path = path.trim().trim_start_matches("./");
+                    let path: std::path::PathBuf = std::path::Path::new(path).components().collect();
+                    args["path"] = Value::String(path.to_string_lossy().into_owned());
+                }
+            }
             step.tool = Some(tool.clone());
             step.args = Some(args.clone());
-            let res = run_tool(env, &tool, &args, limits.auto_approve);
+            let repeated = matches!(
+                tool.as_str(),
+                "code_edit" | "code_edit_batch" | "write_file" | "delete_file" | "task_add" | "task_delete"
+            ) && self.steps.iter().any(|prior| {
+                prior.tool.as_deref() == Some(tool.as_str())
+                    && prior.args.as_ref() == Some(&args)
+                    && (prior.ok || prior.observation.as_deref().is_some_and(|s| {
+                        s.starts_with("The user DENIED")
+                    }))
+            });
+            let res = if env.code.is_some() && tools::sandbox_file_tool(&tool) {
+                Err(anyhow::anyhow!(
+                    "Project workspace is active. Use code_tree, code_read or code_edit with paths relative to the workspace."
+                ))
+            } else if repeated {
+                Err(anyhow::anyhow!(
+                    "This action was already resolved. Do not repeat it; continue with a different action or finish."
+                ))
+            } else if self.require_confirmation && matches!(tool.as_str(), "run" | "run_test") {
+                env.code.ok_or_else(|| anyhow::anyhow!("потрібен workspace"))
+                    .and_then(|code| {
+                        let command = tools::command_for_tool(code, &tool, &args)?;
+                        Ok(ToolOutcome::NeedsConfirm(format!("Виконати команду в {}: {command}", code.root.display())))
+                    })
+            } else {
+                run_tool(env, &tool, &args, limits.auto_approve && !self.require_confirmation)
+            };
             step.millis = ts.elapsed().as_millis();
             self.steps.push(step);
             match res {
@@ -331,8 +401,15 @@ impl AgentRun {
                     self.steps.last_mut().unwrap().ok = true;
                     self.observe(&tool, obs);
                 }
+                Ok(ToolOutcome::Report(report)) => self.record_report(&tool, report),
                 Ok(ToolOutcome::NeedsConfirm(desc)) => {
                     self.pending = Some((tool, args, desc));
+                    return AgentStatus::NeedsConfirmation;
+                }
+                Ok(ToolOutcome::NeedsBatchConfirm(batch)) => {
+                    self.steps.last_mut().unwrap().full_log = Some(batch.preview.clone());
+                    self.pending = Some((tool, args, batch.preview.clone()));
+                    self.pending_batch = Some(batch);
                     return AgentStatus::NeedsConfirmation;
                 }
                 Err(e) => self.observe(&tool, format!("Error: {e:#}")),
@@ -340,9 +417,17 @@ impl AgentRun {
         }
     }
 
+    pub(crate) fn confirmation_id(&self) -> String {
+        if self.pending_batch.is_some() || self.require_confirmation {
+            format!("{}-step-{}", self.id, self.steps.len())
+        } else {
+            self.id.clone()
+        }
+    }
+
     pub fn pending_action(&self) -> Option<PendingAction> {
         self.pending.as_ref().map(|(tool, args, d)| PendingAction {
-            run_id: self.id.clone(),
+            run_id: self.confirmation_id(),
             tool: tool.clone(),
             args: args.clone(),
             description: d.clone(),
@@ -361,6 +446,17 @@ pub fn sample_constrained(
     g: &JsonGrammar,
     vocab: &[Vec<u8>],
 ) -> Option<(u32, JsonGrammar)> {
+    sample_with_buffer(logits, s, rng, g, vocab, &mut Vec::new())
+}
+
+fn sample_with_buffer(
+    logits: &[f32],
+    s: &Sampling,
+    rng: &mut Rng,
+    g: &JsonGrammar,
+    vocab: &[Vec<u8>],
+    idx: &mut Vec<u32>,
+) -> Option<(u32, JsonGrammar)> {
     let n = logits.len().min(vocab.len());
     if n == 0 {
         return None;
@@ -371,7 +467,8 @@ pub fn sample_constrained(
         s.top_k.max(1)
     };
     let cmp = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
-    let mut idx: Vec<u32> = (0..n as u32).collect();
+    idx.clear();
+    idx.extend(0..n as u32);
     let mut found: Vec<(u32, JsonGrammar)> = Vec::with_capacity(need);
     let (mut start, mut window) = (0usize, 256usize.min(n));
     // Переглядаємо кандидатів від найімовірніших, вікнами: зазвичай вистачає першого.
@@ -431,20 +528,33 @@ pub fn sample_constrained(
 /// Генерує один JSON-об'єкт: `prefix` уже «написаний» за модель, далі — з граматикою.
 /// `next_logits(None)` повертає логіти після промпту, `next_logits(Some(t))` — після токена t.
 pub fn generate_json(
-    mut next_logits: impl FnMut(Option<u32>) -> Vec<f32>,
+    next_logits: impl FnMut(Option<u32>) -> Vec<f32>,
     vocab: &[Vec<u8>],
     sampling: &Sampling,
     rng: &mut Rng,
     prefix: &str,
     max_tokens: usize,
 ) -> (String, usize) {
+    let (text, tokens, _) = generate_json_with_status(next_logits, vocab, sampling, rng, prefix, max_tokens);
+    (text, tokens)
+}
+
+fn generate_json_with_status(
+    mut next_logits: impl FnMut(Option<u32>) -> Vec<f32>,
+    vocab: &[Vec<u8>],
+    sampling: &Sampling,
+    rng: &mut Rng,
+    prefix: &str,
+    max_tokens: usize,
+) -> (String, usize, bool) {
     let mut g = JsonGrammar::new();
     let mut out = prefix.as_bytes().to_vec();
     assert!(g.feed_all(&out), "префікс має бути валідним JSON");
     let mut logits = next_logits(None);
     let mut n = 0;
+    let mut candidates = Vec::new();
     while n < max_tokens && !g.is_done() {
-        let Some((t, g2)) = sample_constrained(&logits, sampling, rng, &g, vocab) else {
+        let Some((t, g2)) = sample_with_buffer(&logits, sampling, rng, &g, vocab, &mut candidates) else {
             break;
         };
         g = g2;
@@ -455,10 +565,11 @@ pub fn generate_json(
         }
         logits = next_logits(Some(t));
     }
-    if !g.is_done() {
+    let complete = g.is_done();
+    if !complete {
         out.extend(g.closing_suffix());
     }
-    (String::from_utf8_lossy(&out).into_owned(), n)
+    (String::from_utf8_lossy(&out).into_owned(), n, complete)
 }
 
 /// Крок агента на готовій HF-моделі з кешем K/V між кроками.
@@ -470,33 +581,40 @@ pub struct HfLlm<'a> {
     pub vocab: &'a [Vec<u8>],
     pub sampling: Sampling,
     pub max_tokens: usize,
+    pub max_ctx: usize,
     /// LoRA-адаптер користувача для цієї моделі (None — базова модель).
     pub lora: Option<&'a crate::hf_lora::HfLora>,
 }
 
 impl Llm for HfLlm<'_> {
     fn step(&mut self, messages: &[(String, String)]) -> Result<(String, usize)> {
-        let max_ctx = self.model.cfg.max_ctx;
+        let max_ctx = self.max_ctx;
+        let max_tokens = self.max_tokens.min(max_ctx.saturating_sub(1));
         // Якщо не влазить у контекст, скорочуємо найстаріші результати інструментів.
         let mut msgs = messages.to_vec();
+        let mut batch = 1;
         let ids = loop {
             let text = self.tok.render(&msgs)? + STEP_PREFIX;
             let ids = self.tok.encode(&text)?;
-            if ids.len() + self.max_tokens <= max_ctx {
+            if !ids.is_empty() && ids.len() + max_tokens <= max_ctx {
                 break ids;
             }
-            let Some(m) = msgs.iter_mut().skip(2).find(|m| {
-                m.0 == "user" && m.1.starts_with("Observation") && !m.1.ends_with("[скорочено]")
-            }) else {
-                anyhow::bail!("завдання не влазить у контекст моделі ({max_ctx} токенів)");
-            };
-            let head: String = m.1.chars().take(120).collect();
-            m.1 = format!("{head} …[скорочено]");
+            let mut shortened = 0;
+            for (_, observation) in msgs.iter_mut().skip(2).filter(|(role, text)| {
+                role == "user" && text.starts_with("Observation")
+                    && text.chars().count() > 120 && !text.ends_with("[скорочено]")
+            }).take(batch) {
+                let head: String = observation.chars().take(120).collect();
+                *observation = format!("{head} …[скорочено]");
+                shortened += 1;
+            }
+            anyhow::ensure!(shortened > 0, "завдання не влазить у контекст моделі ({max_ctx} токенів)");
+            batch *= 2;
         };
         let (model, state, lora) = (self.model, &mut *self.state, self.lora);
         let mut first = Some(model.prefill(state, &ids, lora).0);
         let stop_at = max_ctx;
-        let (text, n) = generate_json(
+        let (text, n, complete) = generate_json_with_status(
             |t| match t {
                 None => first
                     .take()
@@ -508,8 +626,13 @@ impl Llm for HfLlm<'_> {
             &self.sampling,
             self.rng,
             STEP_PREFIX,
-            self.max_tokens,
+            max_tokens,
         );
+        if !complete && serde_json::from_str::<Value>(&text).ok().is_some_and(|v| {
+            v["tool"].as_str() == Some("code_edit_batch")
+        }) {
+            anyhow::bail!("пакет правок згенеровано не повністю. Спробуйте менший пакет або збільште --agent-step-tokens");
+        }
         Ok((text, n))
     }
 }
@@ -675,7 +798,7 @@ mod tests {
             r#"{"thought": "find", "tool": "code_search", "args": {"pattern": "fn add"}}"#,
             r#"{"thought": "read", "tool": "code_read", "args": {"path": "src/lib.rs", "start": 1, "end": 3}}"#,
             r#"{"thought": "fix", "tool": "code_edit", "args": {"path": "src/lib.rs", "old": "    a - b", "new": "    a + b"}}"#,
-            r#"{"thought": "check", "tool": "run", "args": {"command": "cargo test --offline"}}"#,
+            r#"{"thought": "check", "tool": "run_test", "args": {"path": "src/lib.rs", "test":"test_add"}}"#,
             r#"{"thought": "ok", "answer": "Виправлено"}"#,
         ]);
         let mut run = AgentRun::new("c".into(), "s".into(), "fix test");
@@ -696,10 +819,82 @@ mod tests {
         run.resolve_pending(&mut e, true).unwrap();
         assert_eq!(run.drive(&mut llm, &mut e, &lim), AgentStatus::Answered);
         assert!(obs(4, &run).contains("код виходу 0"), "{}", obs(4, &run));
+        assert!(run.steps[4].ok);
+        assert!(run.steps[4].full_log.as_deref().unwrap().contains("test test_add ... ok"));
+        assert!(run.steps[3].raw.contains("    a + b"));
+        assert!(!run.messages.iter().any(|(_, content)| content.contains("new\": \"    a + b")));
         assert!(std::fs::read_to_string(proj.join("src/lib.rs"))
             .unwrap()
             .contains("a + b"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scaffold_writes_once_to_workspace() {
+        let dir = tmp("scaffold");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let code = super::code::CodeConfig::new(&project, &[], Duration::from_secs(5)).unwrap();
+        let mut mem = MemoryStore::new(64);
+        let mut env = env(&dir, &mut mem);
+        env.code = Some(&code);
+        let mut llm = Script(vec![
+            r#"{"tool":"write_file","args":{"path":".gitignore","content":"target/\n"}}"#,
+            r#"{"tool":"code_edit","args":{"path":".gitignore","old":"","new":"target/\n"}}"#,
+            r#"{"tool":"code_edit","args":{"path":"./.gitignore","old":"","new":"target/\n"}}"#,
+            r#"{"answer":"Готово"}"#,
+        ]);
+        let mut run = AgentRun::new("scaffold".into(), "system".into(), "create project");
+        let limits = Limits::default();
+        assert_eq!(run.drive(&mut llm, &mut env, &limits), AgentStatus::NeedsConfirmation);
+        let file = project.join(".gitignore");
+        assert!(run.pending_action().unwrap().description.contains(&*file.to_string_lossy()));
+        assert!(!file.exists());
+
+        run.resolve_pending(&mut env, true).unwrap();
+        assert_eq!(run.drive(&mut llm, &mut env, &limits), AgentStatus::Answered);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "target/\n");
+        assert!(!env.sandbox.exists());
+        assert!(run.steps[2].observation.as_deref().unwrap().contains("already resolved"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_requires_one_approval_and_rejects_stale_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let original = project.join("README.md");
+        let new = project.join("src/main.rs");
+        let code = code::CodeConfig::new(&project, &[], Duration::from_secs(5)).unwrap();
+        let mut mem = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut mem);
+        env.code = Some(&code);
+        let action = r#"{"tool":"code_edit_batch","args":{"edits":[{"path":"src/main.rs","new":"fn main() {}\n"},{"path":"README.md","old":"old","new":"new"}]}}"#;
+        for stale in [false, true] {
+            std::fs::write(&original, "old").unwrap();
+            if new.exists() {
+                std::fs::remove_file(&new).unwrap();
+            }
+            let mut run = AgentRun::new("batch".into(), "system".into(), "edit project");
+            let mut llm = Script(vec![action, r#"{"answer":"Done"}"#]);
+            let limits = Limits::default();
+            assert_eq!(run.drive(&mut llm, &mut env, &limits), AgentStatus::NeedsConfirmation);
+            let pending = run.pending_action().unwrap();
+            assert!(pending.description.contains("README.md"));
+            assert!(pending.description.contains("fn main()"));
+            assert!(!new.exists());
+            assert_eq!(std::fs::read_to_string(&original).unwrap(), "old");
+            if stale {
+                std::fs::write(&original, "user changed old text").unwrap();
+            }
+            run.resolve_pending(&mut env, true).unwrap();
+            assert_eq!(run.steps[0].ok, !stale);
+            assert_eq!(new.exists(), !stale);
+            let expected = if stale { "user changed old text" } else { "new" };
+            assert_eq!(std::fs::read_to_string(&original).unwrap(), expected);
+            assert_eq!(run.drive(&mut llm, &mut env, &limits), AgentStatus::Answered);
+        }
     }
 
     /// Навіть випадкові логіти з граматикою дають валідний JSON.

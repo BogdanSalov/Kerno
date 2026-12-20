@@ -11,7 +11,7 @@
 
 use serde::Serialize;
 
-use crate::hf::{sample, HfModel, HfState, Sampling};
+use crate::hf::{common_prefix, sample, HfModel, HfState, Sampling};
 use crate::hf_lora::HfLora;
 use crate::tensor::Rng;
 use std::time::Instant;
@@ -72,14 +72,14 @@ pub fn generate(
     let Target { model, state, lora } = target;
     let mut out: Vec<u32> = Vec::new();
     let mut stats = SpecStats::default();
-    let recent = |st: &HfState| -> Vec<u32> { recent_upto(st, st.pos()).collect() };
+    fn recent(st: &HfState) -> &[u32] { recent_upto(st, st.pos()) }
     let Some(Draft {
         model: dm,
         state: ds,
     }) = draft
     else {
         while out.len() < p.max_new {
-            let t = sample(&mut logits, &recent(state), p.sampling, rng);
+            let t = sample(&mut logits, recent(state), p.sampling, rng);
             if p.stop.contains(&t) || state.pos() >= p.max_ctx {
                 break;
             }
@@ -98,7 +98,7 @@ pub fn generate(
     };
     // Перший токен — з логітів промпту, другий — звичайним кроком: так заміряється, скільки
     // коштує один прохід без draft-моделі.
-    let first = sample(&mut logits, &recent(state), p.sampling, rng);
+    let first = sample(&mut logits, recent(state), p.sampling, rng);
     if p.stop.contains(&first) || state.pos() >= p.max_ctx || p.max_new == 0 {
         return (out, stats);
     }
@@ -107,7 +107,7 @@ pub fn generate(
     logits = model.feed_lora(state, &[first], lora);
     let single = t0.elapsed().as_secs_f64();
     stats.passes += 1;
-    let mut pending = sample(&mut logits, &recent(state), p.sampling, rng);
+    let mut pending = sample(&mut logits, recent(state), p.sampling, rng);
     if p.stop.contains(&pending) || state.pos() >= p.max_ctx || out.len() >= p.max_new {
         return (out, stats);
     }
@@ -116,6 +116,7 @@ pub fn generate(
     // якщо draft-модель не прискорює (рідко вгадує або перевірка дорога), далі без неї.
     let mut misses = 0;
     let (mut spec_time, mut spec_tokens, mut spec_passes) = (0f64, 0usize, 0usize);
+    let mut synchronized = false;
     'gen: while out.len() < p.max_new {
         if p.adaptive && spec_passes >= 3 && (spec_tokens as f64 / spec_time) < 0.95 / single {
             misses = usize::MAX;
@@ -125,7 +126,7 @@ pub fn generate(
             logits = model.feed_lora(state, &[pending], lora);
             stats.passes += 1;
             while out.len() < p.max_new {
-                let t = sample(&mut logits, &recent(state), p.sampling, rng);
+                let t = sample(&mut logits, recent(state), p.sampling, rng);
                 if p.stop.contains(&t) || state.pos() >= p.max_ctx {
                     break;
                 }
@@ -139,36 +140,40 @@ pub fn generate(
         let room = p.max_ctx.saturating_sub(state.pos() + 1);
         let k_now = k.min(p.max_new - out.len()).min(room);
         // Чернетка: draft-модель наздоганяє контекст (спільний префікс береться з її кешу).
-        let mut ctx = state.tokens.clone();
-        ctx.push(pending);
-        let (mut dl, _) = dm.prefill(ds, &ctx, None);
-        let mut prop: Vec<u32> = Vec::with_capacity(k_now);
+        if !synchronized {
+            let shared = common_prefix(&state.tokens, &ds.tokens);
+            ds.truncate(shared);
+            synchronized = true;
+        }
+        dm.advance(ds, &state.tokens[ds.pos()..], None);
+        let mut dl = dm.feed(ds, &[pending]);
+        let mut batch = [0; MAX_K + 1];
+        batch[0] = pending;
+        let mut proposed = 0;
         for i in 0..k_now {
             // Жадібно, але з тим самим штрафом за повтори, що й у великої моделі.
             // (Стан draft-моделі вже містить pending і попередні токени чернетки.)
-            let r: Vec<u32> = recent_upto(ds, ds.pos()).collect();
-            let t = sample(&mut dl, &r, &greedy, rng);
+            let t = sample(&mut dl, recent(ds), &greedy, rng);
             if t >= dvocab || p.stop.contains(&t) {
                 break;
             }
-            prop.push(t);
+            proposed += 1;
+            batch[proposed] = t;
             if i + 1 < k_now {
                 dl = dm.feed(ds, &[t]);
             }
         }
         // Перевірка: pending і чернетка одним проходом великої моделі.
         let base = state.pos();
-        let mut batch = vec![pending];
-        batch.extend_from_slice(&prop);
-        let mut all = model.feed_all(state, &batch, lora);
+        let mut all = model.feed_all(state, &batch[..=proposed], lora);
         stats.passes += 1;
-        stats.proposed += prop.len();
+        stats.proposed += proposed;
         let mut acc = 0;
         let mut next = None;
         for (i, l) in all.iter_mut().enumerate() {
-            let ctx: Vec<u32> = recent_upto(state, base + 1 + i).collect();
-            let t = sample(l, &ctx, p.sampling, rng);
-            if i < prop.len() && t == prop[i] {
+            let ctx = recent_upto(state, base + 1 + i);
+            let t = sample(l, ctx, p.sampling, rng);
+            if i < proposed && t == batch[i + 1] {
                 acc += 1;
                 out.push(t);
                 if out.len() >= p.max_new {
@@ -188,7 +193,8 @@ pub fn generate(
         spec_passes += 1;
         // У кеші лишаються pending і прийняті токени чернетки.
         state.truncate(base + 1 + acc);
-        k = if acc == prop.len() && !prop.is_empty() {
+        ds.truncate(state.pos());
+        k = if acc == proposed && proposed > 0 {
             (k + 1).min(MAX_K)
         } else if acc == 0 {
             k.saturating_sub(1).max(1)
@@ -206,7 +212,7 @@ pub fn generate(
 }
 
 /// Останні 64 токени стану до позиції `n` (контекст штрафу за повтори).
-fn recent_upto(st: &HfState, n: usize) -> impl Iterator<Item = u32> + '_ {
+fn recent_upto(st: &HfState, n: usize) -> &[u32] {
     let n = n.min(st.tokens.len());
-    st.tokens[n.saturating_sub(64)..n].iter().copied()
+    &st.tokens[n.saturating_sub(64)..n]
 }

@@ -297,8 +297,34 @@ fn chat_context_is_capped_by_limit() {
             first = r.stats.state_bytes;
         }
     }
+    let lowered = e.chat_with_context("u", msg, None, Some(80)).unwrap();
+    assert!(lowered.stats.context_tokens <= 80);
+    let capped = e.chat_with_context("u", msg, None, Some(4096)).unwrap();
+    assert!(capped.stats.context_tokens <= 200);
     // Кеш не росте далі за ліміт (із запасом буфера на 256 токенів).
     let r = e.chat("u", msg).unwrap();
     assert!(r.stats.state_bytes <= first.max(1) * 4, "{} vs {first}", r.stats.state_bytes);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn switching_backends_retains_chat_history_and_can_reset_it() {
+    let dir = model_dir("shared-backend-history");
+    let mut e = engine(&dir, Some(dir.clone()));
+    let builtin = Some(kerno::models::BUILTIN);
+    let question = "Say hello";
+    let native_seed = e.chat_with("native", "Hello from the hybrid model", builtin).unwrap();
+    assert!(native_seed.model.is_none());
+    let after_native = e.chat("native", question).unwrap();
+    let fresh_hf = e.chat("fresh-hf", question).unwrap();
+    assert!(after_native.model.is_some());
+    assert!(after_native.stats.context_tokens > fresh_hf.stats.context_tokens);
+
+    let after_hf = e.chat_with("fresh-hf", question, builtin).unwrap();
+    let fresh_native = e.chat_with("fresh-native", question, builtin).unwrap();
+    assert!(after_hf.stats.context_tokens > fresh_native.stats.context_tokens);
+    e.end_session("fresh-hf").unwrap();
+    let reset = e.chat_with("fresh-hf", question, builtin).unwrap();
+    assert_eq!(reset.stats.context_tokens, fresh_native.stats.context_tokens);
+    let _ = std::fs::remove_dir_all(dir);
 }

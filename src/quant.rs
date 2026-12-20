@@ -1233,12 +1233,21 @@ impl Linear {
             return self.forward_batch(xs);
         }
         let acts: Vec<ActQ8> = xs.iter().map(|x| quantize_act_q8(x)).collect();
+        self.forward_prequantized_q8(&acts)
+    }
+
+    /// Ті самі ядра, коли кілька проєкцій мають спільні Q8-активації.
+    pub(crate) fn forward_prequantized_q8(&self, acts: &[ActQ8]) -> Vec<Vec<f32>> {
+        debug_assert!(self.supports_q8());
         let n = self.in_dim;
         let gpr = n / GROUP;
         let avx2 = has_avx2();
         let fma = has_fma();
         // Блоки: 16 рядків ваг × 4 входи, щоб і ваги, і активації лишались у кеші L1.
-        let t_n = xs.len();
+        let t_n = acts.len();
+        if t_n == 0 {
+            return Vec::new();
+        }
         let row_block = |r: usize, ts: std::ops::Range<usize>, out: &mut [f32]| match &self.weights {
             Weights::Int4 { q, scale } => {
                 let (qr, sr) = (&q[r * gpr * 16..(r + 1) * gpr * 16], &scale[r * gpr..(r + 1) * gpr]);

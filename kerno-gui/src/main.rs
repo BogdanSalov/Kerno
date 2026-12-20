@@ -65,6 +65,8 @@ struct Bot {
     fix_focus: bool,
     /// Відповідь агента: кроки й дія, що чекає підтвердження (run_id, опис).
     steps: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    step_logs: Vec<(u64, String)>,
     confirm: Option<(String, String)>,
     #[serde(skip)]
     confirm_busy: bool,
@@ -82,6 +84,8 @@ struct Chat {
     agent: bool,
     /// Тека проєкту коду для агента (шлях на машині сервера); порожньо — без неї.
     workspace: String,
+    #[serde(default)]
+    max_ctx: Option<usize>,
     #[serde(skip)]
     input: String,
     #[serde(skip)]
@@ -102,6 +106,7 @@ impl Default for Chat {
             log: Vec::new(),
             agent: false,
             workspace: String::new(),
+            max_ctx: None,
             input: String::new(),
             busy: false,
             ws_status: None,
@@ -300,9 +305,16 @@ impl App {
     fn refresh_user(&mut self, ctx: &egui::Context) {
         let (c, u) = (self.client.clone(), self.user());
         api::spawn(&self.tx, ctx, move || Event::Facts(c.facts(&u)));
-        let (c, u) = (self.client.clone(), self.user());
-        api::spawn(&self.tx, ctx, move || Event::Adapters(c.adapters(&u)));
+        self.refresh_adapters(ctx);
         self.refresh_tasks(ctx);
+    }
+
+    fn refresh_adapters(&self, ctx: &egui::Context) {
+        let (c, user, model) = (self.client.clone(), self.user(), self.msg_model.clone());
+        api::spawn(&self.tx, ctx, move || {
+            let result = c.adapters(&user, &model);
+            Event::Adapters(user, model, result)
+        });
     }
 
     fn refresh_tasks(&mut self, ctx: &egui::Context) {
@@ -329,6 +341,7 @@ impl App {
         let idx = chat.log.len() - 1;
         chat.busy = true;
         let (id, ws) = (chat.id.clone(), chat.workspace.clone());
+        let max_ctx = chat.max_ctx;
         // Свіжий чат — угору списку.
         let cur = self.current;
         if cur != 0 {
@@ -336,11 +349,12 @@ impl App {
             self.chats.insert(0, c);
             self.current = 0;
         }
-        let (c, key, m) = (self.client.clone(), self.chat_key(&id), self.msg_model.clone());
+        let model = if agent && self.msg_model == "(вбудована)" { "auto" } else { &self.msg_model };
+        let (c, key, m) = (self.client.clone(), self.chat_key(&id), model.to_owned());
         if agent {
-            api::spawn(&self.tx, ctx, move || Event::Agent { chat: id, idx, res: c.agent(&key, &text, &ws, &m) });
+            api::spawn(&self.tx, ctx, move || Event::Agent { chat: id, idx, res: c.agent(&key, &text, &ws, &m, max_ctx) });
         } else {
-            api::spawn(&self.tx, ctx, move || Event::Chat { chat: id, idx, res: c.chat(&key, &text, &m) });
+            api::spawn(&self.tx, ctx, move || Event::Chat { chat: id, idx, res: c.chat(&key, &text, &m, max_ctx) });
         }
     }
 
@@ -386,6 +400,9 @@ impl App {
                             b.error = false;
                             b.diag = api::model_line(&r).into_iter().collect();
                             b.steps = api::agent_steps(&r);
+                            b.step_logs = r["steps"].as_array().into_iter().flatten()
+                                .filter_map(|s| Some((s["n"].as_u64()?, s["full_log"].as_str()?.to_owned())))
+                                .collect();
                             b.turn_id = r["turn_id"].as_str().map(str::to_string);
                             b.confirm = r["pending"].as_object().map(|p| {
                                 (
@@ -448,7 +465,11 @@ impl App {
                 self.refresh_user(ctx);
             }
             Event::Facts(r) => self.facts = r.ok(),
-            Event::Adapters(r) => self.adapters = r.ok(),
+            Event::Adapters(user, model, result) => {
+                if self.user() == user && self.msg_model == model {
+                    self.adapters = result.ok();
+                }
+            }
             Event::Models(r) => self.models = r.ok(),
             Event::ModelSelected { name, res } => {
                 self.model_loading = None;
@@ -808,6 +829,17 @@ impl App {
             } else {
                 "Агент працює лише з готовою моделлю Hugging Face: виберіть її в списку «Модель»"
             });
+            ui.label("Контекст HF");
+            egui::ComboBox::from_id_salt("chat_context")
+                .selected_text(chat.max_ctx.map_or_else(|| "Авто".into(), |n| n.to_string()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chat.max_ctx, None, "Авто");
+                    for size in [2048, 4096, 8192, 16384, 32768, 65536, 131072] {
+                        ui.selectable_value(&mut chat.max_ctx, Some(size), size.to_string());
+                    }
+                })
+                .response
+                .on_hover_text("Ліміт токенів для готових моделей. Сервер враховує межу моделі.");
             if chat.busy {
                 ui.spinner();
             }
@@ -950,8 +982,8 @@ impl App {
                 }
             }
             if rollback {
-                let (c, u) = (self.client.clone(), self.user());
-                api::spawn(&self.tx, &ctx, move || Event::Rollback(c.rollback(&u)));
+                let (c, u, model) = (self.client.clone(), self.user(), self.msg_model.clone());
+                api::spawn(&self.tx, &ctx, move || Event::Rollback(c.rollback(&u, &model)));
             }
             ui.add_space(8.0);
             ui.separator();
@@ -1030,9 +1062,27 @@ impl App {
                                     }
                                 });
                             }
+                            for (step, log) in &b.step_logs {
+                                egui::CollapsingHeader::new(format!("Лог або diff кроку {step}"))
+                                    .id_salt(("agent-log", idx, step))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("agent-log-scroll", idx, step))
+                                            .max_height(240.0)
+                                            .show(ui, |ui| {
+                                                ui.add(egui::Label::new(RichText::new(log).monospace()).selectable(true));
+                                            });
+                                    });
+                            }
                             if let Some((run_id, desc)) = &b.confirm {
                                 egui::Frame::new().stroke(egui::Stroke::new(1.0, Color32::from_rgb(217, 164, 0))).corner_radius(8.0).inner_margin(8).show(ui, |ui| {
-                                    ui.label(format!("⚠ Агент хоче: {desc}. Дозволити?"));
+                                    ui.label("⚠ Підтвердити дію агента?");
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("confirmation", idx))
+                                        .max_height(240.0)
+                                        .show(ui, |ui| {
+                                            ui.add(egui::Label::new(RichText::new(desc).monospace()).selectable(true));
+                                        });
                                     ui.horizontal(|ui| {
                                         if b.confirm_busy {
                                             ui.spinner();
@@ -1121,13 +1171,18 @@ impl App {
         // Enter — надіслати, Shift+Enter — новий рядок.
         let enter = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
         let mut send = false;
+        let hint = if self.cur().agent {
+            "Повідомлення або посилання на GitHub issue в першому рядку…"
+        } else {
+            "Напишіть повідомлення… (Enter — надіслати, Shift+Enter — новий рядок)"
+        };
         self.message_model_picker(ui);
         ui.horizontal(|ui| {
             let btn_w = 110.0;
             let r = ui.add(
                 egui::TextEdit::multiline(&mut self.chats[self.current].input)
                     .id(id)
-                    .hint_text("Напишіть повідомлення… (Enter — надіслати, Shift+Enter — новий рядок)")
+                    .hint_text(hint)
                     .desired_rows(2)
                     .desired_width(ui.available_width() - btn_w - 8.0),
             );
@@ -1158,18 +1213,23 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        if code.is_none() && hf.len() < 2 {
-            return; // вибирати нема з чого
+        if chat.is_none() && code.is_none() && hf.is_empty() {
+            return;
         }
+        let agent = self.chats[self.current].agent;
         let loaded: Vec<&str> = roles["loaded"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         let mark = |n: &str| if loaded.contains(&n) { format!("{n} ●") } else { n.to_string() };
         let label = |v: &str| match v {
             "auto" => "Авто: за змістом запиту".to_string(),
+            "(вбудована)" => "Гібрид Kerno".to_string(),
             "chat" => format!("Розмова: {}", chat.unwrap_or("основна модель")),
             "code" => format!("Код: {}", code.unwrap_or("основна модель")),
             n => n.to_string(),
         };
         let mut choice = self.msg_model.clone();
+        if agent && choice == "(вбудована)" {
+            choice = "auto".into();
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Модель повідомлення:").weak());
             egui::ComboBox::from_id_salt("msg-model")
@@ -1178,6 +1238,9 @@ impl App {
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut choice, "auto".into(), label("auto"))
                         .on_hover_text("Diff, код, «виправ тест» і агент з робочою текою коду — модель для коду, решта — розмовна");
+                    if !agent {
+                        ui.selectable_value(&mut choice, "(вбудована)".into(), "Гібрид Kerno");
+                    }
                     ui.selectable_value(&mut choice, "chat".into(), label("chat"));
                     if code.is_some() {
                         ui.selectable_value(&mut choice, "code".into(), label("code"));
@@ -1192,7 +1255,11 @@ impl App {
                     .on_hover_text("Якщо RAM не вистачає на дві моделі, інша вивантажується і завантажиться знову за потреби (~5–15 с)");
             }
         });
-        self.msg_model = choice;
+        if self.msg_model != choice {
+            self.msg_model = choice;
+            self.adapters = None;
+            self.refresh_adapters(ui.ctx());
+        }
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
