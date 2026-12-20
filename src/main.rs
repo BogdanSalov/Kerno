@@ -20,6 +20,8 @@
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
 //!   GET    /api/models             моделі з теки models_dir (kerno.toml), активна модель, ролі chat/code
 //!   POST   /api/models/select      {"name": "..."} — завантажити іншу модель на льоту
+//!   GET    /api/workspace?user_id= проєкт коду чату (user_id = "user~chat" — окремий чат)
+//!   POST   /api/workspace          {"user_id", "path": "/abs/dir" | null} — задати проєкт коду для чату
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -129,16 +131,20 @@ struct Args {
     /// JSON-конфіг архітектури невченої моделі (див. configs/)
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Увімкнути вихід в інтернет (пошук через SearXNG і завантаження сторінок)
+    /// Увімкнути вихід в інтернет (пошук через SearXNG і завантаження сторінок);
+    /// те саме дає `[web] enabled = true` у kerno.toml
     #[arg(long)]
     web: bool,
-    /// Адреса інстансу SearXNG
-    #[arg(
-        long,
-        default_value = "http://127.0.0.1:8888",
-        env = "KERNO_SEARXNG_URL"
-    )]
-    searxng_url: String,
+    /// Адреса SearXNG (за замовчуванням http://127.0.0.1:8888 або [web] searxng_url)
+    #[arg(long, env = "KERNO_SEARXNG_URL")]
+    searxng_url: Option<String>,
+    /// Як запускати SearXNG разом із сервером: auto (Python venv, а якщо не вийде — Docker),
+    /// venv, docker, off (не запускати, SearXNG піднято окремо)
+    #[arg(long, value_enum, env = "KERNO_SEARXNG")]
+    searxng: Option<kerno::searxng::Mode>,
+    /// Робоча тека автозапуску SearXNG: venv, вихідний код, settings.yml, журнали
+    #[arg(long, default_value = "./data/searxng")]
+    searxng_dir: PathBuf,
     /// Скільки результатів пошуку брати
     #[arg(long, default_value_t = 5)]
     web_results: usize,
@@ -148,9 +154,9 @@ struct Args {
     /// Тайм-аут запитів в інтернет, секунд
     #[arg(long, default_value_t = 10)]
     web_timeout: u64,
-    /// Мова пошуку (uk, en, all)
-    #[arg(long, default_value = "uk")]
-    web_language: String,
+    /// Мова пошуку (uk, en, all); за замовчуванням uk або [web] language
+    #[arg(long)]
+    web_language: Option<String>,
     /// Двигуни SearXNG через кому, наприклад google,wikipedia (порожньо — як в інстансі)
     #[arg(long, default_value = "")]
     web_engines: String,
@@ -244,6 +250,28 @@ struct AppState {
     /// Налаштування LoRA для активної моделі (None — модель не чекпойнт Kerno).
     lora: Arc<Mutex<Option<LoraSettings>>>,
     models: Arc<ModelsState>,
+    workspaces: Arc<WorkspacePolicy>,
+}
+
+/// Хто й де може вибирати workspace для агента з чату.
+struct WorkspacePolicy {
+    roots: Vec<PathBuf>,
+    loopback_only: bool,
+    allow_cmd: Vec<String>,
+    cmd_timeout: std::time::Duration,
+}
+
+impl WorkspacePolicy {
+    /// None або "" — прибрати workspace чату (лишається глобальний --agent-workspace).
+    fn resolve(&self, path: Option<&str>) -> anyhow::Result<Option<kerno::agent::code::CodeConfig>> {
+        match path.map(str::trim).filter(|p| !p.is_empty()) {
+            None => Ok(None),
+            Some(p) => {
+                let dir = kerno::models::check_workspace(p, &self.roots, self.loopback_only)?;
+                Ok(Some(kerno::agent::code::CodeConfig::new(&dir, &self.allow_cmd, self.cmd_timeout)?))
+            }
+        }
+    }
 }
 
 /// Перемикання моделей: усе, щоб зібрати новий рушій з теки models_dir.
@@ -300,6 +328,9 @@ struct ChatReq {
     /// auto (за роутером), chat, code або ім'я моделі з теки моделей.
     #[serde(default)]
     model: Option<String>,
+    /// Проєкт коду для агента в цьому чаті ("" — прибрати; немає поля — не змінювати).
+    #[serde(default)]
+    workspace: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -358,7 +389,7 @@ async fn end_session(
 #[cfg(feature = "train")]
 fn spawn_lora(engine: Shared, l: LoraSettings, user: String) -> String {
     use kerno::train::lora::{train_session_adapter, LoraJob, LoraOutcome};
-    let user = kerno::pipeline::sanitize_user(&user);
+    let user = kerno::pipeline::base_user(&kerno::pipeline::sanitize_user(&user)).to_string();
     tokio::task::spawn_blocking(move || {
         tracing::info!("LoRA {user}: донавчання почалося");
         let mut job = LoraJob::defaults(l.base, user.clone(), l.sessions_dir, l.adapters_dir);
@@ -399,7 +430,7 @@ fn spawn_lora(engine: Shared, l: LoraSettings, user: String) -> String {
 fn spawn_hf_lora(engine: Shared, l: HfLoraSettings, user: String) -> String {
     use kerno::adapters::LoraOutcome;
     use kerno::hf_lora::{train_hf_adapter, HfLoraJob};
-    let user = kerno::pipeline::sanitize_user(&user);
+    let user = kerno::pipeline::base_user(&kerno::pipeline::sanitize_user(&user)).to_string();
     let targets = match engine.try_lock() {
         Ok(e) => e.loaded_hf(),
         Err(_) => match engine.lock() {
@@ -533,16 +564,51 @@ async fn clear_memory(
 }
 
 async fn agent(
-    State(AppState { engine: e, .. }): State<AppState>,
+    State(AppState { engine: e, workspaces, .. }): State<AppState>,
     Json(req): Json<ChatReq>,
 ) -> Result<impl IntoResponse, AppError> {
     if req.message.trim().is_empty() {
         return Err(anyhow::anyhow!("порожнє повідомлення").into());
     }
     let msg: String = req.message.chars().take(4000).collect();
+    let ws = match &req.workspace {
+        Some(p) => Some(workspaces.resolve(Some(p))?),
+        None => None,
+    };
     Ok(Json(
-        blocking(e, move |e| e.agent_with(&req.user_id, &msg, req.model.as_deref())).await?,
+        blocking(e, move |e| {
+            if let Some(ws) = ws {
+                e.set_workspace(&req.user_id, ws);
+            }
+            e.agent_with(&req.user_id, &msg, req.model.as_deref())
+        })
+        .await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceReq {
+    #[serde(default)]
+    user_id: String,
+    path: Option<String>,
+}
+
+async fn get_workspace(State(st): State<AppState>, Query(q): Query<UserReq>) -> Result<impl IntoResponse, AppError> {
+    let ws = blocking(st.engine, move |e| Ok(e.workspace(&q.user_id))).await?;
+    Ok(Json(serde_json::json!({
+        "workspace": ws.map(|p| p.display().to_string()),
+        "roots": st.workspaces.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
+    })))
+}
+
+async fn set_workspace(State(st): State<AppState>, Json(r): Json<WorkspaceReq>) -> Result<impl IntoResponse, AppError> {
+    let code = st.workspaces.resolve(r.path.as_deref())?;
+    let ws = blocking(st.engine, move |e| {
+        e.set_workspace(&r.user_id, code);
+        Ok(e.workspace(&r.user_id))
+    })
+    .await?;
+    Ok(Json(serde_json::json!({ "workspace": ws.map(|p| p.display().to_string()) })))
 }
 
 #[derive(Deserialize)]
@@ -698,18 +764,44 @@ async fn main() -> anyhow::Result<()> {
         ),
         _ => None,
     };
-    let web = args.web.then(|| kerno::web::WebConfig {
-        searxng_url: args.searxng_url.clone(),
+    let settings = if args.settings.is_file() {
+        let s = kerno::models::Settings::load(&args.settings)?;
+        tracing::info!("налаштування: {} (тека моделей: {})", args.settings.display(), s.models_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "не задано".into()));
+        s
+    } else {
+        kerno::models::Settings::default()
+    };
+    let searxng_url = args
+        .searxng_url
+        .clone()
+        .or_else(|| settings.web.searxng_url.clone())
+        .unwrap_or_else(|| kerno::web::WebConfig::default().searxng_url);
+    let web_language = args
+        .web_language
+        .clone()
+        .or_else(|| settings.web.language.clone())
+        .unwrap_or_else(|| kerno::web::WebConfig::default().language);
+    let web = (args.web || settings.web.enabled).then(|| kerno::web::WebConfig {
+        searxng_url: searxng_url.clone(),
         max_results: args.web_results,
         fetch_pages: args.web_pages,
         timeout: std::time::Duration::from_secs(args.web_timeout),
         allow_private: args.web_allow_private,
-        language: args.web_language.clone(),
+        language: web_language.clone(),
         engines: args.web_engines.clone(),
     });
-    if let Some(w) = &web {
+    // SearXNG піднімається у фоні й зупиняється разом із сервером (handle живе до кінця main).
+    let mut searxng = web.as_ref().map(|w| {
         tracing::info!("інтернет увімкнено: SearXNG {}", w.searxng_url);
-    }
+        let defaults = kerno::searxng::Options::default();
+        kerno::searxng::start(kerno::searxng::Options {
+            mode: args.searxng.or(settings.web.searxng).unwrap_or_default(),
+            url: w.searxng_url.clone(),
+            dir: args.searxng_dir.clone(),
+            engines: settings.web.engines.clone().unwrap_or(defaults.engines.clone()),
+            ..defaults
+        })
+    });
     // --checkpoint з теки HF-моделі теж працює: розпізнаємо її за полем architectures.
     let mut checkpoint = args.checkpoint.clone();
     let hf_dir = args.hf_model.clone().or_else(|| {
@@ -721,13 +813,6 @@ async fn main() -> anyhow::Result<()> {
     if hf_dir.is_some() {
         checkpoint = None;
     }
-    let settings = if args.settings.is_file() {
-        let s = kerno::models::Settings::load(&args.settings)?;
-        tracing::info!("налаштування: {} (тека моделей: {})", args.settings.display(), s.models_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "не задано".into()));
-        s
-    } else {
-        kerno::models::Settings::default()
-    };
     let hf_template = kerno::pipeline::HfOptions {
         quant: args.hf_quant.or(settings.hf_quant).unwrap_or_default(),
         dir: PathBuf::new(),
@@ -883,6 +968,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let app = Router::new()
         .route(
             "/",
@@ -903,6 +989,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tasks", get(tasks))
         .route("/api/models", get(list_models))
         .route("/api/models/select", post(select_model))
+        .route("/api/workspace", get(get_workspace).post(set_workspace))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(AppState {
@@ -927,15 +1014,44 @@ async fn main() -> anyhow::Result<()> {
                 active: Mutex::new(active_name),
                 loading: std::sync::atomic::AtomicBool::new(false),
             }),
+            workspaces: Arc::new(WorkspacePolicy {
+                roots: settings.workspace_roots.clone(),
+                loopback_only: addr.ip().is_loopback(),
+                allow_cmd: args.agent_allow_cmd.clone(),
+                cmd_timeout: std::time::Duration::from_secs(args.agent_cmd_timeout.max(1)),
+            }),
         });
 
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("сервер слухає http://{addr}  (чат: відкрийте цю адресу в браузері)");
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
+    if let Some(h) = searxng.as_mut() {
+        tracing::info!("зупиняю SearXNG…");
+        h.stop();
+    }
     Ok(())
+}
+
+/// Ctrl+C або SIGTERM (systemd, kill): сервер завершується акуратно й зупиняє SearXNG.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = term => {},
+    }
 }

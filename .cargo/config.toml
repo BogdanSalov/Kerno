@@ -3,3 +3,9 @@
 # щоб зібрати переносний, видаліть цей файл або задайте RUSTFLAGS="".
 [build]
 rustflags = ["-C", "target-cpu=native"]
+
+[alias]
+# Службові команди (тека xtask/): `cargo xtask help`
+xtask = "run -q -p xtask --"
+# Готовий образ програми в target/dist/ (бінарники, kerno.toml, configs/, порожні models/ і data/, README)
+dist = "xtask dist"

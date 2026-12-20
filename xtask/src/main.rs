@@ -1,0 +1,220 @@
+//! Службові команди проєкту.
+//!
+//!   cargo dist                    готовий образ у target/dist/ (тека + .tar.gz)
+//!   cargo dist --portable         бінарники для будь-якого x86-64 CPU (без target-cpu=native)
+//!   cargo dist --no-gui --train   без kerno-gui, з kerno-train
+//!   cargo dist --out ~/kerno      скопіювати образ у свою теку
+//!
+//! Образ містить release-бінарники kerno, kerno-tools і kerno-gui, kerno.toml (з kerno.toml.example),
+//! configs/, порожні models/ і data/, скрипти запуску та README. Моделі не включаються:
+//! їх кладуть у models/ (кожна модель — окрема підтека).
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command};
+
+const HELP: &str = "\
+cargo xtask <команда>
+
+Команди:
+  dist        зібрати готовий образ програми в target/dist/
+  help        ця довідка
+
+Параметри dist:
+  --out DIR       куди скласти образ (за замовчуванням target/dist/kerno-<версія>-<ос>-<архітектура>)
+  --portable      без оптимізації під цей процесор (працюватиме на будь-якому x86-64)
+  --no-gui        без kerno-gui
+  --train         додати kerno-train (feature train, довше збирається)
+  --no-archive    не пакувати в .tar.gz
+";
+
+struct Opts {
+    out: Option<PathBuf>,
+    portable: bool,
+    gui: bool,
+    train: bool,
+    archive: bool,
+}
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let cmd = args.next().unwrap_or_else(|| "help".into());
+    let rest: Vec<String> = args.collect();
+    let res = match cmd.as_str() {
+        "dist" => parse(&rest).and_then(|o| dist(&o)),
+        "help" | "-h" | "--help" => {
+            print!("{HELP}");
+            Ok(())
+        }
+        other => Err(format!("невідома команда «{other}»\n\n{HELP}")),
+    };
+    if let Err(e) = res {
+        eprintln!("помилка: {e}");
+        exit(1);
+    }
+}
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts { out: None, portable: false, gui: true, train: false, archive: true };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out" => o.out = Some(PathBuf::from(it.next().ok_or("--out потребує шляху")?)),
+            "--portable" => o.portable = true,
+            "--no-gui" => o.gui = false,
+            "--train" => o.train = true,
+            "--no-archive" => o.archive = false,
+            "-h" | "--help" => {
+                print!("{HELP}");
+                exit(0);
+            }
+            other => return Err(format!("невідомий параметр «{other}»\n\n{HELP}")),
+        }
+    }
+    Ok(o)
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("корінь проєкту").to_path_buf()
+}
+
+fn version(root: &Path) -> String {
+    let toml = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    toml.lines()
+        .find_map(|l| l.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
+        .unwrap_or("0.0.0")
+        .to_string()
+}
+
+fn run(cmd: &mut Command) -> Result<(), String> {
+    eprintln!("$ {cmd:?}");
+    let st = cmd.status().map_err(|e| format!("не вдалося запустити {:?}: {e}", cmd.get_program()))?;
+    if !st.success() {
+        return Err(format!("{:?} завершилася з помилкою ({st})", cmd.get_program()));
+    }
+    Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    for e in fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let p = e.path();
+        if p.is_dir() {
+            copy_dir(&p, &to.join(e.file_name()))?;
+        } else {
+            fs::copy(&p, to.join(e.file_name())).map_err(|err| format!("{}: {err}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn dist(o: &Opts) -> Result<(), String> {
+    let root = root();
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let name = format!("kerno-{}-{}-{}", version(&root), env::consts::OS, env::consts::ARCH);
+    let out = o.out.clone().unwrap_or_else(|| root.join("target").join("dist").join(&name));
+
+    // 1. Release-збірка. RUSTFLAGS із середовища переважає rustflags із .cargo/config.toml.
+    let mut build = Command::new(&cargo);
+    build.current_dir(&root).args(["build", "--release", "-p", "kerno", "--bin", "kerno", "--bin", "kerno-tools"]);
+    if o.train {
+        build.args(["--bin", "kerno-train", "--features", "train"]);
+    }
+    if o.gui {
+        build.args(["-p", "kerno-gui", "--bin", "kerno-gui"]);
+    }
+    if o.portable {
+        build.env("RUSTFLAGS", "");
+    }
+    run(&mut build)?;
+
+    // 2. Тека образу. Наявні models/ і data/ користувача не чіпаємо, решту оновлюємо.
+    fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let release = root.join("target").join("release");
+    let mut bins = vec!["kerno", "kerno-tools"];
+    if o.gui {
+        bins.push("kerno-gui");
+    }
+    if o.train {
+        bins.push("kerno-train");
+    }
+    for b in &bins {
+        let file = format!("{b}{}", env::consts::EXE_SUFFIX);
+        let dst = out.join(&file);
+        let _ = fs::remove_file(&dst);
+        fs::copy(release.join(&file), &dst).map_err(|e| format!("{file}: {e}"))?;
+    }
+    let _ = fs::remove_dir_all(out.join("configs"));
+    copy_dir(&root.join("configs"), &out.join("configs"))?;
+    // kerno.toml не перезаписуємо, якщо користувач уже щось у ньому змінив.
+    let settings = out.join("kerno.toml");
+    let example = fs::read_to_string(root.join("kerno.toml.example")).map_err(|e| format!("kerno.toml.example: {e}"))?;
+    if !settings.exists() {
+        write(&settings, &example)?;
+    }
+    write(&out.join("kerno.toml.example"), &example)?;
+    for d in ["models", "data"] {
+        fs::create_dir_all(out.join(d)).map_err(|e| format!("{d}: {e}"))?;
+    }
+    write(&out.join("models").join("README.txt"), MODELS_NOTE)?;
+    let pk = root.join("packaging");
+    for f in ["README.md", "start.sh", "server.sh"] {
+        let dst = out.join(f);
+        fs::copy(pk.join(f), &dst).map_err(|e| format!("packaging/{f}: {e}"))?;
+        if f.ends_with(".sh") {
+            make_executable(&dst)?;
+        }
+    }
+    if !o.gui {
+        let _ = fs::remove_file(out.join("start.sh"));
+    }
+    let _ = fs::copy(root.join("LICENSE"), out.join("LICENSE"));
+
+    // 3. Архів без вмісту models/ і data/ (там можуть бути моделі й дані користувача).
+    if o.archive && o.out.is_none() {
+        let parent = out.parent().expect("батьківська тека");
+        let tgz = parent.join(format!("{name}.tar.gz"));
+        let mut tar = Command::new("tar");
+        tar.current_dir(parent).arg("czf").arg(&tgz).arg(format!("--exclude={name}/data/*"));
+        // Підтеки models/ (самі моделі) не пакуємо, а підказку й порожню теку — так.
+        for e in fs::read_dir(out.join("models")).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                tar.arg(format!("--exclude={name}/models/{}", e.file_name().to_string_lossy()));
+            }
+        }
+        run(tar.arg(&name))?;
+        eprintln!("архів: {}", tgz.display());
+    }
+    eprintln!(
+        "\nГотово: {}\n  1. Покладіть моделі в models/ (кожна — окрема підтека).\n  2. Запуск: ./start.sh (сервер + вікно чату) або ./server.sh (лише сервер, чат у браузері).",
+        out.display()
+    );
+    Ok(())
+}
+
+const MODELS_NOTE: &str = "\
+Сюди кладуть моделі: кожна модель — окрема підтека.
+
+  models/
+    bitnet-b1.58-2B-4T/     (тека з Hugging Face: config.json, *.safetensors, tokenizer.json)
+    my-kerno/               (чекпойнт kerno-train: config.json, model.safetensors)
+
+Модель вибирається у вікні чату (kerno-gui) або в kerno.toml: default_model = \"ім'я-підтеки\".
+";
