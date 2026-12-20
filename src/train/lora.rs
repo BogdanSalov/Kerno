@@ -67,6 +67,7 @@ impl LoraJob {
                 rank: 8,
                 alpha: 16.0,
                 targets: vec!["attn".into(), "cross".into(), "ssm".into()],
+                layers: 0,
             },
             steps: 100,
             lr: 1e-3,
@@ -82,14 +83,7 @@ impl LoraJob {
     }
 }
 
-#[derive(Debug)]
-pub enum LoraOutcome {
-    /// Замало якісних прикладів — навчання не запускалось.
-    Skipped {
-        reason: String,
-    },
-    Trained(AdapterMeta),
-}
+pub use crate::adapters::LoraOutcome;
 
 fn eval_loss(model: &HybridLm, batches: &[Batch]) -> Result<f32> {
     let mut total = 0f32;

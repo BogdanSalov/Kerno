@@ -156,3 +156,132 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------- ролі моделей
+
+/// Яка модель відповідає: розмовна чи для коду (див. `[models]` у kerno.toml).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Chat,
+    Code,
+}
+
+/// Фрази, після яких запит майже напевно про код.
+const CODE_PHRASES: &[&str] = &[
+    "```",
+    "diff --git",
+    "+++ b/",
+    "--- a/",
+    "traceback (most recent call last)",
+    "error[e",
+    "panicked at",
+    "stack trace",
+    "виправ тест",
+    "виправити тест",
+    "тест падає",
+    "тести падають",
+    "не компілюється",
+    "не збирається",
+    "помилка компіляції",
+    "напиши функцію",
+    "напиши скрипт",
+    "напиши програму",
+    "pull request",
+    "code review",
+    "рев'ю коду",
+    "ревʼю коду",
+    "unit test",
+    "юніт-тест",
+];
+
+/// Слова (за початком), які вказують на код. Кожне дає 1 бал, потрібно 2.
+const CODE_WORDS: &[&str] = &[
+    "код", "програм", "функці", "метод", "клас", "змінн", "компіл", "рефактор", "баг", "дебаг",
+    "тест", "скрипт", "бібліотек", "репозитор", "коміт", "cargo", "rustc", "rust", "python",
+    "javascript", "typescript", "java", "golang", "sql", "regex", "json", "yaml", "api",
+    "git", "npm", "pip", "docker", "compile", "function", "refactor", "bug", "test", "script",
+    "struct", "enum", "trait", "impl", "async", "lambda", "кодування",
+];
+
+/// Розширення файлів, після яких запит — про код.
+const CODE_EXT: &[&str] = &[
+    ".rs", ".py", ".js", ".ts", ".tsx", ".go", ".java", ".kt", ".c", ".cpp", ".h", ".cs", ".rb",
+    ".php", ".sh", ".toml", ".yaml", ".yml", ".sql", ".swift",
+];
+
+/// Чи запит про код: diff, блок коду, трасування помилки, «виправ тест», назви файлів,
+/// або щонайменше два «кодові» слова. `agent_workspace` — агент працює з проєктом коду.
+pub fn route_role(text: &str, agent: bool, agent_workspace: bool) -> Role {
+    if agent && agent_workspace {
+        return Role::Code;
+    }
+    let t = text.to_lowercase();
+    if CODE_PHRASES.iter().any(|p| t.contains(p)) {
+        return Role::Code;
+    }
+    let mut score = 0;
+    for w in t.split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '_' || c == '\'' || c == 'ʼ')) {
+        let w = w.trim_matches('.');
+        if w.is_empty() {
+            continue;
+        }
+        if w.starts_with("кодекс") {
+            continue;
+        }
+        if CODE_EXT.iter().any(|e| w.len() > e.len() && w.ends_with(e)) {
+            return Role::Code;
+        }
+        if w.contains("::") || (w.contains('_') && w.len() > 3 && w.is_ascii()) {
+            score += 1;
+        }
+        if CODE_WORDS.iter().any(|k| w.starts_with(k)) {
+            score += 1;
+        }
+    }
+    // Рядки, схожі на код: fn/def/class/let/#include на початку.
+    for line in text.lines() {
+        let l = line.trim_start();
+        if ["fn ", "def ", "class ", "let ", "const ", "#include", "import ", "pub fn", "impl "]
+            .iter()
+            .any(|p| l.starts_with(p))
+            && (l.contains('(') || l.contains('{') || l.contains(':') || l.contains('='))
+        {
+            return Role::Code;
+        }
+    }
+    if score >= 2 {
+        Role::Code
+    } else {
+        Role::Chat
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn routes_code_and_chat() {
+        for t in [
+            "Виправ тест у src/router.rs",
+            "чому падає cargo test з помилкою компіляції?",
+            "```rust\nfn main() {}\n```",
+            "diff --git a/x b/x",
+            "напиши функцію на python, яка сортує список",
+            "fn add(a: i32) -> i32 { a }",
+        ] {
+            assert_eq!(route_role(t, false, false), Role::Code, "{t}");
+        }
+        for t in [
+            "Привіт! Як справи?",
+            "Розкажи про історію Києва",
+            "Що таке Цивільний кодекс України?",
+            "Порадь книжку на вихідні",
+        ] {
+            assert_eq!(route_role(t, false, false), Role::Chat, "{t}");
+        }
+        assert_eq!(route_role("Привіт", true, true), Role::Code);
+        assert_eq!(route_role("Нагадай купити хліб", true, false), Role::Chat);
+    }
+}

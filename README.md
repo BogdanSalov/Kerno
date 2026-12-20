@@ -109,7 +109,9 @@ curl -s localhost:8080/api/chat -H 'content-type: application/json' \
 | `src/router.rs` | Роутер складності: складні запити вмикають режим міркування й вимикають early exit |
 | `src/quant.rs` | Точність ваг: f64, f32, bf16, f16 (крейт `half`), int8 по рядках, int4 по групах із 32 з підбором порогу відсікання, тернарні {-1,0,+1} по 2 біти; SIMD-дружні ядра + `rayon` |
 | `src/buf.rs`, `src/checkpoint.rs` | Ваги через mmap (`memmap2` + `bytemuck`) із safetensors, збереження квантизованих чекпойнтів |
-| `src/hf.rs` | Transformer-ядро для готових моделей з Hugging Face: BitNet b1.58, Falcon3-1.58bit, Llama; шаблон чату, семплінг |
+| `src/hf.rs` | Transformer-ядро для готових моделей з Hugging Face: BitNet b1.58, Falcon3-1.58bit, Llama, Mistral, Qwen2/3, Gemma 2/3 (MamayLM); квантизація int4/int8 під час завантаження; шаблон чату, семплінг |
+| `src/hf_lora.rs` | LoRA для готових моделей: адаптери на q/v, ручний зворотний прохід, навчання з фільтром якості й відкатом |
+| `src/pool.rs` | ролі моделей (розмова/код), довантаження й вивантаження за вільною пам'яттю |
 | `src/web.rs` | Пошук через SearXNG (`reqwest`), завантаження сторінок, HTML → текст (`scraper`), захист від SSRF |
 | `src/sessions.rs`, `src/adapters.rs` | Журнали сесій, фільтр якості, версії LoRA-адаптерів і відкат |
 | `src/train/` | Навчання на `candle`: BPE, претрейн, дистиляція, SFT, LoRA, тернарний STE |
@@ -183,7 +185,7 @@ cargo run --release -- --config configs/base.json           # архітекту
 а градієнти проходять крізь квантизацію через straight-through estimator (STE). Тест `tests/parity.rs`
 перевіряє, що candle і сервер дають однакові логіти й для цього режиму.
 
-## Готові моделі з Hugging Face (BitNet b1.58, Falcon3-1.58bit, Llama)
+## Готові моделі з Hugging Face (BitNet, Falcon3, Llama, Qwen, Gemma, MamayLM)
 
 Поруч із гібридом є Transformer-ядро (`src/hf.rs`), яке запускає готові навчені моделі:
 
@@ -191,7 +193,63 @@ cargo run --release -- --config configs/base.json           # архітекту
 |---|---|---|
 | `microsoft/bitnet-b1.58-2B-4T` | `BitNetForCausalLM` | тернарні ваги, ReLU², sub-norm перед `o_proj` і `down_proj` |
 | `tiiuae/Falcon3-1B/3B/7B/10B-Instruct-1.58bit` | `LlamaForCausalLM` + `quant_method: bitnet` | тернарні ваги, SiLU |
-| будь-яка Llama-подібна модель у bf16/f16/f32 | `LlamaForCausalLM` | без квантизації (звичайний RoPE, без rope_scaling) |
+| Llama 3.x, Mistral у bf16/f16/f32 | `LlamaForCausalLM`, `MistralForCausalLM` | RoPE llama3/linear, ковзне вікно |
+| `Qwen/Qwen2.5-*-Instruct`, `Qwen/Qwen2.5-Coder-*-Instruct` | `Qwen2ForCausalLM` | зміщення в q/k/v; добре розуміє українську, Coder — для коду |
+| `Qwen/Qwen3-*` | `Qwen3ForCausalLM` | RMSNorm голів q і k (qk-norm) |
+| `INSAIT-Institute/MamayLM-Gemma-2-9B-IT-v0.1`, `google/gemma-2-*-it` | `Gemma2ForCausalLM` | норми (1 + w), «сендвіч»-норми, softcap, ковзне вікно через шар |
+| `INSAIT-Institute/MamayLM-Gemma-3-4B-IT-v1.0` / `-12B-IT-v1.0`, `google/gemma-3-*-it` | `Gemma3ForConditionalGeneration`, `Gemma3ForCausalLM` | лише текстова частина; qk-norm, окремий RoPE для локальних шарів |
+
+Для української найкраще підходить **MamayLM** (Gemma, донавчена на українській). На 6 ядрах CPU
+реалістичний вибір — MamayLM-Gemma-3-4B (int4 ~2.5 ГБ) або MamayLM-Gemma-2-9B (int4 ~5.5 ГБ, повільніше).
+Для коду — Qwen2.5-Coder-7B-Instruct (int4 ~4.3 ГБ). BitNet-2B і Falcon3 навчені майже лише
+англійською, тож українською відповідають слабко.
+
+```bash
+hf download INSAIT-Institute/MamayLM-Gemma-3-4B-IT-v1.0 --local-dir models/mamaylm-4b   # ~8.6 ГБ bf16
+hf download Qwen/Qwen2.5-Coder-7B-Instruct --local-dir models/qwen2.5-coder-7b          # ~15 ГБ bf16
+```
+
+### Квантизація під час завантаження
+
+Готові моделі зазвичай лежать у bf16 (2 байти на вагу). Kerno квантизує їх при завантаженні рядок за
+рядком прямо з mmap, без f32-копії в пам'яті (`--hf-quant` або `hf_quant` у kerno.toml):
+
+| `--hf-quant` | Що робить | 4B | 7B | 9B |
+|---|---|---|---|---|
+| `auto` (за замовчуванням) | int4 від 3B параметрів, int8 від 1B, менші як у файлі; тернарні не змінюються | int4 | int4 | int4 |
+| `int4` | групи по 32 ваги з масштабом (як Q4_0), ~0.56 байта на вагу | ~2.5 ГБ | ~4.3 ГБ | ~5.5 ГБ |
+| `int8` | масштаб на рядок, ~1 байт на вагу, майже без втрати якості | ~4.5 ГБ | ~7.7 ГБ | ~9.5 ГБ |
+| `none` | як у файлі (bf16 з mmap) | ~8.6 ГБ | ~15 ГБ | ~18 ГБ |
+
+Активації перед множенням квантизуються до int8 блоками по 32, а AVX2-ядро множить int4/int8 ваги на них
+цілочисельно (32 множення за інструкцію). Якщо `lm_head` спільний з ембедінгами (Gemma, Qwen малих розмірів),
+рядки ембедінгів розпаковуються з квантизованої матриці, тож bf16-файл після завантаження в пам'яті не тримається.
+Заміряти швидкість на своєму CPU: `cargo run --release --example quant_bench` (на 4 ядрах Xeon у хмарі: int8 і
+int4 ~0.5 мс на матрицю 4096×4096, тобто орієнтовно 4–5 токенів/с для 7B).
+
+### Ролі моделей: розмова і код
+
+```toml
+# kerno.toml
+models_dir = "models"
+[models]
+chat = "mamaylm-4b"          # розмова українською
+code = "qwen2.5-coder-7b"    # агент для коду
+keep_loaded = "auto"         # auto | all | one
+```
+
+Роутер (`src/router.rs`, `route_role`) сам визначає тип запиту: diff, блоки коду, трасування помилок,
+«виправ тест», назви файлів (`.rs`, `.py`, …) або кілька «кодових» слів ідуть у модель для коду, а
+завдання агента з `--agent-workspace` — завжди в неї. Решта йде в розмовну. Історія діалогу спільна:
+якщо наступне повідомлення пішло в іншу модель, вона бачить попередні репліки. У kerno-gui над полем
+вводу є список «Модель повідомлення»: «Авто», «Розмова», «Код» або будь-яка готова модель з теки;
+через API — поле `"model"` у `/api/chat` і `/api/agent` (`auto`, `chat`, `code` або ім'я).
+
+Пам'ять: дві моделі по 7–9B в int4 займають разом ~10 ГБ. З `keep_loaded = "auto"` друга модель
+завантажується при першому запиті до неї і лишається в пам'яті, якщо вільної RAM (MemAvailable)
+вистачає; інакше найдавніше вживана модель вивантажується, а повернення до неї займає ~5–15 с.
+`all` — ніколи не вивантажувати, `one` — завжди лише одна модель. Модель для коду можна задати й
+прапорцем `--code-model <ім'я або тека>`.
 
 ```bash
 pip install -U huggingface_hub
@@ -202,7 +260,8 @@ cargo run --release -- --hf-model models/bitnet-2b --system "Ти корисни
 Сервер, чат, пам'ять, SearXNG і журнал оцінок працюють так само. Факти з пам'яті та знайдені в
 інтернеті уривки додаються текстом до запиту (у Transformer немає cross-attention на memory tokens).
 K/V попередніх реплік беруться з кешу, тож модель перераховує лише нове повідомлення.
-LoRA-донавчання, speculative decoding і early exit у цьому режимі вимкнені: вони є лише в гібриді.
+Speculative decoding і early exit у цьому режимі вимкнені: вони є лише в гібриді. LoRA для готових
+моделей є — див. «Онлайн-донавчання LoRA» нижче.
 
 Як і в `transformers`, ваги шарів тернарні {-1, 0, +1} з одним масштабом на тензор, а активації перед
 кожним лінійним шаром квантизуються до int8 на токен. Тому множення цілочисельне: AVX2-ядро
@@ -217,6 +276,9 @@ LoRA-донавчання, speculative decoding і early exit у цьому ре
 | `--temperature`, `--top-p`, `--top-k` | 0.6, 0.9, 40 | семплінг (`--temperature 0` — жадібно) |
 | `--repetition-penalty` | 1.1 | штраф за повтори останніх 64 токенів |
 | `--hf-max-new` | 512 | максимум токенів у відповіді |
+| `--hf-quant auto\|none\|int8\|int4` | auto | квантизація дійсних ваг під час завантаження |
+| `--code-model NAME` | `[models] code` | модель для коду (ім'я з models_dir або тека) |
+| `--keep-loaded auto\|all\|one` | auto | скільки моделей тримати в пам'яті |
 | `--hf-scale auto\|multiply\|divide` | auto | як читати `weight_scale` (у `transformers` BitLinear ділить на нього, AutoBitLinear множить) |
 
 Шаблон чату береться з `tokenizer_config.json` і рендериться `minijinja`, як `apply_chat_template`.
@@ -226,10 +288,14 @@ LoRA-донавчання, speculative decoding і early exit у цьому ре
 генерація 11–12 токенів/с (80–90 мс/токен), prefill 40–50 токенів/с. Генерація впирається в пропускну
 здатність пам'яті: 0.5 ГБ ваг на кожен токен. На десктопі з DDR5 вона буде вищою.
 
-Правильність перевіряє `tests/hf.rs`: крихітні чекпойнти у форматі HF (BitNet, Llama + bitnet як у
-Falcon3, звичайна Llama) порівнюються з еталоном на numpy, написаним рядок у рядок за кодом
-`transformers` (`scripts/make_hf_fixture.py`). Розбіжність логітів ~1e-6. На справжніх вагах з
-Hugging Face я модель не запускав: із середовища розробки huggingface.co недоступний.
+Правильність перевіряють два набори тестів. `tests/hf.rs`: крихітні чекпойнти у форматі HF (BitNet,
+Llama + bitnet як у Falcon3, звичайна Llama) порівнюються з еталоном на numpy, написаним рядок у рядок за
+кодом `transformers` (`scripts/make_hf_fixture.py`). `tests/hf_families.rs`: крихітні моделі з випадковими
+вагами, створені самим `transformers` 5.x (`scripts/make_hf_fixtures_tf.py`) — Qwen2, Qwen3, Gemma,
+Gemma 2 (softcap, ковзне вікно), Gemma 3, Gemma 3 з картинками (ваги `language_model.*`), Mistral і
+Llama 3. Розбіжність логітів з `transformers` < 1e-6. На справжніх вагах з Hugging Face моделі не
+запускались: із середовища розробки huggingface.co недоступний, тож якість MamayLM і Qwen у Kerno
+ще треба перевірити на реальному завантаженні.
 
 ## Агент: інструменти, задачі, нагадування
 
@@ -479,3 +545,35 @@ $T lora-rollback --user bogdan --to 0     # до базової моделі
 
 Під час інференсу активний адаптер вливається в копію f32-ваг користувача, після чого модель
 квантизується як звичайно, тож швидкість відповіді не падає.
+
+### LoRA для готових моделей (MamayLM, Qwen, Gemma, BitNet, Falcon3)
+
+Для готових моделей LoRA працює без candle і без `--features train` (`src/hf_lora.rs`). Основні ваги
+(тернарні, int4, int8 чи bf16) заморожені, поруч із `q_proj` і `v_proj` додаються маленькі матриці
+A·B у f32, і вчаться лише вони (як у QLoRA/BitNet-LoRA). Зворотний прохід написано вручну для всіх
+підтримуваних архітектур, а `tests/hf_families.rs` звіряє градієнти зі скінченними різницями.
+
+Щоб це було посильно для CPU, адаптери ставляться лише в останні N шарів (`--lora-layers`, за
+замовчуванням 8): нижні шари рахуються вперед без збереження активацій, а назад прохід іде лише крізь
+верхні. Фільтр якості (👍/👎, виправлення), контрольний набір, прийняття/відхилення версій і відкат —
+ті самі, що й у гібрида. Кожна модель має свої адаптери (`data/adapters/<модель>/<user>/`) і вчиться
+лише на репліках, на які відповідала вона. Адаптер не вливається у квантизовані ваги, а додається під
+час інференсу (rank 8 — копійки часу).
+
+```bash
+# сервер донавчає адаптери завантажених моделей у фоні після «Завершити сесію»
+cargo run --release -- --online-lora --lora-control control.jsonl --lora-steps 40 --lora-layers 8
+
+# або вночі через cron, без сервера (нова сесія в чаті підхопить новий адаптер)
+K="cargo run --release --bin kerno-tools --"
+$K hf-lora --model models/mamaylm-4b --user bogdan --control control.jsonl --steps 40
+$K hf-lora-list --model mamaylm-4b --user bogdan
+$K hf-lora-rollback --model mamaylm-4b --user bogdan --to 0   # до базової моделі
+```
+
+Швидкість: один крок — це прохід уперед по всій моделі плюс прохід назад крізь останні N шарів і
+`lm_head`. Заміряно на 4 ядрах Xeon (AVX2) на моделі формату Gemma 3 4B з 4 шарами й випадковими вагами
+(`cargo run --release --example lora_bench -- <тека> 384 4`): прохід уперед ~0.6 с на шар для 384 токенів
+в int4, крок навчання з адаптерами в 4 шарах ~8 с. Екстраполяція на повну Gemma 3 4B (34 шари, LoRA в
+останніх 8): ~30–40 с на крок, тож 40 кроків — близько пів години; для 7–9B у 2–3 рази довше. Тому це
+радше «нічне» фонове завдання. На справжній MamayLM це ще не заміряно.

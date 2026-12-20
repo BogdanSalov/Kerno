@@ -6,19 +6,19 @@
 //!   GET    /                       веб-чат
 //!   GET    /health                 перевірка
 //!   GET    /api/info               параметри моделі, пам'ять, порівняння стану з Transformer
-//!   POST   /api/chat               {"user_id": "...", "message": "..."}
+//!   POST   /api/chat               {"user_id": "...", "message": "...", "model": "auto|chat|code|<ім'я>"}
 //!   POST   /api/session/end        {"user_id": "..."}  → консолідація пам'яті («сон»)
 //!   GET    /api/memory?user_id=... факти з довготривалої пам'яті
 //!   DELETE /api/memory?user_id=... стерти пам'ять і журнал користувача
 //!   POST   /api/feedback           {"user_id","turn_id","rating": 1|-1, "correction": "..."}
-//!   GET    /api/adapters?user_id=  версії LoRA-адаптерів користувача
-//!   POST   /api/adapters/rollback  {"user_id", "version": N | 0 (база) | null (попередня)}
+//!   GET    /api/adapters?user_id=&model=  версії LoRA-адаптерів користувача (для моделі)
+//!   POST   /api/adapters/rollback  {"user_id", "version": N | 0 (база) | null (попередня), "model"}
 //!   POST   /api/adapters/train     {"user_id"} — донавчити адаптер зараз (збірка з --features train)
 //!   POST   /api/agent              {"user_id", "message"} → кроки агента й відповідь (потрібна --hf-model)
 //!   POST   /api/agent/confirm      {"user_id", "run_id", "approve": true|false} — рішення щодо небезпечної дії
 //!   POST   /api/agent/tool         {"user_id", "tool", "args": {...}} — викликати інструмент напряму
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
-//!   GET    /api/models             моделі з теки models_dir (kerno.toml) і активна модель
+//!   GET    /api/models             моделі з теки models_dir (kerno.toml), активна модель, ролі chat/code
 //!   POST   /api/models/select      {"name": "..."} — завантажити іншу модель на льоту
 
 use std::net::SocketAddr;
@@ -75,9 +75,16 @@ struct Args {
     /// Тека LoRA-адаптерів користувачів
     #[arg(long, default_value = "./data/adapters")]
     adapters_dir: PathBuf,
-    /// Донавчати LoRA-адаптер у фоні після кожного «Завершити сесію» (потрібні --checkpoint і збірка з --features train)
+    /// Донавчати LoRA-адаптер у фоні після кожного «Завершити сесію» (готові моделі — завжди;
+    /// чекпойнт Kerno — у збірці з --features train)
     #[arg(long)]
     online_lora: bool,
+    /// HF-моделі: адаптери лише в останніх N шарах (0 — в усіх; більше — якісніше, але повільніше)
+    #[arg(long, default_value_t = 8)]
+    lora_layers: usize,
+    /// HF-моделі: швидкість навчання LoRA
+    #[arg(long, default_value_t = 2e-4)]
+    lora_lr: f32,
     /// Контрольний набір діалогів (JSONL) для захисту від забування під час донавчання LoRA
     #[arg(long)]
     lora_control: Option<PathBuf>,
@@ -154,6 +161,17 @@ struct Args {
     /// BitNet b1.58 (microsoft/bitnet-b1.58-2B-4T), Falcon3-*-1.58bit або звичайна Llama-подібна
     #[arg(long, env = "KERNO_HF_MODEL")]
     hf_model: Option<PathBuf>,
+    /// Квантизація дійсних ваг готових моделей під час завантаження: auto (int4 від 3B, int8 від 1B),
+    /// none, int8, int4. За замовчуванням — hf_quant з kerno.toml або auto
+    #[arg(long, value_enum, env = "KERNO_HF_QUANT")]
+    hf_quant: Option<kerno::hf::HfQuant>,
+    /// Скільки готових моделей тримати в пам'яті: auto (за вільною RAM), all, one.
+    /// За замовчуванням — [models] keep_loaded з kerno.toml
+    #[arg(long, value_enum)]
+    keep_loaded: Option<kerno::pool::KeepLoaded>,
+    /// Модель для коду (ім'я з models_dir або тека HF), замість [models] code з kerno.toml
+    #[arg(long)]
+    code_model: Option<String>,
     /// Як трактувати weight_scale упакованих тернарних ваг (auto — за config.json з перевіркою)
     #[arg(long, value_enum, default_value = "auto")]
     hf_scale: kerno::hf::ScaleMode,
@@ -206,8 +224,22 @@ struct Args {
     seed: u64,
 }
 
+/// Налаштування донавчання LoRA готових моделей.
+#[derive(Clone)]
+struct HfLoraSettings {
+    sessions_dir: PathBuf,
+    control: Option<PathBuf>,
+    rank: usize,
+    layers: usize,
+    steps: usize,
+    lr: f32,
+    include_unrated: bool,
+    on_session_end: bool,
+}
+
 #[derive(Clone)]
 struct AppState {
+    hf_lora: HfLoraSettings,
     engine: Arc<Mutex<Engine>>,
     /// Налаштування LoRA для активної моделі (None — модель не чекпойнт Kerno).
     lora: Arc<Mutex<Option<LoraSettings>>>,
@@ -265,12 +297,17 @@ struct ChatReq {
     #[serde(default)]
     user_id: String,
     message: String,
+    /// auto (за роутером), chat, code або ім'я моделі з теки моделей.
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct UserReq {
     #[serde(default)]
     user_id: String,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 /// Запуск важкої CPU-роботи поза async-потоками tokio.
@@ -296,7 +333,7 @@ async fn chat(
         return Err(anyhow::anyhow!("порожнє повідомлення").into());
     }
     let msg: String = req.message.chars().take(4000).collect();
-    let reply = blocking(e, move |e| e.chat(&req.user_id, &msg)).await?;
+    let reply = blocking(e, move |e| e.chat_with(&req.user_id, &msg, req.model.as_deref())).await?;
     Ok(Json(reply))
 }
 
@@ -309,6 +346,7 @@ async fn end_session(
     let current = st.lora.lock().ok().and_then(|l| l.clone());
     let lora = match &current {
         Some(l) if l.on_session_end => spawn_lora(st.engine.clone(), l.clone(), user),
+        None if st.hf_lora.on_session_end => spawn_hf_lora(st.engine.clone(), st.hf_lora.clone(), user),
         _ => "вимкнено".to_string(),
     };
     Ok(Json(
@@ -356,6 +394,59 @@ fn spawn_lora(engine: Shared, l: LoraSettings, user: String) -> String {
     "запущено у фоні".to_string()
 }
 
+/// Донавчання LoRA готових моделей (без candle): для кожної завантаженої HF-моделі окремий адаптер
+/// на репліках, на які відповідала саме вона. Ваги моделі спільні з чатом (Arc), чат не блокується.
+fn spawn_hf_lora(engine: Shared, l: HfLoraSettings, user: String) -> String {
+    use kerno::adapters::LoraOutcome;
+    use kerno::hf_lora::{train_hf_adapter, HfLoraJob};
+    let user = kerno::pipeline::sanitize_user(&user);
+    let targets = match engine.try_lock() {
+        Ok(e) => e.loaded_hf(),
+        Err(_) => match engine.lock() {
+            Ok(e) => e.loaded_hf(),
+            Err(_) => return "помилка: рушій недоступний".into(),
+        },
+    };
+    if targets.is_empty() {
+        return "недоступно: немає готової моделі (HF) і не задано --checkpoint".into();
+    }
+    let names: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        let mut changed = false;
+        for (name, bundle, adapters_dir) in targets {
+            tracing::info!("LoRA {user} / {name}: донавчання почалося");
+            let mut job = HfLoraJob::defaults(user.clone(), name.clone(), l.sessions_dir.clone(), adapters_dir);
+            job.control = l.control.clone();
+            job.system = bundle.opts.system.clone();
+            job.lora.rank = l.rank;
+            job.lora.alpha = 2.0 * l.rank as f64;
+            job.lora.layers = l.layers;
+            job.steps = l.steps;
+            job.lr = l.lr;
+            job.include_unrated = l.include_unrated;
+            match train_hf_adapter(&bundle.model, &bundle.tok, &job) {
+                Ok(LoraOutcome::Trained(m)) => {
+                    tracing::info!(
+                        "LoRA {user} / {name} v{}: {} — {}",
+                        m.version,
+                        if m.accepted { "прийнято" } else { "відхилено" },
+                        m.reason
+                    );
+                    changed |= m.accepted;
+                }
+                Ok(LoraOutcome::Skipped { reason }) => tracing::info!("LoRA {user} / {name}: пропущено — {reason}"),
+                Err(err) => tracing::warn!("LoRA {user} / {name}: помилка — {err:#}"),
+            }
+        }
+        if changed {
+            if let Ok(mut e) = engine.lock() {
+                e.reload_user_models(&user);
+            }
+        }
+    });
+    format!("запущено у фоні ({})", names.join(", "))
+}
+
 #[cfg(not(feature = "train"))]
 fn spawn_lora(_engine: Shared, _l: LoraSettings, _user: String) -> String {
     "недоступно: сервер зібрано без --features train".to_string()
@@ -390,7 +481,7 @@ async fn adapters(
     Query(q): Query<UserReq>,
 ) -> Result<impl IntoResponse, AppError> {
     Ok(Json(
-        blocking(st.engine, move |e| Ok(e.adapters_info(&q.user_id))).await?,
+        blocking(st.engine, move |e| Ok(e.adapters_info_for(&q.user_id, q.model.as_deref()))).await?,
     ))
 }
 
@@ -399,6 +490,8 @@ struct RollbackReq {
     #[serde(default)]
     user_id: String,
     version: Option<u32>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn rollback(
@@ -406,7 +499,7 @@ async fn rollback(
     Json(r): Json<RollbackReq>,
 ) -> Result<impl IntoResponse, AppError> {
     let active = blocking(st.engine, move |e| {
-        e.rollback_adapter(&r.user_id, r.version)
+        e.rollback_adapter_for(&r.user_id, r.version, r.model.as_deref())
     })
     .await?;
     Ok(Json(serde_json::json!({ "active": active })))
@@ -419,7 +512,7 @@ async fn train_now(
     let current = st.lora.lock().ok().and_then(|l| l.clone());
     let msg = match &current {
         Some(l) => spawn_lora(st.engine.clone(), l.clone(), r.user_id),
-        None => "недоступно: запустіть сервер з --checkpoint (навченою моделлю)".to_string(),
+        None => spawn_hf_lora(st.engine.clone(), st.hf_lora.clone(), r.user_id),
     };
     Ok(Json(serde_json::json!({ "lora": msg })))
 }
@@ -448,7 +541,7 @@ async fn agent(
     }
     let msg: String = req.message.chars().take(4000).collect();
     Ok(Json(
-        blocking(e, move |e| e.agent(&req.user_id, &msg)).await?,
+        blocking(e, move |e| e.agent_with(&req.user_id, &msg, req.model.as_deref())).await?,
     ))
 }
 
@@ -506,7 +599,13 @@ async fn list_models(State(st): State<AppState>) -> Result<impl IntoResponse, Ap
     let m = st.models.clone();
     let list = tokio::task::spawn_blocking(move || kerno::models::scan(m.dir.as_deref())).await?;
     let active = st.models.active.lock().map(|a| a.clone()).unwrap_or_default();
+    // Рушій може бути зайнятий генерацією — тоді ролі беремо з налаштувань без «що в пам'яті».
+    let roles = match st.engine.try_lock() {
+        Ok(e) => serde_json::to_value(e.roles_info()).unwrap_or_default(),
+        Err(_) => serde_json::json!({ "chat": active, "code": st.models.base.roles.code.as_ref().map(|c| c.0.clone()) }),
+    };
     Ok(Json(serde_json::json!({
+        "roles": roles,
         "models_dir": st.models.dir.as_ref().map(|d| d.display().to_string()),
         "active": active,
         "loading": st.models.loading.load(std::sync::atomic::Ordering::SeqCst),
@@ -532,6 +631,16 @@ async fn select_model(State(st): State<AppState>, Json(r): Json<SelectReq>) -> R
         return Err(anyhow::anyhow!("інша модель ще завантажується, зачекайте").into());
     }
     let cfg = kerno::models::engine_config(&ms.base, &ms.hf_template, &entry, &ms.adapters_root);
+    // Нова модель вантажиться поруч зі старою; якщо обидві не вмістяться в RAM, стару вивантажуємо спершу.
+    if let (Some(dir), Some(avail)) = (&entry.dir, kerno::pool::mem_available()) {
+        let need = kerno::hf::HfConfig::estimate_dir(dir, ms.hf_template.quant).unwrap_or(entry.size_bytes);
+        if avail < need + (1 << 30) {
+            if let Ok(mut e) = st.engine.lock() {
+                tracing::info!("пам'яті замало для двох моделей одночасно: вивантажую поточну");
+                e.unload_hf();
+            }
+        }
+    }
     tracing::info!("завантаження моделі {} ({:?})…", entry.name, entry.kind);
     let t = std::time::Instant::now();
     let built = tokio::task::spawn_blocking(move || Engine::new(cfg)).await;
@@ -612,7 +721,15 @@ async fn main() -> anyhow::Result<()> {
     if hf_dir.is_some() {
         checkpoint = None;
     }
+    let settings = if args.settings.is_file() {
+        let s = kerno::models::Settings::load(&args.settings)?;
+        tracing::info!("налаштування: {} (тека моделей: {})", args.settings.display(), s.models_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "не задано".into()));
+        s
+    } else {
+        kerno::models::Settings::default()
+    };
     let hf_template = kerno::pipeline::HfOptions {
+        quant: args.hf_quant.or(settings.hf_quant).unwrap_or_default(),
         dir: PathBuf::new(),
         scale: args.hf_scale,
         sampling: kerno::hf::Sampling {
@@ -625,14 +742,24 @@ async fn main() -> anyhow::Result<()> {
         max_new: args.hf_max_new,
     };
     let hf = hf_dir.map(|dir| kerno::pipeline::HfOptions { dir, ..hf_template.clone() });
-    let settings = if args.settings.is_file() {
-        let s = kerno::models::Settings::load(&args.settings)?;
-        tracing::info!("налаштування: {} (тека моделей: {})", args.settings.display(), s.models_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "не задано".into()));
-        s
-    } else {
-        kerno::models::Settings::default()
+    // Модель для коду: --code-model (ім'я з models_dir або тека) або [models] code з kerno.toml.
+    let code = match args.code_model.clone().or_else(|| settings.models.code.clone()) {
+        Some(c) if std::path::Path::new(&c).join("config.json").is_file() => {
+            let dir = PathBuf::from(&c);
+            let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(c);
+            Some((name, kerno::pipeline::HfOptions { dir, ..hf_template.clone() }))
+        }
+        Some(c) => Some(kerno::models::code_model(settings.models_dir.as_deref(), &c, &hf_template)?),
+        None => None,
     };
     let base_cfg = EngineConfig {
+        roles: kerno::pool::RolesConfig {
+            chat_name: String::new(),
+            code,
+            models_dir: settings.models_dir.clone(),
+            keep_loaded: args.keep_loaded.unwrap_or(settings.models.keep_loaded),
+            adapters_root: Some(args.adapters_dir.clone()),
+        },
         hf,
         web,
         model_config,
@@ -692,12 +819,12 @@ async fn main() -> anyhow::Result<()> {
         on_session_end: args.online_lora,
     };
     // Модель на старті: --checkpoint/--hf-model мають пріоритет, інакше default_model з kerno.toml.
-    let startup = match (&base_cfg.checkpoint, &base_cfg.hf, &settings.default_model) {
+    let startup = match (&base_cfg.checkpoint, &base_cfg.hf, &settings.chat_model().map(String::from)) {
         (None, None, Some(name)) => Some(
             kerno::models::scan(settings.models_dir.as_deref())
                 .into_iter()
                 .find(|m| &m.name == name)
-                .ok_or_else(|| anyhow::anyhow!("default_model «{name}» не знайдено в models_dir"))?,
+                .ok_or_else(|| anyhow::anyhow!("модель «{name}» ([models] chat / default_model) не знайдено в models_dir"))?,
         ),
         _ => None,
     };
@@ -717,8 +844,17 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let engine = Engine::new(engine_cfg)?;
-    if args.online_lora && lora.is_none() {
-        tracing::warn!("--online-lora потребує --checkpoint: донавчати невчену модель немає сенсу");
+    if args.online_lora && lora.is_none() && engine.pool.slots.is_empty() {
+        tracing::warn!("--online-lora потребує навченої моделі (--checkpoint або HF): донавчати невчену модель немає сенсу");
+    }
+    let r = engine.roles_info();
+    if let Some(c) = &r.code {
+        tracing::info!(
+            "ролі: розмова — {}, код — {c}; у пам'яті: {} (keep_loaded = {:?})",
+            r.chat.as_deref().unwrap_or("гібрид Kerno"),
+            r.loaded.join(", "),
+            r.keep_loaded
+        );
     }
     if let Some(w) = &engine.info().agent.workspace {
         tracing::info!("агент працює з проєктом коду {w}");
@@ -770,6 +906,16 @@ async fn main() -> anyhow::Result<()> {
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(AppState {
+            hf_lora: HfLoraSettings {
+                sessions_dir: args.sessions_dir.clone(),
+                control: args.lora_control.clone(),
+                rank: args.lora_rank,
+                layers: args.lora_layers,
+                steps: args.lora_steps.min(1000),
+                lr: args.lora_lr,
+                include_unrated: args.lora_include_unrated,
+                on_session_end: args.online_lora,
+            },
             engine: Arc::new(Mutex::new(engine)),
             lora: Arc::new(Mutex::new(lora)),
             models: Arc::new(ModelsState {

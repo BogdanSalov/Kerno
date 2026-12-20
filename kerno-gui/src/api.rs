@@ -87,12 +87,13 @@ impl Client {
         if resp.status().is_success() { Ok(text.trim().to_string()) } else { Err(format!("{}: {}", resp.status(), text.trim())) }
     }
 
-    pub fn chat(&self, user: &str, message: &str) -> Result<Value, String> {
-        self.post("/api/chat", &json!({ "user_id": user, "message": message }))
+    /// `model`: "auto" (сервер вибирає за змістом), "chat", "code" або ім'я моделі.
+    pub fn chat(&self, user: &str, message: &str, model: &str) -> Result<Value, String> {
+        self.post("/api/chat", &json!({ "user_id": user, "message": message, "model": model }))
     }
 
-    pub fn agent(&self, user: &str, message: &str) -> Result<Value, String> {
-        self.post("/api/agent", &json!({ "user_id": user, "message": message }))
+    pub fn agent(&self, user: &str, message: &str, model: &str) -> Result<Value, String> {
+        self.post("/api/agent", &json!({ "user_id": user, "message": message, "model": model }))
     }
 
     pub fn agent_confirm(&self, user: &str, run_id: &str, approve: bool) -> Result<Value, String> {
@@ -188,8 +189,21 @@ pub fn kb(b: f64) -> String {
 }
 
 /// Рядки «Як модель обробила запит» з відповіді /api/chat.
+/// «Модель: X (розмова)» — яка модель відповіла (None — гібрид Kerno).
+pub fn model_line(r: &Value) -> Option<String> {
+    let m = r["model"].as_str()?;
+    let role = match r["role"].as_str() {
+        Some("code") => " · код",
+        Some("chat") => " · розмова",
+        _ => "",
+    };
+    let lora = r["adapter"].as_u64().map(|v| format!(" · LoRA v{v}")).unwrap_or_default();
+    Some(format!("Модель: {m}{role}{lora}"))
+}
+
 pub fn diagnostics(r: &Value) -> Vec<String> {
     let mut out = Vec::new();
+    out.extend(model_line(r));
     let route = &r["route"];
     let complex = route["complexity"].as_str() == Some("Complex");
     let reasons: Vec<&str> = route["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();

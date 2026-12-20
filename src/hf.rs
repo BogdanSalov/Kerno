@@ -1,18 +1,24 @@
-//! Готові моделі з Hugging Face: Transformer-ядро в стилі Llama/BitNet.
+//! Готові моделі з Hugging Face: Transformer-ядро в стилі Llama/BitNet/Gemma/Qwen.
 //!
-//! Підтримується:
+//! Підтримується (паритет із transformers перевіряють tests/hf.rs і tests/hf_families.rs):
 //! - `BitNetForCausalLM` (microsoft/bitnet-b1.58-2B-4T): ReLU² у FFN, sub-norm перед `o_proj`
 //!   і `down_proj`, тернарні ваги, упаковані по 4 у байт;
 //! - `LlamaForCausalLM` з `quantization_config.quant_method = "bitnet"` (tiiuae/Falcon3-*-1.58bit);
-//! - звичайні Llama-подібні моделі у bf16/f16/f32 (без квантизації).
+//! - звичайні Llama/Mistral (зокрема RoPE llama3 і ковзне вікно);
+//! - `Qwen2ForCausalLM` (Qwen2.5, Qwen2.5-Coder: зміщення в q/k/v), `Qwen3ForCausalLM` (qk-norm);
+//! - `Gemma2ForCausalLM` (MamayLM v0.1): норми (1 + w), «сендвіч»-норми, softcap логітів уваги
+//!   й виходу, ковзне вікно через шар, ембедінги × √hidden;
+//! - `Gemma3ForCausalLM` і `Gemma3ForConditionalGeneration` (MamayLM v1/v2 на Gemma 3, лише текст):
+//!   qk-norm, окремий RoPE для локальних шарів, linear scaling для глобальних.
 //!
-//! Як у `transformers` (`integrations/bitnet.py`): ваги шарів тернарні {-1, 0, +1} з одним масштабом
+//! Тернарні ваги: як у `transformers` (`integrations/bitnet.py`), {-1, 0, +1} з одним масштабом
 //! на тензор, а активації перед кожним BitLinear квантизуються до int8 на токен (absmax).
-//! Тому множення матриць тут цілочисельне: лише додавання й віднімання int8.
 //!
-//! Ваги читаються з `*.safetensors` через mmap. Упаковані тернарні ваги один раз
-//! перепаковуються у формат ядра Kerno (2 біти, блоки по 64), решта (ембедінги, `lm_head`)
-//! використовується прямо з файлу.
+//! Дійсні ваги (bf16/f16/f32) можна квантизувати під час завантаження ([`HfQuant`]): int8 з
+//! масштабом на рядок або int4 групами по 32. Квантизація йде рядок за рядком прямо з mmap,
+//! тож повна f32-копія не потрібна; 7–9B у int4 займають ~4–5.5 ГБ. Множення — int4/int8 ваги
+//! × int8-активації блоками по 32 (AVX2). Якщо `lm_head` спільний з ембедінгами, рядки
+//! ембедінгів розпаковуються з квантизованої матриці, а bf16-файл після завантаження не потрібен.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,15 +32,65 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::buf::Buf;
-use crate::quant::{quantize_act_i8, Linear, Weights};
+use crate::hf_lora::{HfLora, LoraProj};
+use crate::quant::{quantize_act_i8, Linear, Precision, Weights};
 use crate::tensor::Rng;
 
 // ---------------------------------------------------------------- конфіг
+
+/// Як квантизувати дійсні (bf16/f16/f32) ваги шарів під час завантаження.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HfQuant {
+    /// int4 для моделей від 3B параметрів, int8 від 1B, менші лишаються як у файлі.
+    /// Тернарні моделі (BitNet, Falcon3-1.58bit) не змінюються.
+    #[default]
+    Auto,
+    /// Як у файлі (bf16/f16/f32 прямо з mmap).
+    None,
+    /// int8, масштаб на рядок: ~1 байт на вагу, майже без втрати якості.
+    Int8,
+    /// int4 групами по 32 (як Q4_0): ~0.56 байта на вагу; 7–9B влазять у ~5 ГБ.
+    Int4,
+}
+
+impl HfQuant {
+    /// Точність для дійсних ваг моделі з `params` параметрами (None — не квантизувати).
+    pub fn resolve(self, params: usize, bitnet: bool) -> Option<Precision> {
+        match self {
+            HfQuant::None => None,
+            HfQuant::Int8 => Some(Precision::Int8),
+            HfQuant::Int4 => Some(Precision::Int4),
+            HfQuant::Auto if bitnet => None,
+            HfQuant::Auto if params >= 3_000_000_000 => Some(Precision::Int4),
+            HfQuant::Auto if params >= 1_000_000_000 => Some(Precision::Int8),
+            HfQuant::Auto => None,
+        }
+    }
+}
+
+/// Масштабування RoPE для довгого контексту.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum RopeScaling {
+    None,
+    /// Позиції діляться на factor (Gemma 3 для глобальних шарів).
+    Linear { factor: f32 },
+    /// Llama 3.1+: низькі частоти діляться на factor, високі лишаються, між ними — плавний перехід.
+    Llama3 {
+        factor: f32,
+        low_freq_factor: f32,
+        high_freq_factor: f32,
+        original_max_position_embeddings: f32,
+    },
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct HfConfig {
     pub architecture: String,
     pub model_type: String,
+    /// Родина: llama, mistral, bitnet, qwen2, qwen3, gemma, gemma2, gemma3.
+    pub family: String,
     pub vocab: usize,
     pub hidden: usize,
     pub intermediate: usize,
@@ -44,6 +100,9 @@ pub struct HfConfig {
     pub head_dim: usize,
     pub eps: f32,
     pub rope_theta: f32,
+    pub rope_scaling: RopeScaling,
+    /// Окрема база RoPE для шарів з ковзним вікном (Gemma 3: 10 000).
+    pub rope_local_theta: Option<f32>,
     pub act: String,
     pub max_ctx: usize,
     pub tie_embeddings: bool,
@@ -55,6 +114,18 @@ pub struct HfConfig {
     /// RMSNorm усередині кожного BitLinear (quantization_config.use_rms_norm).
     pub bitlinear_rms_norm: bool,
     pub bitlinear_rms_eps: f32,
+    /// Gemma: RMSNorm множить на (1 + w); додається до ваг під час завантаження.
+    pub norm_offset: f32,
+    /// Gemma: ембедінги множаться на √hidden.
+    pub embed_scale: f32,
+    /// Множник q·k (1/√head_dim; у Gemma — 1/√query_pre_attn_scalar).
+    pub query_scale: f32,
+    /// Gemma 2: м'яке обмеження логітів уваги й виходу: c·tanh(x / c).
+    pub attn_softcap: Option<f32>,
+    pub final_softcap: Option<f32>,
+    /// Ширина ковзного вікна уваги і які шари його використовують.
+    pub sliding_window: Option<usize>,
+    pub layer_sliding: Vec<bool>,
     pub bos: Option<u32>,
     pub eos: Vec<u32>,
 }
@@ -71,59 +142,198 @@ fn ids(v: Option<&Value>) -> Vec<u32> {
     }
 }
 
+/// Родина моделі за architectures / model_type.
+fn family_of(arch: &str, model_type: &str) -> &'static str {
+    let a = arch.to_ascii_lowercase();
+    let m = model_type.to_ascii_lowercase();
+    let has = |s: &str| a.starts_with(s) || m.starts_with(s);
+    if has("gemma3") {
+        "gemma3"
+    } else if has("gemma2") {
+        "gemma2"
+    } else if has("gemma") {
+        "gemma"
+    } else if has("qwen3") {
+        "qwen3"
+    } else if has("qwen2") {
+        "qwen2"
+    } else if has("bitnet") {
+        "bitnet"
+    } else if has("mistral") {
+        "mistral"
+    } else {
+        "llama"
+    }
+}
+
+/// Архітектури, перевірені на паритет із transformers.
+pub const SUPPORTED: &[&str] = &[
+    "LlamaForCausalLM",
+    "MistralForCausalLM",
+    "BitNetForCausalLM",
+    "Qwen2ForCausalLM",
+    "Qwen3ForCausalLM",
+    "GemmaForCausalLM",
+    "Gemma2ForCausalLM",
+    "Gemma3ForCausalLM",
+    "Gemma3ForConditionalGeneration",
+];
+
+/// (rope_theta, масштабування) з одного словника параметрів RoPE.
+fn parse_rope(rp: &Value) -> Result<(Option<f64>, RopeScaling)> {
+    let ty = rp
+        .get("rope_type")
+        .or_else(|| rp.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let f = |k: &str, d: f64| rp.get(k).and_then(|v| v.as_f64()).unwrap_or(d) as f32;
+    let scaling = match ty {
+        "default" => RopeScaling::None,
+        "linear" => RopeScaling::Linear { factor: f("factor", 1.0) },
+        "llama3" => RopeScaling::Llama3 {
+            factor: f("factor", 8.0),
+            low_freq_factor: f("low_freq_factor", 1.0),
+            high_freq_factor: f("high_freq_factor", 4.0),
+            original_max_position_embeddings: f("original_max_position_embeddings", 8192.0),
+        },
+        _ => bail!("RoPE типу «{ty}» поки не підтримується (є default, linear, llama3)"),
+    };
+    Ok((rp.get("rope_theta").and_then(|v| v.as_f64()), scaling))
+}
+
+/// Частоти RoPE для голови розміру `hd`.
+pub(crate) fn rope_inv_freq(hd: usize, theta: f32, scaling: &RopeScaling) -> Vec<f32> {
+    (0..hd / 2)
+        .map(|i| {
+            let f = 1.0 / (theta as f64).powf(2.0 * i as f64 / hd as f64);
+            (match *scaling {
+                RopeScaling::None => f,
+                RopeScaling::Linear { factor } => f / factor as f64,
+                RopeScaling::Llama3 {
+                    factor,
+                    low_freq_factor,
+                    high_freq_factor,
+                    original_max_position_embeddings: old,
+                } => {
+                    let (factor, low, high, old) = (
+                        factor as f64,
+                        low_freq_factor as f64,
+                        high_freq_factor as f64,
+                        old as f64,
+                    );
+                    let wavelen = 2.0 * std::f64::consts::PI / f;
+                    if wavelen < old / high {
+                        f
+                    } else if wavelen > old / low {
+                        f / factor
+                    } else {
+                        let smooth = (old / wavelen - low) / (high - low);
+                        (1.0 - smooth) * f / factor + smooth * f
+                    }
+                }
+            }) as f32
+        })
+        .collect()
+}
+
 impl HfConfig {
     pub fn from_json(j: &Value) -> Result<Self> {
-        let u = |k: &str| j.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
-        let f = |k: &str| j.get(k).and_then(|v| v.as_f64());
-        let s = |k: &str| j.get(k).and_then(|v| v.as_str()).map(String::from);
         let architecture = j
             .get("architectures")
             .and_then(|a| a.get(0))
             .and_then(|a| a.as_str())
             .unwrap_or("")
             .to_string();
-        let model_type = s("model_type").unwrap_or_default();
-        let hidden = u("hidden_size").context("config.json: немає hidden_size")?;
-        let heads = u("num_attention_heads").context("config.json: немає num_attention_heads")?;
-        let head_dim = u("head_dim").unwrap_or(hidden / heads);
-        // rope_theta: старий формат (поле верхнього рівня) або новий (rope_parameters / rope_scaling).
-        let rope_params = j.get("rope_parameters").or_else(|| j.get("rope_scaling"));
-        if let Some(rp) = rope_params {
-            let ty = rp
-                .get("rope_type")
-                .or_else(|| rp.get("type"))
+        // Мультимодальні моделі (Gemma3ForConditionalGeneration): параметри мовної частини в text_config.
+        let t = j.get("text_config").filter(|v| v.is_object()).unwrap_or(j);
+        let model_type = t
+            .get("model_type")
+            .or_else(|| j.get("model_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let family = family_of(&architecture, &model_type);
+        let gemma = family.starts_with("gemma");
+        let gemma3 = family == "gemma3";
+        let u = |k: &str| {
+            t.get(k)
+                .or_else(|| j.get(k))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+        };
+        let f = |k: &str| t.get(k).or_else(|| j.get(k)).and_then(|v| v.as_f64());
+        let s = |k: &str| {
+            t.get(k)
+                .or_else(|| j.get(k))
                 .and_then(|v| v.as_str())
-                .unwrap_or("default");
-            ensure!(
-                ty == "default",
-                "RoPE типу «{ty}» поки не підтримується (лише звичайний RoPE)"
-            );
-        }
-        let rope_theta = f("rope_theta")
-            .or_else(|| {
-                rope_params
-                    .and_then(|r| r.get("rope_theta"))
-                    .and_then(|v| v.as_f64())
-            })
-            .unwrap_or(if model_type == "bitnet" {
-                500_000.0
-            } else {
-                10_000.0
-            });
-        let qc = j.get("quantization_config");
+                .map(String::from)
+        };
+        let b = |k: &str| t.get(k).or_else(|| j.get(k)).and_then(|v| v.as_bool());
+        // Gemma 3 зберігає в config.json лише відмінності від Gemma3TextConfig: беремо його значення.
+        let d = |k: &str, gemma3_default: usize| -> Result<usize> {
+            match u(k) {
+                Some(v) => Ok(v),
+                None if gemma3 => Ok(gemma3_default),
+                None => bail!("config.json: немає {k}"),
+            }
+        };
+        let hidden = d("hidden_size", 2304)?;
+        let heads = d("num_attention_heads", 8)?;
+        let layers = d("num_hidden_layers", 26)?;
+        let head_dim = u("head_dim").unwrap_or(if gemma { 256 } else { hidden / heads });
+        let rope_params = t
+            .get("rope_parameters")
+            .or_else(|| t.get("rope_scaling"))
+            .filter(|v| v.is_object());
+        // Новий формат transformers: окремі параметри RoPE для глобальних і локальних шарів.
+        let (global_rp, local_rp) = match rope_params {
+            Some(rp) if rp.get("full_attention").is_some() => {
+                (rp.get("full_attention"), rp.get("sliding_attention"))
+            }
+            other => (other, None),
+        };
+        let (rp_theta, rope_scaling) = match global_rp {
+            Some(rp) => parse_rope(rp)?,
+            None => (None, RopeScaling::None),
+        };
+        let rope_theta = f("rope_theta").or(rp_theta).unwrap_or(match family {
+            "bitnet" => 500_000.0,
+            "gemma3" | "qwen2" | "qwen3" => 1_000_000.0,
+            _ => 10_000.0,
+        });
+        let rope_local_theta = if gemma3 {
+            Some(
+                f("rope_local_base_freq")
+                    .or_else(|| local_rp.and_then(|r| r.get("rope_theta")).and_then(|v| v.as_f64()))
+                    .unwrap_or(10_000.0) as f32,
+            )
+        } else {
+            None
+        };
+        let qc = j.get("quantization_config").or_else(|| t.get("quantization_config"));
         let qs = |k: &str| {
             qc.and_then(|q| q.get(k))
                 .and_then(|v| v.as_str())
                 .map(String::from)
         };
         let bitnet = qs("quant_method").as_deref() == Some("bitnet") || model_type == "bitnet";
-        let act = s("hidden_act").unwrap_or_else(|| {
-            if model_type == "bitnet" {
-                "relu2".into()
-            } else {
-                "silu".into()
-            }
-        });
+        let act = if gemma {
+            // Як у transformers: Gemma завжди використовує наближення gelu через tanh.
+            s("hidden_activation").unwrap_or_else(|| "gelu_pytorch_tanh".into())
+        } else {
+            s("hidden_act").unwrap_or_else(|| {
+                if model_type == "bitnet" {
+                    "relu2".into()
+                } else {
+                    "silu".into()
+                }
+            })
+        };
+        let act = match act.as_str() {
+            "gelu_new" | "gelu_fast" => "gelu_pytorch_tanh".to_string(),
+            "swish" => "silu".to_string(),
+            _ => act,
+        };
         ensure!(
             matches!(
                 act.as_str(),
@@ -131,19 +341,48 @@ impl HfConfig {
             ),
             "функція активації «{act}» не підтримується"
         );
-        let mut eos = ids(j.get("eos_token_id"));
+        let sliding_window = u("sliding_window").or(if gemma3 { Some(4096) } else { None });
+        let use_sliding = match family {
+            "qwen2" | "qwen3" => b("use_sliding_window").unwrap_or(false),
+            _ => true,
+        };
+        let layer_sliding: Vec<bool> = match t.get("layer_types").and_then(|v| v.as_array()) {
+            Some(a) => (0..layers)
+                .map(|i| a.get(i).and_then(|v| v.as_str()) == Some("sliding_attention"))
+                .collect(),
+            None => (0..layers)
+                .map(|i| match family {
+                    "gemma2" => i % 2 == 0,
+                    "gemma3" => (i + 1) % u("sliding_window_pattern").unwrap_or(6).max(1) != 0,
+                    "qwen2" | "qwen3" => i >= u("max_window_layers").unwrap_or(layers),
+                    "mistral" => true,
+                    _ => false,
+                })
+                .collect(),
+        };
+        let sliding_window = sliding_window.filter(|_| use_sliding && layer_sliding.iter().any(|&s| s));
+        let layer_sliding = if sliding_window.is_some() {
+            layer_sliding
+        } else {
+            vec![false; layers]
+        };
+        let softcap = |k: &str| f(k).filter(|v| *v > 0.0).map(|v| v as f32);
+        let query_scale = if gemma {
+            (f("query_pre_attn_scalar").unwrap_or(head_dim as f64) as f32).powf(-0.5)
+        } else {
+            (head_dim as f32).powf(-0.5)
+        };
+        let mut eos = ids(t.get("eos_token_id").or_else(|| j.get("eos_token_id")));
         eos.dedup();
         Ok(HfConfig {
-            vocab: u("vocab_size").context("config.json: немає vocab_size")?,
-            intermediate: u("intermediate_size").context("config.json: немає intermediate_size")?,
-            layers: u("num_hidden_layers").context("config.json: немає num_hidden_layers")?,
-            kv_heads: u("num_key_value_heads").unwrap_or(heads),
+            // Для Gemma 3 vocab уточнюється за формою ембедінгів під час завантаження.
+            vocab: d("vocab_size", 262_208)?,
+            intermediate: d("intermediate_size", 9216)?,
+            layers,
+            kv_heads: u("num_key_value_heads").unwrap_or(if gemma3 { 4 } else { heads }),
             eps: f("rms_norm_eps").unwrap_or(1e-6) as f32,
-            max_ctx: u("max_position_embeddings").unwrap_or(4096),
-            tie_embeddings: j
-                .get("tie_word_embeddings")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            max_ctx: u("max_position_embeddings").unwrap_or(if gemma3 { 131_072 } else { 4096 }),
+            tie_embeddings: b("tie_word_embeddings").unwrap_or(gemma),
             linear_class: qs("linear_class").unwrap_or_else(|| "bitlinear".into()),
             quantization_mode: qs("quantization_mode").unwrap_or_else(|| "offline".into()),
             bitlinear_rms_norm: qc
@@ -154,17 +393,60 @@ impl HfConfig {
                 .and_then(|q| q.get("rms_norm_eps"))
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1e-6) as f32,
-            bos: ids(j.get("bos_token_id")).first().copied(),
+            bos: ids(t.get("bos_token_id").or_else(|| j.get("bos_token_id")))
+                .first()
+                .copied(),
             eos,
+            norm_offset: if gemma { 1.0 } else { 0.0 },
+            embed_scale: if gemma { (hidden as f32).sqrt() } else { 1.0 },
+            query_scale,
+            attn_softcap: softcap("attn_logit_softcapping"),
+            final_softcap: softcap("final_logit_softcapping"),
+            sliding_window,
+            layer_sliding,
+            family: family.to_string(),
             architecture,
             model_type,
             hidden,
             heads,
             head_dim,
             rope_theta: rope_theta as f32,
+            rope_scaling,
+            rope_local_theta,
             act,
             bitnet,
         })
+    }
+
+    /// Грубо: скільки параметрів у моделі (для вибору квантизації й оцінки пам'яті).
+    pub fn param_count(&self) -> usize {
+        let per = self.hidden * (self.heads * self.head_dim) * 2
+            + self.hidden * (self.kv_heads * self.head_dim) * 2
+            + self.hidden * self.intermediate * 3;
+        self.layers * per + self.vocab * self.hidden * if self.tie_embeddings { 1 } else { 2 }
+    }
+
+    /// Скільки пам'яті займуть ваги після завантаження з такою квантизацією (оцінка).
+    pub fn estimate_bytes(&self, quant: HfQuant) -> u64 {
+        let p = self.param_count() as f64;
+        let bpw = if self.bitnet {
+            // Тернарні шари (~0.25 байта) + ембедінги bf16.
+            let emb = (self.vocab * self.hidden) as f64 * 2.0 * if self.tie_embeddings { 1.0 } else { 2.0 };
+            return ((p - emb / 2.0) * 0.26 + emb) as u64;
+        } else {
+            match quant.resolve(self.param_count(), false) {
+                Some(Precision::Int4) => 0.5625,
+                Some(Precision::Int8) => 1.03,
+                _ => 2.0,
+            }
+        };
+        (p * bpw) as u64
+    }
+
+    /// Оцінка пам'яті моделі з теки (None — не HF-модель або помилка в config.json).
+    pub fn estimate_dir(dir: &Path, quant: HfQuant) -> Option<u64> {
+        let j: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()?;
+        HfConfig::from_json(&j).ok().map(|c| c.estimate_bytes(quant))
     }
 }
 
@@ -278,20 +560,61 @@ impl Shards {
     }
 }
 
+
+impl Shards {
+    /// Рядок r дійсної матриці [rows, n] у `out` (bf16/f16/f32).
+    fn read_row(&self, t: &TensorRef, r: usize, n: usize, out: &mut [f32]) {
+        let b = self.bytes(t);
+        match t.dtype {
+            Dtype::BF16 => {
+                for (o, c) in out.iter_mut().zip(b[r * n * 2..(r + 1) * n * 2].chunks_exact(2)) {
+                    *o = half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+                }
+            }
+            Dtype::F16 => {
+                for (o, c) in out.iter_mut().zip(b[r * n * 2..(r + 1) * n * 2].chunks_exact(2)) {
+                    *o = half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+                }
+            }
+            _ => {
+                for (o, c) in out.iter_mut().zip(b[r * n * 4..(r + 1) * n * 4].chunks_exact(4)) {
+                    *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+            }
+        }
+    }
+
+    /// Дійсна матриця: як у файлі або квантизована до int8/int4 пострічково.
+    fn float_or_quant(&self, name: &str, in_dim: usize, out_dim: usize, quant: Option<Precision>) -> Result<Linear> {
+        let t = self.get(name)?;
+        match quant {
+            Some(p) if in_dim % crate::quant::GROUP == 0 && matches!(t.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) => {
+                ensure!(
+                    t.shape.iter().product::<usize>() == in_dim * out_dim,
+                    "{name}: форма {:?}, очікувалось [{out_dim}, {in_dim}]",
+                    t.shape
+                );
+                Linear::quantize_rows(in_dim, out_dim, p, |r, buf| self.read_row(t, r, in_dim, buf))
+            }
+            _ => self.float_linear(name, in_dim, out_dim),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- шари
 
 /// Лінійний шар HF-моделі: тернарний BitLinear (з int8-активаціями) або звичайний.
 pub struct HfLinear {
     pub lin: Linear,
     /// Квантизувати вхід до int8 на токен (BitLinear).
-    act_quant: bool,
-    bias: Option<Vec<f32>>,
+    pub(crate) act_quant: bool,
+    pub(crate) bias: Option<Vec<f32>>,
     /// RMSNorm на вході (quantization_config.use_rms_norm).
-    pre_norm: Option<(Vec<f32>, f32)>,
+    pub(crate) pre_norm: Option<(Vec<f32>, f32)>,
 }
 
 impl HfLinear {
-    fn forward(&self, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    pub(crate) fn forward(&self, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let normed;
         let xs = match &self.pre_norm {
             Some((w, eps)) => {
@@ -303,6 +626,8 @@ impl HfLinear {
         let mut ys = if self.act_quant {
             let q: Vec<(Vec<i8>, f32)> = xs.iter().map(|x| quantize_act_i8(x)).collect();
             self.lin.forward_batch_i8(&q)
+        } else if self.lin.supports_q8() {
+            self.lin.forward_batch_q8(xs)
         } else {
             self.lin.forward_batch(xs)
         };
@@ -315,26 +640,49 @@ impl HfLinear {
         }
         ys
     }
+
+    /// dx = ∂y/∂x · dy (ваги заморожені; квантизація активацій — straight-through).
+    pub(crate) fn backward_input(&self, xs: &[Vec<f32>], dys: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let dn = self.lin.backward_input(dys);
+        match &self.pre_norm {
+            Some((w, eps)) => xs
+                .iter()
+                .zip(&dn)
+                .map(|(x, d)| rms_norm_backward(x, w, *eps, d))
+                .collect(),
+            None => dn,
+        }
+    }
 }
 
-struct Layer {
-    in_norm: Vec<f32>,
-    post_norm: Vec<f32>,
-    q: HfLinear,
-    k: HfLinear,
-    v: HfLinear,
-    o: HfLinear,
-    attn_sub_norm: Option<Vec<f32>>,
-    gate: HfLinear,
-    up: HfLinear,
-    down: HfLinear,
-    ffn_sub_norm: Option<Vec<f32>>,
+pub(crate) struct Layer {
+    pub(crate) in_norm: Vec<f32>,
+    /// Gemma 2/3: норма виходу уваги перед залишковим з'єднанням.
+    pub(crate) attn_out_norm: Option<Vec<f32>>,
+    /// Норма перед FFN (у Llama — post_attention_layernorm, у Gemma — pre_feedforward_layernorm).
+    pub(crate) ffn_in_norm: Vec<f32>,
+    pub(crate) ffn_out_norm: Option<Vec<f32>>,
+    /// Qwen3, Gemma 3: RMSNorm кожної голови q і k перед RoPE.
+    pub(crate) q_norm: Option<Vec<f32>>,
+    pub(crate) k_norm: Option<Vec<f32>>,
+    pub(crate) q: HfLinear,
+    pub(crate) k: HfLinear,
+    pub(crate) v: HfLinear,
+    pub(crate) o: HfLinear,
+    pub(crate) attn_sub_norm: Option<Vec<f32>>,
+    pub(crate) gate: HfLinear,
+    pub(crate) up: HfLinear,
+    pub(crate) down: HfLinear,
+    pub(crate) ffn_sub_norm: Option<Vec<f32>>,
+    pub(crate) sliding: bool,
 }
 
 enum Embedding {
     Bf16(Buf<u16>),
     F16(Buf<u16>),
     F32(Buf<f32>),
+    /// Спільна з квантизованим `lm_head` матриця: рядок розпаковується з неї.
+    Head,
 }
 
 /// Як трактувати `weight_scale` упакованих тернарних ваг.
@@ -348,15 +696,26 @@ pub enum ScaleMode {
     Divide,
 }
 
+/// Параметри завантаження HF-моделі.
+#[derive(Clone, Copy, Debug)]
+pub struct LoadOptions {
+    pub scale: ScaleMode,
+    pub quant: HfQuant,
+}
+
 pub struct HfModel {
     pub cfg: HfConfig,
     pub dir: PathBuf,
     embed: Embedding,
-    layers: Vec<Layer>,
-    norm: Vec<f32>,
-    lm_head: Linear,
-    inv_freq: Vec<f32>,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) norm: Vec<f32>,
+    pub(crate) lm_head: Linear,
+    pub(crate) inv_freq: Vec<f32>,
+    /// Частоти RoPE для шарів з ковзним вікном (Gemma 3), інакше ті самі, що й `inv_freq`.
+    pub(crate) inv_freq_local: Vec<f32>,
     pub scale_mode: ScaleMode,
+    /// Точність, до якої квантизовано дійсні ваги (None — як у файлі).
+    pub quant: Option<Precision>,
 }
 
 /// Кеш K/V і токени, вже подані в модель.
@@ -383,24 +742,43 @@ impl HfState {
     }
 }
 
-fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+pub(crate) fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let inv = 1.0 / (ms + eps).sqrt();
     x.iter().zip(w).map(|(v, g)| v * inv * g).collect()
 }
 
-/// RoPE як у Llama: пари (i, i + d/2), `rotate_half`.
-fn rope_half(v: &mut [f32], pos: usize, inv_freq: &[f32]) {
+/// Градієнт RMSNorm за входом: y = x·r·w, r = 1/√(mean(x²)+eps).
+pub(crate) fn rms_norm_backward(x: &[f32], w: &[f32], eps: f32, dy: &[f32]) -> Vec<f32> {
+    let n = x.len() as f32;
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / n;
+    let r = 1.0 / (ms + eps).sqrt();
+    let gx: f32 = dy.iter().zip(w).zip(x).map(|((d, w), x)| d * w * x).sum();
+    let c = r * r * r * gx / n;
+    dy.iter()
+        .zip(w)
+        .zip(x)
+        .map(|((d, w), x)| r * d * w - c * x)
+        .collect()
+}
+
+/// RoPE як у Llama: пари (i, i + d/2), `rotate_half`. `sign = -1` — обернений поворот (для backward).
+pub(crate) fn rope_half_dir(v: &mut [f32], pos: usize, inv_freq: &[f32], sign: f32) {
     let half = v.len() / 2;
     for i in 0..half {
         let (s, c) = (pos as f32 * inv_freq[i]).sin_cos();
+        let s = s * sign;
         let (a, b) = (v[i], v[i + half]);
         v[i] = a * c - b * s;
         v[i + half] = b * c + a * s;
     }
 }
 
-fn act(name: &str, x: f32) -> f32 {
+fn rope_half(v: &mut [f32], pos: usize, inv_freq: &[f32]) {
+    rope_half_dir(v, pos, inv_freq, 1.0)
+}
+
+pub(crate) fn act(name: &str, x: f32) -> f32 {
     match name {
         "relu2" => {
             let r = x.max(0.0);
@@ -410,6 +788,29 @@ fn act(name: &str, x: f32) -> f32 {
         "gelu" => 0.5 * x * (1.0 + libm_erf(x / std::f32::consts::SQRT_2)),
         "gelu_pytorch_tanh" => 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh()),
         _ => x / (1.0 + (-x).exp()),
+    }
+}
+
+/// Похідна функції активації.
+pub(crate) fn act_grad(name: &str, x: f32) -> f32 {
+    match name {
+        "relu2" => 2.0 * x.max(0.0),
+        "relu" => (x > 0.0) as u8 as f32,
+        "gelu" => {
+            let cdf = 0.5 * (1.0 + libm_erf(x / std::f32::consts::SQRT_2));
+            let pdf = (-0.5 * x * x).exp() / (2.0 * std::f32::consts::PI).sqrt();
+            cdf + x * pdf
+        }
+        "gelu_pytorch_tanh" => {
+            let k = 0.797_884_6f32;
+            let u = k * (x + 0.044_715 * x * x * x);
+            let t = u.tanh();
+            0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * k * (1.0 + 3.0 * 0.044_715 * x * x)
+        }
+        _ => {
+            let s = 1.0 / (1.0 + (-x).exp());
+            s * (1.0 + x * (1.0 - s))
+        }
     }
 }
 
@@ -424,6 +825,10 @@ fn libm_erf(x: f32) -> f32 {
     y.copysign(x)
 }
 
+/// Префікси імен тензорів: звичайні моделі, Gemma 3 з картинками (старий і новий формат).
+const PREFIXES: &[&str] = &["model.", "model.language_model.", "language_model.model.", ""];
+const HEADS: &[&str] = &["lm_head.weight", "language_model.lm_head.weight"];
+
 impl HfModel {
     /// Чи схожа тека на HF-модель (є config.json з `architectures`).
     pub fn looks_like_hf(dir: &Path) -> bool {
@@ -433,11 +838,30 @@ impl HfModel {
             .is_some_and(|j| j.get("architectures").is_some())
     }
 
+    /// Завантаження без квантизації дійсних ваг (як у файлі).
     pub fn load(dir: &Path, scale_mode: ScaleMode) -> Result<Self> {
+        Self::load_with(
+            dir,
+            LoadOptions {
+                scale: scale_mode,
+                quant: HfQuant::None,
+            },
+        )
+    }
+
+    pub fn load_with(dir: &Path, opts: LoadOptions) -> Result<Self> {
         let raw = std::fs::read_to_string(dir.join("config.json"))
             .with_context(|| format!("не вдалося прочитати {}/config.json", dir.display()))?;
         let j: Value = serde_json::from_str(&raw)?;
         let mut cfg = HfConfig::from_json(&j)?;
+        if !cfg.architecture.is_empty() && !SUPPORTED.contains(&cfg.architecture.as_str()) {
+            tracing::warn!(
+                "архітектура {} не перевірялась; пробую як {} (перевірені: {})",
+                cfg.architecture,
+                cfg.family,
+                SUPPORTED.join(", ")
+            );
+        }
         // generation_config.json часто має повніший список eos (наприклад, <|eot_id|>).
         if let Ok(g) = std::fs::read_to_string(dir.join("generation_config.json")) {
             if let Ok(g) = serde_json::from_str::<Value>(&g) {
@@ -449,32 +873,56 @@ impl HfModel {
             }
         }
         let st = Shards::open(dir)?;
+        let pre = PREFIXES
+            .iter()
+            .find(|p| st.has(&format!("{p}embed_tokens.weight")))
+            .copied()
+            .with_context(|| "у чекпойнті немає embed_tokens.weight")?;
+        let ename = format!("{pre}embed_tokens.weight");
+        let et = st.get(&ename)?;
+        ensure!(
+            et.shape.len() == 2 && et.shape[1] == cfg.hidden,
+            "{ename}: форма {:?}, очікувалось [vocab, {}]",
+            et.shape,
+            cfg.hidden
+        );
+        cfg.vocab = et.shape[0];
         let (h, hd) = (cfg.hidden, cfg.head_dim);
         let (qd, kvd) = (cfg.heads * hd, cfg.kv_heads * hd);
-
-        let et = st.get("model.embed_tokens.weight")?;
-        ensure!(
-            et.shape == [cfg.vocab, h],
-            "model.embed_tokens.weight: форма {:?}, очікувалось [{}, {h}]",
-            et.shape,
-            cfg.vocab
-        );
-        let embed = match et.dtype {
-            Dtype::BF16 => Embedding::Bf16(st.buf(et)),
-            Dtype::F16 => Embedding::F16(st.buf(et)),
-            Dtype::F32 => Embedding::F32(st.buf(et)),
-            d => bail!("ембедінги типу {d:?} не підтримуються"),
-        };
-        let lm_head = if st.has("lm_head.weight") && !cfg.tie_embeddings {
-            st.float_linear("lm_head.weight", h, cfg.vocab)?
+        let quant = opts.quant.resolve(cfg.param_count(), cfg.bitnet);
+        if cfg.embed_scale != 1.0 && et.dtype == Dtype::BF16 {
+            // transformers множить на √hidden у типі ваг (bf16).
+            cfg.embed_scale = half::bf16::from_f32(cfg.embed_scale).to_f32();
+        }
+        let head_name = HEADS.iter().find(|n| st.has(n)).copied();
+        let tied = cfg.tie_embeddings || head_name.is_none();
+        let lm_head = st.float_or_quant(head_name.filter(|_| !tied).unwrap_or(&ename), h, cfg.vocab, quant)?;
+        let embed = if tied && quant.is_some() && lm_head.supports_q8() {
+            Embedding::Head
         } else {
-            st.float_linear("model.embed_tokens.weight", h, cfg.vocab)?
+            match et.dtype {
+                Dtype::BF16 => Embedding::Bf16(st.buf(et)),
+                Dtype::F16 => Embedding::F16(st.buf(et)),
+                Dtype::F32 => Embedding::F32(st.buf(et)),
+                d => bail!("ембедінги типу {d:?} не підтримуються"),
+            }
+        };
+        let off = cfg.norm_offset;
+        let norm = |name: &str| -> Result<Vec<f32>> {
+            Ok(st.f32_vec(name)?.into_iter().map(|v| v + off).collect())
+        };
+        let opt_norm = |name: String| -> Result<Option<Vec<f32>>> {
+            if st.has(&name) {
+                norm(&name).map(Some)
+            } else {
+                Ok(None)
+            }
         };
 
-        let mut resolved = scale_mode;
+        let mut resolved = opts.scale;
         let mut layers = Vec::with_capacity(cfg.layers);
         for i in 0..cfg.layers {
-            let p = format!("model.layers.{i}");
+            let p = format!("{pre}layers.{i}");
             let mut lin = |name: &str, in_dim: usize, out_dim: usize| {
                 load_linear(
                     &st,
@@ -483,6 +931,7 @@ impl HfModel {
                     in_dim,
                     out_dim,
                     &mut resolved,
+                    quant,
                 )
             };
             let q = lin("self_attn.q_proj", h, qd)?;
@@ -492,18 +941,27 @@ impl HfModel {
             let gate = lin("mlp.gate_proj", h, cfg.intermediate)?;
             let up = lin("mlp.up_proj", h, cfg.intermediate)?;
             let down = lin("mlp.down_proj", cfg.intermediate, h)?;
-            let opt = |name: String| -> Result<Option<Vec<f32>>> {
-                if st.has(&name) {
-                    st.f32_vec(&name).map(Some)
-                } else {
-                    Ok(None)
-                }
+            let sandwich = st.has(&format!("{p}.pre_feedforward_layernorm.weight"));
+            let post_attn = norm(&format!("{p}.post_attention_layernorm.weight"))?;
+            let (attn_out_norm, ffn_in_norm, ffn_out_norm) = if sandwich {
+                (
+                    Some(post_attn),
+                    norm(&format!("{p}.pre_feedforward_layernorm.weight"))?,
+                    opt_norm(format!("{p}.post_feedforward_layernorm.weight"))?,
+                )
+            } else {
+                (None, post_attn, None)
             };
             layers.push(Layer {
-                in_norm: st.f32_vec(&format!("{p}.input_layernorm.weight"))?,
-                post_norm: st.f32_vec(&format!("{p}.post_attention_layernorm.weight"))?,
-                attn_sub_norm: opt(format!("{p}.self_attn.attn_sub_norm.weight"))?,
-                ffn_sub_norm: opt(format!("{p}.mlp.ffn_sub_norm.weight"))?,
+                in_norm: norm(&format!("{p}.input_layernorm.weight"))?,
+                attn_out_norm,
+                ffn_in_norm,
+                ffn_out_norm,
+                q_norm: opt_norm(format!("{p}.self_attn.q_norm.weight"))?,
+                k_norm: opt_norm(format!("{p}.self_attn.k_norm.weight"))?,
+                attn_sub_norm: opt_norm(format!("{p}.self_attn.attn_sub_norm.weight"))?,
+                ffn_sub_norm: opt_norm(format!("{p}.mlp.ffn_sub_norm.weight"))?,
+                sliding: cfg.layer_sliding.get(i).copied().unwrap_or(false),
                 q,
                 k,
                 v,
@@ -512,21 +970,25 @@ impl HfModel {
                 up,
                 down,
             });
-            if i == 0 {
+            if i == 0 && cfg.bitnet {
                 tracing::info!("HF-модель: шар 0 завантажено, масштаб тернарних ваг: {resolved:?}");
             }
         }
-        let inv_freq = (0..hd / 2)
-            .map(|i| 1.0 / cfg.rope_theta.powf(2.0 * i as f32 / hd as f32))
-            .collect();
+        let inv_freq = rope_inv_freq(hd, cfg.rope_theta, &cfg.rope_scaling);
+        let inv_freq_local = match cfg.rope_local_theta {
+            Some(t) => rope_inv_freq(hd, t, &RopeScaling::None),
+            None => inv_freq.clone(),
+        };
         Ok(HfModel {
-            norm: st.f32_vec("model.norm.weight")?,
+            norm: norm(&format!("{pre}norm.weight"))?,
             dir: dir.to_path_buf(),
             embed,
             layers,
             lm_head,
             inv_freq,
+            inv_freq_local,
             scale_mode: resolved,
+            quant,
             cfg,
         })
     }
@@ -543,10 +1005,11 @@ impl HfModel {
         }
     }
 
-    fn embed_row(&self, t: u32) -> Vec<f32> {
+    pub(crate) fn embed_row(&self, t: u32) -> Vec<f32> {
         let h = self.cfg.hidden;
-        let r = (t as usize).min(self.cfg.vocab - 1) * h;
-        match &self.embed {
+        let row = (t as usize).min(self.cfg.vocab - 1);
+        let r = row * h;
+        let mut e: Vec<f32> = match &self.embed {
             Embedding::Bf16(b) => b[r..r + h]
                 .iter()
                 .map(|&v| half::bf16::from_bits(v).to_f32())
@@ -556,13 +1019,19 @@ impl HfModel {
                 .map(|&v| half::f16::from_bits(v).to_f32())
                 .collect(),
             Embedding::F32(b) => b[r..r + h].to_vec(),
+            Embedding::Head => self.lm_head.row_f32(row),
+        };
+        if self.cfg.embed_scale != 1.0 {
+            e.iter_mut().for_each(|v| *v *= self.cfg.embed_scale);
         }
+        e
     }
 
     pub fn weight_bytes(&self) -> usize {
         let emb = match &self.embed {
             Embedding::Bf16(b) | Embedding::F16(b) => b.len() * 2,
             Embedding::F32(b) => b.len() * 4,
+            Embedding::Head => 0,
         };
         let layers: usize = self
             .layers
@@ -574,32 +1043,52 @@ impl HfModel {
                     .sum::<usize>()
             })
             .sum();
-        emb + layers
-            + if self.cfg.tie_embeddings {
-                0
-            } else {
-                self.lm_head.bytes()
-            }
+        let shared_mmap_head = self.cfg.tie_embeddings && !matches!(self.embed, Embedding::Head) && self.quant.is_none();
+        emb + layers + if shared_mmap_head { 0 } else { self.lm_head.bytes() }
     }
 
     pub fn total_params(&self) -> usize {
-        let c = &self.cfg;
-        let per = c.hidden * (c.heads * c.head_dim) * 2
-            + c.hidden * (c.kv_heads * c.head_dim) * 2
-            + c.hidden * c.intermediate * 3;
-        c.layers * per + c.vocab * c.hidden * if c.tie_embeddings { 1 } else { 2 }
+        self.cfg.param_count()
+    }
+
+    /// Логіти виходу з нормованого прихованого стану (з softcap, якщо є).
+    pub(crate) fn head(&self, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let mut out = if self.lm_head.supports_q8() {
+            self.lm_head.forward_batch_q8(xs)
+        } else {
+            self.lm_head.forward_batch(xs)
+        };
+        if let Some(c) = self.cfg.final_softcap {
+            for l in &mut out {
+                l.iter_mut().for_each(|v| *v = c * (*v / c).tanh());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn inv_freq_for(&self, l: &Layer) -> &[f32] {
+        if l.sliding {
+            &self.inv_freq_local
+        } else {
+            &self.inv_freq
+        }
     }
 
     /// Подає токени в модель (prefill шматками) і повертає логіти після останнього.
     pub fn feed(&self, st: &mut HfState, tokens: &[u32]) -> Vec<f32> {
+        self.feed_lora(st, tokens, None)
+    }
+
+    /// Як [`HfModel::feed`], але з LoRA-адаптером користувача (не вливається у ваги).
+    pub fn feed_lora(&self, st: &mut HfState, tokens: &[u32], lora: Option<&HfLora>) -> Vec<f32> {
         let mut logits = vec![];
         for chunk in tokens.chunks(32) {
-            logits = self.forward_chunk(st, chunk);
+            logits = self.forward_chunk(st, chunk, lora);
         }
         logits
     }
 
-    fn forward_chunk(&self, st: &mut HfState, tokens: &[u32]) -> Vec<f32> {
+    fn forward_chunk(&self, st: &mut HfState, tokens: &[u32], lora: Option<&HfLora>) -> Vec<f32> {
         let c = &self.cfg;
         let (hd, nh, nkv) = (c.head_dim, c.heads, c.kv_heads);
         let kvd = nkv * hd;
@@ -607,23 +1096,38 @@ impl HfModel {
         let start = st.pos();
         let t_n = tokens.len();
         let mut xs: Vec<Vec<f32>> = tokens.iter().map(|&t| self.embed_row(t)).collect();
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = c.query_scale;
         for (li, l) in self.layers.iter().enumerate() {
             let hs: Vec<Vec<f32>> = xs.iter().map(|x| rms_norm(x, &l.in_norm, c.eps)).collect();
             let mut q = l.q.forward(&hs);
             let mut k = l.k.forward(&hs);
-            let v = l.v.forward(&hs);
+            let mut v = l.v.forward(&hs);
+            if let Some(lo) = lora {
+                lo.apply(li, LoraProj::Q, &hs, &mut q);
+                lo.apply(li, LoraProj::V, &hs, &mut v);
+            }
+            let inv = self.inv_freq_for(l);
             for t in 0..t_n {
                 for hq in q[t].chunks_mut(hd) {
-                    rope_half(hq, start + t, &self.inv_freq);
+                    if let Some(w) = &l.q_norm {
+                        let n = rms_norm(hq, w, c.eps);
+                        hq.copy_from_slice(&n);
+                    }
+                    rope_half(hq, start + t, inv);
                 }
                 for hk in k[t].chunks_mut(hd) {
-                    rope_half(hk, start + t, &self.inv_freq);
+                    if let Some(w) = &l.k_norm {
+                        let n = rms_norm(hk, w, c.eps);
+                        hk.copy_from_slice(&n);
+                    }
+                    rope_half(hk, start + t, inv);
                 }
                 st.k[li].extend_from_slice(&k[t]);
                 st.v[li].extend_from_slice(&v[t]);
             }
             let (kc, vc) = (&st.k[li], &st.v[li]);
+            let window = if l.sliding { c.sliding_window } else { None };
+            let softcap = c.attn_softcap;
             // Увага: кожна пара (токен, голова) незалежна → паралельно.
             let heads: Vec<Vec<f32>> = (0..t_n * nh)
                 .into_par_iter()
@@ -633,10 +1137,15 @@ impl HfModel {
                     let kvh = h / group;
                     let qh = &q[t][h * hd..(h + 1) * hd];
                     let n = start + t + 1; // каузальна маска
-                    let mut sc: Vec<f32> = (0..n)
+                    let j0 = window.map_or(0, |w| n.saturating_sub(w));
+                    let mut sc: Vec<f32> = (j0..n)
                         .map(|j| {
                             let kj = &kc[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd];
-                            qh.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale
+                            let s = qh.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
+                            match softcap {
+                                Some(cap) => cap * (s / cap).tanh(),
+                                None => s,
+                            }
                         })
                         .collect();
                     let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -646,7 +1155,8 @@ impl HfModel {
                         sum += *s;
                     }
                     let mut out = vec![0f32; hd];
-                    for (j, p) in sc.iter().enumerate() {
+                    for (jj, p) in sc.iter().enumerate() {
+                        let j = j0 + jj;
                         let w = p / sum;
                         let vj = &vc[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd];
                         for (o, vv) in out.iter_mut().zip(vj) {
@@ -660,14 +1170,18 @@ impl HfModel {
             if let Some(w) = &l.attn_sub_norm {
                 att = att.iter().map(|a| rms_norm(a, w, c.eps)).collect();
             }
-            for (x, o) in xs.iter_mut().zip(l.o.forward(&att)) {
+            let mut o = l.o.forward(&att);
+            if let Some(w) = &l.attn_out_norm {
+                o = o.iter().map(|a| rms_norm(a, w, c.eps)).collect();
+            }
+            for (x, o) in xs.iter_mut().zip(o) {
                 for (a, b) in x.iter_mut().zip(o) {
                     *a += b;
                 }
             }
             let hs: Vec<Vec<f32>> = xs
                 .iter()
-                .map(|x| rms_norm(x, &l.post_norm, c.eps))
+                .map(|x| rms_norm(x, &l.ffn_in_norm, c.eps))
                 .collect();
             let g = l.gate.forward(&hs);
             let u = l.up.forward(&hs);
@@ -679,7 +1193,11 @@ impl HfModel {
             if let Some(w) = &l.ffn_sub_norm {
                 mid = mid.iter().map(|m| rms_norm(m, w, c.eps)).collect();
             }
-            for (x, d) in xs.iter_mut().zip(l.down.forward(&mid)) {
+            let mut d = l.down.forward(&mid);
+            if let Some(w) = &l.ffn_out_norm {
+                d = d.iter().map(|a| rms_norm(a, w, c.eps)).collect();
+            }
+            for (x, d) in xs.iter_mut().zip(d) {
                 for (a, b) in x.iter_mut().zip(d) {
                     *a += b;
                 }
@@ -687,7 +1205,7 @@ impl HfModel {
         }
         st.tokens.extend_from_slice(tokens);
         let last = rms_norm(xs.last().unwrap(), &self.norm, c.eps);
-        self.lm_head.forward(&last)
+        self.head(&[last]).pop().unwrap()
     }
 
     /// Логіти для кожної позиції (лише для тестів і перевірки паритету).
@@ -695,13 +1213,13 @@ impl HfModel {
         let mut st = self.new_state();
         tokens
             .iter()
-            .map(|&t| self.forward_chunk(&mut st, &[t]))
+            .map(|&t| self.forward_chunk(&mut st, &[t], None))
             .collect()
     }
 }
 
 /// Завантажує лінійний шар: упакований тернарний (uint8), дійсний з тернаризацією на льоту
-/// (BitNet із master-вагами) або звичайний дійсний.
+/// (BitNet із master-вагами), дійсний квантизований до int8/int4 або як у файлі.
 fn load_linear(
     st: &Shards,
     cfg: &HfConfig,
@@ -709,6 +1227,7 @@ fn load_linear(
     in_dim: usize,
     out_dim: usize,
     mode: &mut ScaleMode,
+    quant: Option<Precision>,
 ) -> Result<HfLinear> {
     let wname = format!("{prefix}.weight");
     let t = st.get(&wname)?;
@@ -749,7 +1268,7 @@ fn load_linear(
             (w[r * in_dim + c] / s).round().clamp(-1.0, 1.0) as i8
         })?
     } else {
-        st.float_linear(&wname, in_dim, out_dim)?
+        st.float_or_quant(&wname, in_dim, out_dim, quant)?
     };
     let act_quant = cfg.bitnet;
     Ok(HfLinear {
@@ -863,6 +1382,7 @@ impl HfTokenizer {
             "<|end_of_text|>",
             "<|endoftext|>",
             "<|im_end|>",
+            "<end_of_turn>",
             "</s>",
         ] {
             if let Some(id) = tok.token_to_id(name) {

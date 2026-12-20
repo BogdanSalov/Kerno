@@ -808,6 +808,433 @@ impl Linear {
     }
 }
 
+
+// ---------- int4/int8-ваги × int8-активації (як Q4_0 × Q8_0 у llama.cpp) ----------
+
+/// Активації, квантизовані до int8 блоками по 32 (свій масштаб на блок): x ≈ q · d.
+pub struct ActQ8 {
+    pub q: Vec<i8>,
+    pub d: Vec<f32>,
+}
+
+/// Квантизує вектор (довжина кратна 32) блоками по 32 до int8 у [-127, 127].
+pub fn quantize_act_q8(x: &[f32]) -> ActQ8 {
+    debug_assert_eq!(x.len() % GROUP, 0);
+    let mut q = vec![0i8; x.len()];
+    let mut d = Vec::with_capacity(x.len() / GROUP);
+    for (xs, qs) in x.chunks(GROUP).zip(q.chunks_mut(GROUP)) {
+        let max = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let s = max / 127.0;
+        let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+        for (o, v) in qs.iter_mut().zip(xs) {
+            *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+        d.push(s);
+    }
+    ActQ8 { q, d }
+}
+
+/// Скалярний int4 × int8 (для CPU без AVX2 і для перевірки).
+fn dot_q4_q8_scalar(q: &[u8], scale: &[f32], a: &ActQ8, g0: usize) -> f32 {
+    let mut total = 0f32;
+    for (g, s) in scale.iter().enumerate() {
+        let bytes = &q[g * 16..g * 16 + 16];
+        let xs = &a.q[(g0 + g) * GROUP..(g0 + g + 1) * GROUP];
+        let mut acc = 0i32;
+        for j in 0..16 {
+            acc += ((bytes[j] & 0x0F) as i32 - 8) * xs[j] as i32
+                + ((bytes[j] >> 4) as i32 - 8) * xs[j + 16] as i32;
+        }
+        total += s * a.d[g0 + g] * acc as f32;
+    }
+    total
+}
+
+fn dot_i8_q8_scalar(w: &[i8], a: &ActQ8) -> f32 {
+    let mut total = 0f32;
+    for (g, (ws, xs)) in w.chunks(GROUP).zip(a.q.chunks(GROUP)).enumerate() {
+        let acc: i32 = ws.iter().zip(xs).map(|(&p, &q)| p as i32 * q as i32).sum();
+        total += a.d[g] * acc as f32;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mul_sum_i8_pairs(
+    w: std::arch::x86_64::__m256i,
+    x: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    // |w| (u8) × (x зі знаком w) (i8) → пари i16 → i32 → f32. Добутки ≤ 127·127, сума пари < 32767.
+    let ax = _mm256_sign_epi8(w, w);
+    let sy = _mm256_sign_epi8(x, w);
+    let dot = _mm256_maddubs_epi16(ax, sy);
+    _mm256_cvtepi32_ps(_mm256_madd_epi16(dot, _mm256_set1_epi16(1)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let mut out = [0f32; 8];
+    unsafe { _mm256_storeu_ps(out.as_mut_ptr(), v) };
+    out.iter().sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q4_q8_avx2(q: &[u8], scale: &[f32], xq: &[i8], xd: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let m4 = _mm_set1_epi8(0x0F);
+    let off = _mm256_set1_epi8(8);
+    let mut acc = _mm256_setzero_ps();
+    for g in 0..scale.len() {
+        // SAFETY: q має 16 байтів на групу, xq — 32 значення на групу (перевірено викликачем).
+        let b = unsafe { _mm_loadu_si128(q.as_ptr().add(g * 16) as *const __m128i) };
+        let lo = _mm_and_si128(b, m4);
+        let hi = _mm_and_si128(_mm_srli_epi16(b, 4), m4);
+        let w = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), off);
+        let x = unsafe { _mm256_loadu_si256(xq.as_ptr().add(g * 32) as *const __m256i) };
+        let p = unsafe { mul_sum_i8_pairs(w, x) };
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(p, _mm256_set1_ps(scale[g] * xd[g])));
+    }
+    unsafe { hsum_ps(acc) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_q8_avx2(w: &[i8], xq: &[i8], xd: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_ps();
+    for g in 0..xd.len() {
+        // SAFETY: w і xq мають по 32 значення на групу.
+        let wv = unsafe { _mm256_loadu_si256(w.as_ptr().add(g * 32) as *const __m256i) };
+        let x = unsafe { _mm256_loadu_si256(xq.as_ptr().add(g * 32) as *const __m256i) };
+        let p = unsafe { mul_sum_i8_pairs(wv, x) };
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(p, _mm256_set1_ps(xd[g])));
+    }
+    unsafe { hsum_ps(acc) }
+}
+
+fn has_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static FMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FMA.get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// Рядок int4 × 4 входи одразу: група ваг розпаковується один раз (prefill і навчання).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_q8_x4(q: &[u8], scale: &[f32], a: [&ActQ8; 4]) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let m4 = _mm_set1_epi8(0x0F);
+    let off = _mm256_set1_epi8(8);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for g in 0..scale.len() {
+        // SAFETY: 16 байтів ваг і 32 активації на групу (перевірено викликачем).
+        let b = unsafe { _mm_loadu_si128(q.as_ptr().add(g * 16) as *const __m128i) };
+        let lo = _mm_and_si128(b, m4);
+        let hi = _mm_and_si128(_mm_srli_epi16(b, 4), m4);
+        let w = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), off);
+        let aw = _mm256_sign_epi8(w, w);
+        for k in 0..4 {
+            let x = unsafe { _mm256_loadu_si256(a[k].q.as_ptr().add(g * 32) as *const __m256i) };
+            let sy = _mm256_sign_epi8(x, w);
+            let p = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones));
+            acc[k] = _mm256_fmadd_ps(p, _mm256_set1_ps(scale[g] * a[k].d[g]), acc[k]);
+        }
+    }
+    let mut out = [0f32; 4];
+    for k in 0..4 {
+        out[k] = unsafe { hsum_ps(acc[k]) };
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_q8_x4(w: &[i8], a: [&ActQ8; 4]) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for g in 0..w.len() / 32 {
+        // SAFETY: по 32 значення на групу.
+        let wv = unsafe { _mm256_loadu_si256(w.as_ptr().add(g * 32) as *const __m256i) };
+        let aw = _mm256_sign_epi8(wv, wv);
+        for k in 0..4 {
+            let x = unsafe { _mm256_loadu_si256(a[k].q.as_ptr().add(g * 32) as *const __m256i) };
+            let sy = _mm256_sign_epi8(x, wv);
+            let p = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones));
+            acc[k] = _mm256_fmadd_ps(p, _mm256_set1_ps(a[k].d[g]), acc[k]);
+        }
+    }
+    let mut out = [0f32; 4];
+    for k in 0..4 {
+        out[k] = unsafe { hsum_ps(acc[k]) };
+    }
+    out
+}
+
+impl Linear {
+    /// Чи підтримує шар множення на int8-активації ([`Linear::forward_batch_q8`]).
+    pub fn supports_q8(&self) -> bool {
+        matches!(self.weights, Weights::Int4 { .. } | Weights::Int8 { .. })
+            && self.in_dim % GROUP == 0
+    }
+
+    /// y = W x для int4/int8-ваг з активаціями, квантизованими до int8 блоками по 32:
+    /// цілочисельний добуток (на AVX2 — 32 множення за інструкцію). Для інших ваг — як `forward_batch`.
+    pub fn forward_batch_q8(&self, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        if !self.supports_q8() {
+            return self.forward_batch(xs);
+        }
+        let acts: Vec<ActQ8> = xs.iter().map(|x| quantize_act_q8(x)).collect();
+        let n = self.in_dim;
+        let gpr = n / GROUP;
+        let avx2 = has_avx2();
+        let fma = has_fma();
+        // Блоки: 16 рядків ваг × 4 входи, щоб і ваги, і активації лишались у кеші L1.
+        let t_n = xs.len();
+        let row_block = |r: usize, ts: std::ops::Range<usize>, out: &mut [f32]| match &self.weights {
+            Weights::Int4 { q, scale } => {
+                let (qr, sr) = (&q[r * gpr * 16..(r + 1) * gpr * 16], &scale[r * gpr..(r + 1) * gpr]);
+                let mut t = ts.start;
+                #[cfg(target_arch = "x86_64")]
+                if fma {
+                    while t + 4 <= ts.end {
+                        // SAFETY: AVX2 і FMA перевірено під час виконання, розміри — за побудовою.
+                        let o = unsafe { dot_q4_q8_x4(qr, sr, [&acts[t], &acts[t + 1], &acts[t + 2], &acts[t + 3]]) };
+                        out[t..t + 4].copy_from_slice(&o);
+                        t += 4;
+                    }
+                }
+                for t in t..ts.end {
+                    let a = &acts[t];
+                    out[t] = if avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            // SAFETY: AVX2 перевірено під час виконання, розміри — за побудовою.
+                            unsafe { dot_q4_q8_avx2(qr, sr, &a.q, &a.d) }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        dot_q4_q8_scalar(qr, sr, a, 0)
+                    } else {
+                        dot_q4_q8_scalar(qr, sr, a, 0)
+                    };
+                }
+            }
+            Weights::Int8 { q, scale } => {
+                let wr = &q[r * n..(r + 1) * n];
+                let mut t = ts.start;
+                #[cfg(target_arch = "x86_64")]
+                if fma {
+                    while t + 4 <= ts.end {
+                        // SAFETY: як вище.
+                        let o = unsafe { dot_i8_q8_x4(wr, [&acts[t], &acts[t + 1], &acts[t + 2], &acts[t + 3]]) };
+                        for k in 0..4 {
+                            out[t + k] = o[k] * scale[r];
+                        }
+                        t += 4;
+                    }
+                }
+                for t in t..ts.end {
+                    let a = &acts[t];
+                    let d = if avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            // SAFETY: як вище.
+                            unsafe { dot_i8_q8_avx2(wr, &a.q, &a.d) }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        dot_i8_q8_scalar(wr, a)
+                    } else {
+                        dot_i8_q8_scalar(wr, a)
+                    };
+                    out[t] = d * scale[r];
+                }
+            }
+            _ => unreachable!(),
+        };
+        const RB: usize = 16;
+        const TB: usize = 4;
+        let block = |c: usize| -> Vec<Vec<f32>> {
+            let rows = c * RB..((c + 1) * RB).min(self.out_dim);
+            let mut outs = vec![vec![0f32; t_n]; rows.len()];
+            for t0 in (0..t_n).step_by(TB) {
+                let ts = t0..(t0 + TB).min(t_n);
+                for (o, r) in outs.iter_mut().zip(rows.clone()) {
+                    row_block(r, ts.clone(), o);
+                }
+            }
+            outs
+        };
+        let nb = self.out_dim.div_ceil(RB);
+        let cols: Vec<Vec<f32>> = if self.params() * t_n >= PAR_MIN_WORK {
+            (0..nb).into_par_iter().flat_map_iter(block).collect()
+        } else {
+            (0..nb).flat_map(block).collect()
+        };
+        transpose(cols, xs.len(), self.out_dim)
+    }
+
+    /// Рядок ваг r у f32 (наприклад, ембедінг із квантизованої спільної матриці `lm_head`).
+    pub fn row_f32(&self, r: usize) -> Vec<f32> {
+        let n = self.in_dim;
+        match &self.weights {
+            Weights::F32(w) => w[r * n..(r + 1) * n].to_vec(),
+            _ => {
+                let mut v = vec![0f32; n];
+                self.decode_row_range(r, 0, &mut v);
+                v
+            }
+        }
+    }
+
+    /// Розпаковує ваги рядка r у стовпцях c0..c0 + out.len() у f32.
+    pub fn decode_row_range(&self, r: usize, c0: usize, out: &mut [f32]) {
+        let n = self.in_dim;
+        let base = r * n + c0;
+        match &self.weights {
+            Weights::F32(w) => out.copy_from_slice(&w[base..base + out.len()]),
+            Weights::F64(w) => out.iter_mut().zip(&w[base..]).for_each(|(o, v)| *o = *v as f32),
+            Weights::Bf16(w) => out.iter_mut().zip(&w[base..]).for_each(|(o, v)| *o = bf16_to_f32(*v)),
+            Weights::F16(w) => out.iter_mut().zip(&w[base..]).for_each(|(o, v)| *o = f16::from_bits(*v).to_f32()),
+            Weights::Int8 { q, scale } => {
+                let s = scale[r];
+                out.iter_mut().zip(&q[base..]).for_each(|(o, v)| *o = *v as f32 * s);
+            }
+            Weights::Int4 { q, scale } if c0 % GROUP == 0 && out.len() % GROUP == 0 => {
+                let g0 = base / GROUP;
+                for (gi, o) in out.chunks_exact_mut(GROUP).enumerate() {
+                    let g = g0 + gi;
+                    let s = scale[g];
+                    let bytes = &q[g * 16..g * 16 + 16];
+                    for j in 0..16 {
+                        o[j] = ((bytes[j] & 0x0F) as f32 - 8.0) * s;
+                        o[j + 16] = ((bytes[j] >> 4) as f32 - 8.0) * s;
+                    }
+                }
+            }
+            _ => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = self.weight(base + i);
+                }
+            }
+        }
+    }
+
+    /// dx = Wᵀ·dy для кількох векторів (зворотний прохід крізь заморожений шар).
+    /// Блоками: стовпці ваг ділять потоки, рядки розпаковуються панелями по 32, а частина
+    /// акумулятора кожного входу лишається в L1. Пам'ять під f32-копію ваг не потрібна.
+    pub fn backward_input(&self, dys: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        const CB: usize = 256;
+        const RP: usize = 32;
+        let n = self.in_dim;
+        let t_n = dys.len();
+        let nb = n.div_ceil(CB);
+        let blocks: Vec<Vec<f32>> = (0..nb)
+            .into_par_iter()
+            .map(|cb| {
+                let c0 = cb * CB;
+                let w = CB.min(n - c0);
+                let mut acc = vec![0f32; t_n * w];
+                let mut panel = vec![0f32; RP * w];
+                for r0 in (0..self.out_dim).step_by(RP) {
+                    let rows = RP.min(self.out_dim - r0);
+                    for i in 0..rows {
+                        self.decode_row_range(r0 + i, c0, &mut panel[i * w..(i + 1) * w]);
+                    }
+                    for (t, dy) in dys.iter().enumerate() {
+                        let a = &mut acc[t * w..(t + 1) * w];
+                        for i in 0..rows {
+                            let g = dy[r0 + i];
+                            if g != 0.0 {
+                                for (x, p) in a.iter_mut().zip(&panel[i * w..(i + 1) * w]) {
+                                    *x += g * p;
+                                }
+                            }
+                        }
+                    }
+                }
+                acc
+            })
+            .collect();
+        let mut out = vec![vec![0f32; n]; t_n];
+        for (cb, acc) in blocks.iter().enumerate() {
+            let c0 = cb * CB;
+            let w = CB.min(n - c0);
+            for (t, o) in out.iter_mut().enumerate() {
+                o[c0..c0 + w].copy_from_slice(&acc[t * w..(t + 1) * w]);
+            }
+        }
+        out
+    }
+
+    /// Квантизований шар int8/int4 з рядків, які дає `row(r, buf)` (наприклад, читає bf16 з файлу).
+    /// Будується пострічково й паралельно: повна f32-копія матриці не потрібна.
+    pub fn quantize_rows(
+        in_dim: usize,
+        out_dim: usize,
+        p: Precision,
+        row: impl Fn(usize, &mut [f32]) + Sync,
+    ) -> anyhow::Result<Linear> {
+        anyhow::ensure!(in_dim % GROUP == 0, "in_dim {in_dim} не кратний {GROUP}");
+        let weights = match p {
+            Precision::Int8 => {
+                let mut q = vec![0i8; in_dim * out_dim];
+                let mut scale = vec![0f32; out_dim];
+                q.par_chunks_mut(in_dim)
+                    .zip(scale.par_iter_mut())
+                    .enumerate()
+                    .for_each_init(
+                        || vec![0f32; in_dim],
+                        |buf, (r, (qr, s))| {
+                            row(r, buf);
+                            let max = buf.iter().fold(0f32, |m, v| m.max(v.abs()));
+                            *s = if max == 0.0 { 1.0 } else { max / 127.0 };
+                            for (o, v) in qr.iter_mut().zip(buf.iter()) {
+                                *o = (v / *s).round().clamp(-127.0, 127.0) as i8;
+                            }
+                        },
+                    );
+                Weights::Int8 { q: q.into(), scale: scale.into() }
+            }
+            Precision::Int4 => {
+                let gpr = in_dim / GROUP;
+                let mut q = vec![0x88u8; out_dim * gpr * 16];
+                let mut scale = vec![0f32; out_dim * gpr];
+                q.par_chunks_mut(gpr * 16)
+                    .zip(scale.par_chunks_mut(gpr))
+                    .enumerate()
+                    .for_each_init(
+                        || vec![0f32; in_dim],
+                        |buf, (r, (qr, sr))| {
+                            row(r, buf);
+                            for (g, vals) in buf.chunks(GROUP).enumerate() {
+                                let s = best_int4_scale(vals);
+                                sr[g] = s;
+                                for (k, v) in vals.iter().enumerate() {
+                                    let nib = ((v / s).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                                    let b = &mut qr[g * 16 + k % 16];
+                                    *b = if k < 16 { (*b & 0xF0) | nib } else { (*b & 0x0F) | (nib << 4) };
+                                }
+                            }
+                        },
+                    );
+                Weights::Int4 { q: q.into(), scale: scale.into() }
+            }
+            _ => anyhow::bail!("quantize_rows: лише int8 або int4"),
+        };
+        Linear::from_raw(in_dim, out_dim, weights)
+    }
+}
+
 /// Підбір масштабу групи з відсіканням викидів (clip search, як у AWQ/OmniQuant):
 /// пробуємо кілька порогів і беремо той, що дає найменшу квадратичну помилку.
 fn best_int4_scale(g: &[f32]) -> f32 {
@@ -868,6 +1295,34 @@ mod tests {
         let dense = Linear::from_weights(64, 48, t.weights_f32());
         assert!(rel_err(&dense.forward(&x), &t.forward(&x)) < 1e-5);
         assert!(t.bytes() * 10 < l.bytes());
+    }
+
+    #[test]
+    fn q8_kernels_match_dequantized() {
+        let mut rng = Rng::new(5);
+        let l = Linear::new(128, 40, &mut rng);
+        let xs: Vec<Vec<f32>> = (0..7).map(|_| rng.normal_vec(128, 1.0)).collect();
+        for p in [Precision::Int8, Precision::Int4] {
+            let q = l.quantized(p);
+            let want = q.forward_batch(&xs);
+            let got = q.forward_batch_q8(&xs);
+            for (a, b) in got.iter().zip(&want) {
+                assert!(rel_err(b, a) < 0.02, "{p:?}: {}", rel_err(b, a));
+            }
+            // Пострічкова квантизація дає ті самі ваги, що й quantized().
+            let w = l.weights_f32();
+            let r = Linear::quantize_rows(128, 40, p, |r, buf| buf.copy_from_slice(&w[r * 128..(r + 1) * 128])).unwrap();
+            assert_eq!(r.weights_f32(), q.weights_f32());
+            assert_eq!(r.row_f32(3), q.weights_f32()[3 * 128..4 * 128].to_vec());
+            // dx = Wᵀ dy
+            let dy = rng.normal_vec(40, 1.0);
+            let dx = q.backward_input(std::slice::from_ref(&dy));
+            let wf = q.weights_f32();
+            for c in [0usize, 17, 127] {
+                let e: f32 = (0..40).map(|r| wf[r * 128 + c] * dy[r]).sum();
+                assert!((dx[0][c] - e).abs() < 1e-3);
+            }
+        }
     }
 }
 

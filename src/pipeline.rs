@@ -14,7 +14,10 @@ use crate::agent::tasks::{Task, TaskStore};
 use crate::agent::tools::{self, now_line, run_tool, ToolEnv, ToolOutcome, ToolSpec};
 use crate::agent::{system_prompt, AgentReply, AgentRun, AgentStatus, HfLlm, Limits};
 use crate::checkpoint;
-use crate::hf::{sample, HfModel, HfState, HfTokenizer, Sampling, ScaleMode};
+use crate::hf::{sample, HfModel, HfQuant, HfState, HfTokenizer, Sampling, ScaleMode};
+use crate::hf_lora::HfLora;
+use crate::pool::{HfPool, RolesConfig};
+use crate::router::{route_role, Role};
 use crate::memory::{
     embed_text, extract_facts, ConsolidationReport, Fact, MemoryStore, Recalled, WriteOutcome,
 };
@@ -64,6 +67,8 @@ pub struct EngineConfig {
     pub hf: Option<HfOptions>,
     /// Агент: робоча тека, ліміти, семплінг.
     pub agent: AgentConfig,
+    /// Ролі моделей (розмова / код) і довантаження за потреби.
+    pub roles: RolesConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +130,8 @@ pub struct HfOptions {
     pub system: Option<String>,
     /// Максимум нових токенів у відповіді.
     pub max_new: usize,
+    /// Квантизація дійсних ваг під час завантаження (int4 — щоб 7–9B влізли в ~5 ГБ).
+    pub quant: HfQuant,
 }
 
 /// Завантажена HF-модель з токенізатором.
@@ -145,12 +152,13 @@ pub struct HfInfo {
     pub chat_template: bool,
 }
 
-struct HfSession {
-    state: HfState,
-    /// Діалог: (роль, текст). Контекст пам'яті й пошуку додається лише до поточного запиту,
-    /// тож префікс попередніх реплік не змінюється, і його K/V беруться з кешу.
-    history: Vec<(String, String)>,
-    rng: Rng,
+/// Ролі моделей і що зараз у пам'яті.
+#[derive(Clone, Debug, Serialize)]
+pub struct RolesInfo {
+    pub chat: Option<String>,
+    pub code: Option<String>,
+    pub loaded: Vec<String>,
+    pub keep_loaded: crate::pool::KeepLoaded,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -188,6 +196,9 @@ pub struct ChatReply {
     /// Результати пошуку в інтернеті, якщо він був.
     pub web: Option<WebResult>,
     pub stats: TurnStats,
+    /// Яка готова модель відповідала (None — гібрид Kerno) і в якій ролі.
+    pub model: Option<String>,
+    pub role: Option<Role>,
 }
 
 struct UserSession {
@@ -204,10 +215,20 @@ struct UserSession {
     ds: State,
     /// Останній згенерований токен, який ще не поданий у стан.
     pending: Option<u32>,
-    hf: Option<HfSession>,
+    /// Діалог з готовими моделями: (роль, текст), спільний для всіх моделей. Контекст пам'яті
+    /// й пошуку додається лише до поточного запиту, тож префікс попередніх реплік не змінюється,
+    /// і його K/V беруться з кешу.
+    hf_history: Vec<(String, String)>,
+    /// Кеш K/V окремо для кожної моделі (ключ — ім'я моделі).
+    hf_kv: HashMap<String, HfState>,
+    hf_rng: Rng,
+    /// Активні LoRA-адаптери користувача для кожної HF-моделі (None — адаптера немає).
+    hf_lora: HashMap<String, Option<(u32, Arc<HfLora>)>>,
     /// Агент: окремий кеш K/V (свій системний промпт), незавершене завдання й генератор.
-    agent_state: Option<HfState>,
+    agent_kv: HashMap<String, HfState>,
     agent_run: Option<AgentRun>,
+    /// Модель, на якій виконується незавершене завдання агента.
+    agent_model: Option<String>,
     agent_rng: Rng,
 }
 
@@ -224,10 +245,11 @@ pub struct Engine {
     web: Option<Arc<WebClient>>,
     pub tokenizer: Arc<Tokenizer>,
     pub trained: bool,
-    pub hf: Option<Arc<HfBundle>>,
+    /// Готові моделі з Hugging Face за ролями (порожньо — відповідає гібрид Kerno).
+    pub pool: HfPool,
     users: HashMap<String, UserSession>,
     /// Байти кожного токена HF-моделі для constrained decoding (будується при першому запуску агента).
-    agent_vocab: Option<Arc<Vec<Vec<u8>>>>,
+    agent_vocab: HashMap<String, Arc<Vec<Vec<u8>>>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -249,6 +271,7 @@ pub struct ModelInfo {
     /// Якщо працює готова модель з Hugging Face — її параметри.
     pub hf: Option<HfInfo>,
     pub agent: AgentInfo,
+    pub roles: RolesInfo,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -272,31 +295,36 @@ pub fn sanitize_user(id: &str) -> String {
 
 impl Engine {
     pub fn new(mut cfg: EngineConfig) -> anyhow::Result<Self> {
-        let hf = match &cfg.hf {
-            Some(o) => {
-                let t0 = Instant::now();
-                let model = HfModel::load(&o.dir, o.scale)?;
-                let tok = HfTokenizer::load(&o.dir, &model.cfg)?;
-                tracing::info!(
-                    "HF-модель {} ({}, {:.2}B параметрів, ваги {:.0} МБ) завантажена за {:.1} с",
-                    o.dir.display(),
-                    model.cfg.architecture,
-                    model.total_params() as f64 / 1e9,
-                    model.weight_bytes() as f64 / 1e6,
-                    t0.elapsed().as_secs_f32()
-                );
-                // Гібрид у цьому режимі не відповідає: беремо найменший пресет, щоб не займати пам'ять.
-                cfg.checkpoint = None;
-                cfg.draft_checkpoint = None;
-                cfg.model_config = Config::preset("tiny", crate::tokenizer::VOCAB, MEM_DIM);
-                Some(Arc::new(HfBundle {
-                    model,
-                    tok,
-                    opts: o.clone(),
-                }))
+        let mut pool = HfPool::new(cfg.roles.keep_loaded);
+        let chat_hf = cfg.hf.is_some();
+        if let Some(o) = &cfg.hf {
+            let name = if cfg.roles.chat_name.is_empty() {
+                o.dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "hf".into())
+            } else {
+                cfg.roles.chat_name.clone()
+            };
+            let idx = pool.add(name, o.clone(), Some(Role::Chat));
+            pool.put(idx, crate::pool::load_bundle(o)?);
+            // Гібрид у цьому режимі не відповідає: беремо найменший пресет, щоб не займати пам'ять.
+            cfg.checkpoint = None;
+            cfg.draft_checkpoint = None;
+            cfg.model_config = Config::preset("tiny", crate::tokenizer::VOCAB, MEM_DIM);
+        }
+        if let Some((name, o)) = &cfg.roles.code {
+            if pool.find(name).is_some() {
+                // Та сама модель для розмови й коду.
+                let i = pool.find(name).unwrap();
+                if pool.role_slot(Role::Code).is_none() && pool.slots[i].role == Some(Role::Chat) {
+                    tracing::info!("модель {name} відповідає і на розмову, і на код");
+                }
+            } else {
+                pool.add(name.clone(), o.clone(), Some(Role::Code));
+                tracing::info!("модель для коду: {name} (завантажиться за першого запиту про код)");
             }
-            None => None,
-        };
+        }
         let (base, target, tokenizer) = match &cfg.checkpoint {
             Some(dir) => {
                 // Ваги відображаються з файлу (mmap); квантизована копія будується пошарово.
@@ -369,15 +397,15 @@ impl Engine {
                 root: cfg.adapters_dir.clone(),
             },
             base_f32: base.map(Arc::new),
-            trained: cfg.checkpoint.is_some() || hf.is_some(),
-            hf,
+            trained: cfg.checkpoint.is_some() || chat_hf,
+            pool,
             cfg,
             target: Arc::new(target),
             draft: Arc::new(draft),
             target_f32_bytes,
             tokenizer: Arc::new(tokenizer),
             users: HashMap::new(),
-            agent_vocab: None,
+            agent_vocab: HashMap::new(),
         })
     }
 
@@ -408,7 +436,7 @@ impl Engine {
                     (c, h, t)
                 })
                 .collect(),
-            hf: self.hf.as_ref().map(|h| HfInfo {
+            hf: self.primary_hf().map(|h| HfInfo {
                 dir: h.opts.dir.display().to_string(),
                 config: h.model.cfg.clone(),
                 total_params: h.model.total_params(),
@@ -417,8 +445,9 @@ impl Engine {
                 sampling: h.opts.sampling.clone(),
                 chat_template: h.tok.has_template(),
             }),
+            roles: self.roles_info(),
             agent: AgentInfo {
-                available: self.hf.is_some(),
+                available: !self.pool.slots.is_empty(),
                 tools: tools::specs(self.web.is_some(), self.cfg.agent.code.is_some()),
                 max_steps: self.cfg.agent.limits.max_steps,
                 auto_approve: self.cfg.agent.limits.auto_approve,
@@ -478,9 +507,18 @@ impl Engine {
                 accept_ema: 0.5,
                 spec_on: true,
                 pending: None,
-                hf: None,
-                agent_state: None,
+                hf_history: vec![],
+                hf_kv: HashMap::new(),
+                hf_rng: Rng::new(
+                    self.cfg.seed
+                        ^ user
+                            .bytes()
+                            .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)),
+                ),
+                hf_lora: HashMap::new(),
+                agent_kv: HashMap::new(),
                 agent_run: None,
+                agent_model: None,
                 agent_rng: Rng::new(self.cfg.seed ^ 0xa9e7),
             };
             self.users.insert(user.to_string(), s);
@@ -503,6 +541,10 @@ impl Engine {
             s.accept_ema = 0.5;
             s.spec_on = true;
             s.pending = None;
+            // Кеш K/V рахувався зі старим адаптером (він змінює q і v) — скидаємо.
+            s.hf_lora.clear();
+            s.hf_kv.clear();
+            s.agent_kv.clear();
         }
     }
 
@@ -517,12 +559,46 @@ impl Engine {
             .feedback(&sanitize_user(user_id), turn_id, rating, correction)
     }
 
+    /// Сховище LoRA-адаптерів HF-моделі: `<adapters_root>/<модель>/`.
+    pub fn adapter_store(&self, model: &str) -> AdapterStore {
+        let root = self
+            .cfg
+            .roles
+            .adapters_root
+            .clone()
+            .unwrap_or_else(|| self.cfg.adapters_dir.clone());
+        AdapterStore {
+            root: root.join(sanitize_user(model)),
+        }
+    }
+
+    /// Адаптери якої моделі показувати: вказаної, розмовної HF-моделі або гібрида.
+    fn store_for(&self, model: Option<&str>) -> AdapterStore {
+        let name = model
+            .filter(|m| !m.is_empty() && self.pool.find(m).is_some())
+            .map(String::from)
+            .or_else(|| {
+                self.pool
+                    .role_slot(Role::Chat)
+                    .map(|i| self.pool.slots[i].name.clone())
+            });
+        match name {
+            Some(n) => self.adapter_store(&n),
+            None => self.adapters.clone(),
+        }
+    }
+
     pub fn adapters_info(&self, user_id: &str) -> AdaptersInfo {
+        self.adapters_info_for(user_id, None)
+    }
+
+    pub fn adapters_info_for(&self, user_id: &str, model: Option<&str>) -> AdaptersInfo {
         let user = sanitize_user(user_id);
-        let st = self.adapters.state(&user);
+        let store = self.store_for(model);
+        let st = store.state(&user);
         AdaptersInfo {
             active: st.active,
-            versions: self.adapters.list(&user),
+            versions: store.list(&user),
         }
     }
 
@@ -531,15 +607,164 @@ impl Engine {
         user_id: &str,
         to: Option<u32>,
     ) -> anyhow::Result<Option<u32>> {
+        self.rollback_adapter_for(user_id, to, None)
+    }
+
+    pub fn rollback_adapter_for(
+        &mut self,
+        user_id: &str,
+        to: Option<u32>,
+        model: Option<&str>,
+    ) -> anyhow::Result<Option<u32>> {
         let user = sanitize_user(user_id);
-        let v = self.adapters.rollback(&user, to)?;
+        let v = self.store_for(model).rollback(&user, to)?;
         self.reload_user_models(&user);
         Ok(v)
     }
 
+    // ------------------------------------------------------------ ролі моделей
+
+    /// Розмовна модель, якщо вона завантажена, інакше будь-яка завантажена.
+    pub fn primary_hf(&self) -> Option<Arc<HfBundle>> {
+        self.pool
+            .role_slot(Role::Chat)
+            .and_then(|i| self.pool.loaded(i))
+            .or_else(|| (0..self.pool.slots.len()).find_map(|i| self.pool.loaded(i)))
+    }
+
+    pub fn roles_info(&self) -> RolesInfo {
+        let name = |r| self.pool.role_slot(r).map(|i| self.pool.slots[i].name.clone());
+        RolesInfo {
+            chat: name(Role::Chat),
+            code: name(Role::Code),
+            loaded: self.pool.loaded_names(),
+            keep_loaded: self.pool.keep,
+        }
+    }
+
+    /// Завантажені HF-моделі: (ім'я, модель, тека адаптерів) — для фонового донавчання LoRA.
+    pub fn loaded_hf(&self) -> Vec<(String, Arc<HfBundle>, PathBuf)> {
+        (0..self.pool.slots.len())
+            .filter_map(|i| {
+                let n = self.pool.slots[i].name.clone();
+                let root = self.adapter_store(&n).root;
+                self.pool.loaded(i).map(|b| (n, b, root))
+            })
+            .collect()
+    }
+
+    /// Вивантажує всі HF-моделі (перед завантаженням іншої основної моделі).
+    pub fn unload_hf(&mut self) {
+        self.pool.unload_all();
+        for s in self.users.values_mut() {
+            s.hf_kv.clear();
+            s.agent_kv.clear();
+        }
+    }
+
+    /// Яка HF-модель відповідає: вказана в запиті (`chat`, `code`, ім'я моделі або `auto`),
+    /// або за роутером ролей. None — відповідає гібрид Kerno.
+    fn pick_slot(
+        &mut self,
+        requested: Option<&str>,
+        text: &str,
+        agent: bool,
+    ) -> anyhow::Result<Option<(usize, Role)>> {
+        let req = requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        let role = match req {
+            Some(r) if r.eq_ignore_ascii_case("chat") => Role::Chat,
+            Some(r) if r.eq_ignore_ascii_case("code") => Role::Code,
+            Some(name) => {
+                if let Some(i) = self.pool.find(name) {
+                    return Ok(Some((i, self.pool.slots[i].role.unwrap_or(Role::Chat))));
+                }
+                let entry = crate::models::scan(self.cfg.roles.models_dir.as_deref())
+                    .into_iter()
+                    .find(|m| m.name == name)
+                    .ok_or_else(|| anyhow::anyhow!("модель «{name}» не знайдено в теці моделей"))?;
+                anyhow::ensure!(
+                    entry.kind == crate::models::Kind::Hf,
+                    "для окремого повідомлення можна вибрати лише готову модель (HF); «{name}» — {:?}",
+                    entry.kind
+                );
+                let template = self
+                    .cfg
+                    .hf
+                    .clone()
+                    .or_else(|| self.cfg.roles.code.as_ref().map(|c| c.1.clone()))
+                    .ok_or_else(|| anyhow::anyhow!("немає параметрів HF-моделей"))?;
+                let opts = HfOptions {
+                    dir: entry.dir.clone().expect("тека моделі"),
+                    ..template
+                };
+                let i = self.pool.add(entry.name, opts, None);
+                return Ok(Some((i, Role::Chat)));
+            }
+            None => route_role(text, agent, self.cfg.agent.code.is_some()),
+        };
+        let slot = match role {
+            Role::Chat => self.pool.role_slot(Role::Chat),
+            Role::Code => self
+                .pool
+                .role_slot(Role::Code)
+                .or_else(|| self.pool.role_slot(Role::Chat)),
+        };
+        // Агенту потрібна готова модель: якщо розмовна — гібрид, беремо модель для коду.
+        let slot = if agent {
+            slot.or_else(|| self.pool.role_slot(Role::Code))
+                .or_else(|| (!self.pool.slots.is_empty()).then_some(0))
+        } else {
+            slot
+        };
+        Ok(slot.map(|i| (i, role)))
+    }
+
+    /// Модель зі слота (довантажується за потреби; кеші K/V вивантажених моделей скидаються).
+    fn acquire(&mut self, idx: usize) -> anyhow::Result<Arc<HfBundle>> {
+        let (b, evicted) = self.pool.acquire(idx)?;
+        for name in evicted {
+            self.agent_vocab.remove(&name);
+            for s in self.users.values_mut() {
+                s.hf_kv.remove(&name);
+                s.agent_kv.remove(&name);
+            }
+        }
+        Ok(b)
+    }
+
+    /// Активний LoRA-адаптер користувача для HF-моделі (кешується в сесії).
+    fn user_lora(&mut self, user: &str, name: &str, hf: &HfBundle) -> Option<(u32, Arc<HfLora>)> {
+        let store = self.adapter_store(name);
+        let sess = self.session(user);
+        if let Some(c) = sess.hf_lora.get(name) {
+            return c.clone();
+        }
+        let v = match HfLora::load_active(&store, user, &hf.model) {
+            Ok(x) => x.map(|(v, l)| (v, Arc::new(l))),
+            Err(e) => {
+                tracing::warn!("адаптер {user} для {name} не завантажився: {e:#}; використовую базову модель");
+                None
+            }
+        };
+        sess.hf_lora.insert(name.to_string(), v.clone());
+        v
+    }
+
     pub fn chat(&mut self, user_id: &str, message: &str) -> anyhow::Result<ChatReply> {
-        if let Some(hf) = self.hf.clone() {
-            return self.chat_hf(&hf, user_id, message);
+        self.chat_with(user_id, message, None)
+    }
+
+    /// Репліка; `model` — `auto` (за роутером), `chat`, `code` або ім'я моделі з теки моделей.
+    pub fn chat_with(
+        &mut self,
+        user_id: &str,
+        message: &str,
+        model: Option<&str>,
+    ) -> anyhow::Result<ChatReply> {
+        if let Some((idx, role)) = self.pick_slot(model, message, false)? {
+            return self.chat_hf(idx, role, user_id, message);
         }
         let user = sanitize_user(user_id);
         let started = Instant::now();
@@ -690,6 +915,7 @@ impl Engine {
                 memory: mem_texts.clone(),
                 rating: None,
                 correction: None,
+                model: None,
             },
         )?;
 
@@ -707,6 +933,8 @@ impl Engine {
             recalled,
             memory_writes,
             web: web_result,
+            model: None,
+            role: None,
             stats: TurnStats {
                 speculative: spec_on,
                 generated_tokens: res.tokens.len(),
@@ -727,20 +955,21 @@ impl Engine {
     /// діалогу беруться з кешу попередньої репліки.
     fn chat_hf(
         &mut self,
-        hf: &HfBundle,
+        idx: usize,
+        role: Role,
         user_id: &str,
         message: &str,
     ) -> anyhow::Result<ChatReply> {
         let user = sanitize_user(user_id);
         let started = Instant::now();
+        let hf_arc = self.acquire(idx)?;
+        let hf = &*hf_arc;
+        let name = self.pool.slots[idx].name.clone();
+        let lora = self.user_lora(&user, &name, hf);
         let cfg = self.cfg.clone();
         let path = self.memory_path(&user);
         let log = self.sessions.clone();
         let web = self.web.clone();
-        let seed = cfg.seed
-            ^ user
-                .bytes()
-                .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
         let sess = self.session(&user);
 
         let r = route(message);
@@ -782,11 +1011,13 @@ impl Engine {
             format!("{context}\nЗапит: {message}")
         };
 
-        let hs = sess.hf.get_or_insert_with(|| HfSession {
-            state: hf.model.new_state(),
-            history: vec![],
-            rng: Rng::new(seed),
-        });
+        let state = sess
+            .hf_kv
+            .entry(name.clone())
+            .or_insert_with(|| hf.model.new_state());
+        let history = &mut sess.hf_history;
+        let rng = &mut sess.hf_rng;
+        let lora_ref = lora.as_ref().map(|l| &*l.1);
         let max_new = hf.opts.max_new;
         let max_ctx = hf.model.cfg.max_ctx;
         // Якщо діалог не влазить у контекст, відкидаємо найстаріші пари реплік.
@@ -796,10 +1027,10 @@ impl Engine {
             if let Some(sys) = &hf.opts.system {
                 msgs.push(("system".to_string(), sys.clone()));
             }
-            msgs.extend(hs.history[skip..].iter().cloned());
+            msgs.extend(history[skip..].iter().cloned());
             msgs.push(("user".to_string(), user_turn.clone()));
             let mut ids = hf.tok.encode(&hf.tok.render(&msgs)?)?;
-            if ids.len() + max_new <= max_ctx || skip >= hs.history.len() {
+            if ids.len() + max_new <= max_ctx || skip >= history.len() {
                 let keep = max_ctx.saturating_sub(max_new).max(1);
                 if ids.len() > keep {
                     ids.drain(..ids.len() - keep);
@@ -808,9 +1039,8 @@ impl Engine {
             }
             skip += 2;
         };
-        hs.history.drain(..skip.min(hs.history.len()));
-        let lcp = hs
-            .state
+        history.drain(..skip.min(history.len()));
+        let lcp = state
             .tokens
             .iter()
             .zip(&ids)
@@ -818,38 +1048,33 @@ impl Engine {
             .count()
             .min(ids.len() - 1);
         let kv_dim = hf.model.kv_dim();
-        hs.state.truncate(lcp, kv_dim);
+        state.truncate(lcp, kv_dim);
         let t_prefill = Instant::now();
-        let mut logits = hf.model.feed(&mut hs.state, &ids[lcp..]);
+        let mut logits = hf.model.feed_lora(state, &ids[lcp..], lora_ref);
         let prefill_ms = t_prefill.elapsed().as_millis();
         let t_gen = Instant::now();
         let mut out = Vec::new();
         for _ in 0..max_new {
-            let tail = hs.state.tokens.len().saturating_sub(64);
-            let t = sample(
-                &mut logits,
-                &hs.state.tokens[tail..],
-                &hf.opts.sampling,
-                &mut hs.rng,
-            );
-            if hf.tok.stop.contains(&t) || hs.state.pos() >= max_ctx {
+            let tail = state.tokens.len().saturating_sub(64);
+            let t = sample(&mut logits, &state.tokens[tail..], &hf.opts.sampling, rng);
+            if hf.tok.stop.contains(&t) || state.pos() >= max_ctx {
                 break;
             }
             out.push(t);
-            logits = hf.model.feed(&mut hs.state, &[t]);
+            logits = hf.model.feed_lora(state, &[t], lora_ref);
         }
         let gen_s = t_gen.elapsed().as_secs_f32();
         tracing::info!(
-            "HF: контекст {} (з кешу {lcp}), prefill {} ток. за {prefill_ms} мс, генерація {} ток. ({:.1} ток/с)",
-            hs.state.pos(),
+            "HF {name}: контекст {} (з кешу {lcp}), prefill {} ток. за {prefill_ms} мс, генерація {} ток. ({:.1} ток/с)",
+            state.pos(),
             ids.len() - lcp,
             out.len(),
             out.len() as f32 / gen_s.max(1e-3)
         );
         let reply = hf.tok.decode(&out).trim().to_string();
-        hs.history.push(("user".into(), user_turn));
-        hs.history.push(("assistant".into(), reply.clone()));
-        let (state_bytes, context_tokens) = (hs.state.bytes(), hs.state.pos());
+        let (state_bytes, context_tokens) = (state.bytes(), state.pos());
+        history.push(("user".into(), user_turn));
+        history.push(("assistant".into(), reply.clone()));
 
         let memory_writes = extract_facts(message)
             .into_iter()
@@ -871,17 +1096,20 @@ impl Engine {
                 memory: mem_texts,
                 rating: None,
                 correction: None,
+                model: Some(name.clone()),
             },
         )?;
         Ok(ChatReply {
             turn_id,
-            adapter: None,
+            adapter: lora.map(|l| l.0),
             reply,
             route: r,
             reasoning_mode: complex,
             recalled,
             memory_writes,
             web: web_result,
+            model: Some(name),
+            role: Some(role),
             stats: TurnStats {
                 speculative: false,
                 generated_tokens: out.len(),
@@ -908,9 +1136,13 @@ impl Engine {
         sess.accept_ema = 0.5;
         sess.spec_on = true;
         sess.pending = None;
-        sess.hf = None;
-        sess.agent_state = None;
+        sess.hf_history.clear();
+        sess.hf_kv.clear();
+        // Нова сесія підхопить адаптер, донавчений у фоні чи вночі (kerno-tools hf-lora).
+        sess.hf_lora.clear();
+        sess.agent_kv.clear();
         sess.agent_run = None;
+        sess.agent_model = None;
         sess.memory.save(&path)?;
         Ok(rep)
     }
@@ -938,20 +1170,32 @@ impl Engine {
     }
 
     /// Байти токенів HF-моделі (рахуються один раз).
-    fn agent_vocab(&mut self, hf: &HfBundle) -> Arc<Vec<Vec<u8>>> {
+    fn agent_vocab(&mut self, name: &str, hf: &HfBundle) -> Arc<Vec<Vec<u8>>> {
         self.agent_vocab
-            .get_or_insert_with(|| Arc::new(hf.tok.token_bytes(hf.model.cfg.vocab)))
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(hf.tok.token_bytes(hf.model.cfg.vocab)))
             .clone()
     }
 
     /// Нове завдання агенту: цикл ReAct з інструментами до відповіді, ліміту або
     /// небезпечної дії, яка чекає підтвердження (тоді див. [`Engine::agent_confirm`]).
     pub fn agent(&mut self, user_id: &str, task: &str) -> anyhow::Result<AgentReply> {
-        let hf = self.hf.clone().ok_or_else(|| {
+        self.agent_with(user_id, task, None)
+    }
+
+    /// Як [`Engine::agent`], з вибором моделі (`auto`, `chat`, `code` або ім'я).
+    pub fn agent_with(
+        &mut self,
+        user_id: &str,
+        task: &str,
+        model: Option<&str>,
+    ) -> anyhow::Result<AgentReply> {
+        let (idx, _role) = self.pick_slot(model, task, true)?.ok_or_else(|| {
             anyhow::anyhow!(
                 "агент працює лише з готовою моделлю (--hf-model): невчена гібридна модель не вміє викликати інструменти"
             )
         })?;
+        let name = self.pool.slots[idx].name.clone();
         let user = sanitize_user(user_id);
         let now = chrono::Local::now();
         let tasks = TaskStore::load(&self.agent_dir(&user).join("tasks.json"));
@@ -984,7 +1228,7 @@ impl Engine {
         let plan = route(task).complexity == Complexity::Complex;
         let system = system_prompt(&specs, &now_line(now), &context, plan);
         let run = AgentRun::new(format!("{}-{}", now_ms(), user), system, task);
-        self.run_agent(&hf, &user, run, None)
+        self.run_agent(&name, &user, run, None)
     }
 
     /// Рішення користувача щодо небезпечної дії: виконати чи ні, і продовжити завдання.
@@ -994,10 +1238,6 @@ impl Engine {
         run_id: &str,
         approve: bool,
     ) -> anyhow::Result<AgentReply> {
-        let hf = self
-            .hf
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("агент працює лише з --hf-model"))?;
         let user = sanitize_user(user_id);
         let sess = self.session(&user);
         match &sess.agent_run {
@@ -1007,18 +1247,29 @@ impl Engine {
             }
         }
         let run = sess.agent_run.take().unwrap();
-        self.run_agent(&hf, &user, run, Some(approve))
+        let name = sess
+            .agent_model
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("невідомо, на якій моделі виконувалось завдання"))?;
+        self.run_agent(&name, &user, run, Some(approve))
     }
 
     fn run_agent(
         &mut self,
-        hf: &HfBundle,
+        name: &str,
         user: &str,
         mut run: AgentRun,
         decision: Option<bool>,
     ) -> anyhow::Result<AgentReply> {
         let started = Instant::now();
-        let vocab = self.agent_vocab(hf);
+        let idx = self
+            .pool
+            .find(name)
+            .ok_or_else(|| anyhow::anyhow!("модель {name} більше не доступна"))?;
+        let hf_arc = self.acquire(idx)?;
+        let hf = &*hf_arc;
+        let lora = self.user_lora(user, name, hf);
+        let vocab = self.agent_vocab(name, hf);
         let web = self.web.clone();
         let acfg = self.cfg.agent.clone();
         let dir = self.agent_dir(user);
@@ -1038,7 +1289,10 @@ impl Engine {
             if let Some(approve) = decision {
                 run.resolve_pending(&mut env, approve)?;
             }
-            let state = sess.agent_state.get_or_insert_with(|| hf.model.new_state());
+            let state = sess
+                .agent_kv
+                .entry(name.to_string())
+                .or_insert_with(|| hf.model.new_state());
             let mut llm = HfLlm {
                 model: &hf.model,
                 tok: &hf.tok,
@@ -1047,6 +1301,7 @@ impl Engine {
                 vocab: &vocab,
                 sampling: acfg.sampling.clone(),
                 max_tokens: acfg.limits.max_step_tokens,
+                lora: lora.as_ref().map(|l| &*l.1),
             };
             run.drive(&mut llm, &mut env, &acfg.limits)
         };
@@ -1064,6 +1319,7 @@ impl Engine {
         let mut turn_id = None;
         if status == AgentStatus::NeedsConfirmation {
             sess.agent_run = Some(run.clone());
+            sess.agent_model = Some(name.to_string());
         } else {
             let ts_ms = now_ms();
             let id = format!("{ts_ms}-agent");
@@ -1077,6 +1333,7 @@ impl Engine {
                     memory: vec![],
                     rating: None,
                     correction: None,
+                    model: Some(name.to_string()),
                 },
             )?;
             turn_id = Some(id);
@@ -1093,6 +1350,7 @@ impl Engine {
             reminders,
             generated_tokens: tokens,
             millis: started.elapsed().as_millis(),
+            model: Some(name.to_string()),
         })
     }
 

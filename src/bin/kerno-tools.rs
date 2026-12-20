@@ -4,6 +4,9 @@
 //!   cargo run --release --bin kerno-tools -- quantize --checkpoint runs/sft/best --quant int4 --out runs/sft-int4
 //!   cargo run --release --bin kerno-tools -- random --preset base --quant int4 --out runs/random-base
 //!   cargo run --release --bin kerno-tools -- info --preset xl-8b
+//!   cargo run --release --bin kerno-tools -- hf-lora --model models/mamaylm-4b --user bogdan   # «нічне» донавчання
+//!   cargo run --release --bin kerno-tools -- hf-lora-list --model mamaylm-4b --user bogdan
+//!   cargo run --release --bin kerno-tools -- hf-lora-rollback --model mamaylm-4b --user bogdan --to 0
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -70,6 +73,67 @@ enum Cmd {
         #[arg(long, default_value_t = 32000)]
         vocab: usize,
     },
+    /// Донавчити LoRA готової моделі (HF) на оцінених репліках користувача (для cron, без сервера)
+    HfLora {
+        /// Тека моделі (config.json, *.safetensors, tokenizer.json)
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "default")]
+        user: String,
+        /// Ім'я моделі (як у models_dir); за замовчуванням — ім'я теки
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "./data/sessions")]
+        sessions_dir: PathBuf,
+        /// Корінь адаптерів: адаптер ляже в <adapters-dir>/<ім'я моделі>/<user>/
+        #[arg(long, default_value = "./data/adapters")]
+        adapters_dir: PathBuf,
+        /// Контрольний набір (JSONL у форматі SFT) — захист від забування
+        #[arg(long)]
+        control: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "auto")]
+        quant: kerno::hf::HfQuant,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long, default_value_t = 8)]
+        rank: usize,
+        /// Адаптери в останніх N шарах (0 — у всіх)
+        #[arg(long, default_value_t = 8)]
+        layers: usize,
+        #[arg(long, default_value_t = 40)]
+        steps: usize,
+        #[arg(long, default_value_t = 2e-4)]
+        lr: f32,
+        #[arg(long, default_value_t = 384)]
+        seq_len: usize,
+        #[arg(long)]
+        include_unrated: bool,
+    },
+    /// Версії LoRA-адаптерів готової моделі
+    HfLoraList {
+        /// Ім'я моделі (підтека в adapters-dir)
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value = "default")]
+        user: String,
+        #[arg(long, default_value = "./data/adapters")]
+        adapters_dir: PathBuf,
+    },
+    /// Відкат адаптера готової моделі: --to N, --to 0 (база) або до попередньої прийнятої
+    HfLoraRollback {
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value = "default")]
+        user: String,
+        #[arg(long, default_value = "./data/adapters")]
+        adapters_dir: PathBuf,
+        #[arg(long)]
+        to: Option<u32>,
+    },
+}
+
+fn hf_store(root: PathBuf, model: &str) -> kerno::adapters::AdapterStore {
+    kerno::adapters::AdapterStore { root: root.join(kerno::pipeline::sanitize_user(model)) }
 }
 
 fn pick_config(preset: &Option<String>, config: &Option<PathBuf>, vocab: usize) -> Result<Config> {
@@ -196,6 +260,78 @@ fn main() -> Result<()> {
                 let (_, _, b) = bytes_for(&cfg, p);
                 println!("  {:<8} {:>10.2} ГБ", format!("{p:?}"), b as f64 / 1e9);
             }
+        }
+        Cmd::HfLora {
+            model,
+            user,
+            name,
+            sessions_dir,
+            adapters_dir,
+            control,
+            quant,
+            system,
+            rank,
+            layers,
+            steps,
+            lr,
+            seq_len,
+            include_unrated,
+        } => {
+            use kerno::adapters::LoraOutcome;
+            use kerno::hf_lora::{train_hf_adapter, HfLoraJob};
+            let name = name.unwrap_or_else(|| model.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            let opts = kerno::pipeline::HfOptions {
+                dir: model,
+                scale: kerno::hf::ScaleMode::Auto,
+                sampling: Default::default(),
+                system: system.clone(),
+                max_new: 0,
+                quant,
+            };
+            let b = kerno::pool::load_bundle(&opts)?;
+            let store = hf_store(adapters_dir, &name);
+            let user = kerno::pipeline::sanitize_user(&user);
+            let mut job = HfLoraJob::defaults(user, name, sessions_dir, store.root);
+            job.control = control;
+            job.system = system;
+            job.lora.rank = rank;
+            job.lora.alpha = 2.0 * rank as f64;
+            job.lora.layers = layers;
+            job.steps = steps;
+            job.lr = lr;
+            job.seq_len = seq_len;
+            job.include_unrated = include_unrated;
+            let t = Instant::now();
+            match train_hf_adapter(&b.model, &b.tok, &job)? {
+                LoraOutcome::Skipped { reason } => println!("пропущено: {reason}"),
+                LoraOutcome::Trained(m) => println!(
+                    "адаптер v{} за {:.0} с: {} — {}",
+                    m.version,
+                    t.elapsed().as_secs_f32(),
+                    if m.accepted { "ПРИЙНЯТО й активовано" } else { "ВІДХИЛЕНО (активна версія не змінилась)" },
+                    m.reason
+                ),
+            }
+        }
+        Cmd::HfLoraList { model, user, adapters_dir } => {
+            let store = hf_store(adapters_dir, &model);
+            let user = kerno::pipeline::sanitize_user(&user);
+            let active = store.state(&user).active;
+            for m in store.list(&user) {
+                println!(
+                    "{} v{:<3} {} прикладів {:>3}  {}",
+                    if Some(m.version) == active { "*" } else { " " },
+                    m.version,
+                    if m.accepted { "прийнято " } else { "відхилено" },
+                    m.filter.used,
+                    m.reason
+                );
+            }
+            println!("активна: {}", active.map_or("базова модель".into(), |v| format!("v{v}")));
+        }
+        Cmd::HfLoraRollback { model, user, adapters_dir, to } => {
+            let v = hf_store(adapters_dir, &model).rollback(&kerno::pipeline::sanitize_user(&user), to)?;
+            println!("активна: {}", v.map_or("базова модель".into(), |v| format!("v{v}")));
         }
     }
     Ok(())

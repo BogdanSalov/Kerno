@@ -20,6 +20,9 @@ pub struct LoraSpec {
     pub rank: usize,
     pub alpha: f64,
     pub targets: Vec<String>,
+    /// HF-моделі: адаптери лише в останніх N шарах (0 — у всіх).
+    #[serde(default)]
+    pub layers: usize,
 }
 
 impl LoraSpec {
@@ -41,6 +44,14 @@ pub struct AdapterMeta {
     pub control_loss_after: Option<f32>,
     pub accepted: bool,
     pub reason: String,
+}
+
+/// Результат донавчання адаптера.
+#[derive(Debug)]
+pub enum LoraOutcome {
+    /// Замало якісних прикладів — навчання не запускалось.
+    Skipped { reason: String },
+    Trained(AdapterMeta),
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
