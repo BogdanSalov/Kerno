@@ -69,6 +69,7 @@ enum St {
         word: &'static [u8],
         pos: u8,
     },
+    FileMarker { tail: &'static [u8], pos: usize },
     Done,
 }
 
@@ -77,6 +78,11 @@ pub struct JsonGrammar {
     stack: Vec<Ctx>,
     st: St,
     ws: u8,
+    file_blocks: bool,
+    key_bytes: [u8; 7],
+    key_len: usize,
+    file_field: Option<bool>, // true allows the empty old fragment
+
 }
 
 impl Default for JsonGrammar {
@@ -91,7 +97,16 @@ impl JsonGrammar {
             stack: Vec::with_capacity(MAX_DEPTH),
             st: St::Start,
             ws: 0,
+            file_blocks: false,
+            key_bytes: [0; 7],
+            key_len: 0,
+            file_field: None,
         }
+    }
+
+    pub(super) fn with_file_blocks(mut self) -> Self {
+        self.file_blocks = true;
+        self
     }
 
     /// Об'єкт верхнього рівня закрито.
@@ -186,6 +201,7 @@ impl JsonGrammar {
     pub fn feed(&mut self, b: u8) -> bool {
         let ws = matches!(b, b' ' | b'\n' | b'\t' | b'\r');
         let in_token = matches!(self.st, St::Str { .. } | St::Lit { .. })
+            || matches!(self.st, St::FileMarker { tail, pos } if tail.len() == 1 || (1..=5).contains(&pos))
             || matches!(self.st, St::Num(n) if !n.terminal());
         if ws && !in_token && self.st != St::Done {
             if let St::Num(_) = self.st {
@@ -199,10 +215,33 @@ impl JsonGrammar {
         match self.st {
             St::Done => false,
             St::Start => b == b'{' && self.open(Ctx::Obj),
-            St::Value => self.start_value(b),
+            St::Value => match self.file_field.take() {
+                None => self.start_value(b),
+                Some(old) => {
+                    let tail: &[u8] = match b {
+                        b'{' => b"\"text\":true}",
+                        b'"' if old => b"\"",
+                        _ => return false,
+                    };
+                    self.st = St::FileMarker { tail, pos: 0 };
+                    true
+                }
+            },
+            St::FileMarker { tail, pos } => {
+                if tail[pos] != b {
+                    return false;
+                }
+                if pos + 1 == tail.len() {
+                    self.after_value();
+                } else {
+                    self.st = St::FileMarker { tail, pos: pos + 1 };
+                }
+                true
+            }
             St::ValueOrEnd => b == b']' && self.close(b) || self.start_value(b),
             St::KeyOrEnd | St::Key => {
                 if b == b'"' {
+                    self.key_len = 0;
                     self.st = St::Str {
                         key: true,
                         esc: Esc::No,
@@ -236,6 +275,13 @@ impl JsonGrammar {
                 Esc::No => match b {
                     b'"' => {
                         if key {
+                            if self.file_blocks && self.stack.len() >= 2 {
+                                self.file_field = match self.key_bytes.get(..self.key_len) {
+                                    Some(b"old") => Some(true),
+                                    Some(b"new" | b"content") => Some(false),
+                                    _ => None,
+                                };
+                            }
                             self.st = St::Colon;
                         } else {
                             self.after_value();
@@ -243,6 +289,10 @@ impl JsonGrammar {
                         true
                     }
                     b'\\' => {
+                        // Agent protocol keys are literal ASCII identifiers.
+                        if key && self.file_blocks {
+                            return false;
+                        }
                         self.st = St::Str {
                             key,
                             esc: Esc::Backslash,
@@ -250,7 +300,15 @@ impl JsonGrammar {
                         true
                     }
                     0..=0x1f => false,
-                    _ => true,
+                    _ => {
+                        if key && self.file_blocks && self.key_len <= self.key_bytes.len() {
+                            if let Some(slot) = self.key_bytes.get_mut(self.key_len) {
+                                *slot = b;
+                            }
+                            self.key_len += 1;
+                        }
+                        true
+                    }
                 },
                 Esc::Backslash => {
                     let next = match b {
@@ -320,7 +378,9 @@ impl JsonGrammar {
             let b = match g.st {
                 St::Done => return out,
                 St::Start => b'{',
+                St::Value if g.file_field.is_some() => b'{',
                 St::Value => b'n',
+                St::FileMarker { tail, pos } => tail[pos],
                 St::Lit { word, pos } => word[pos as usize],
                 St::Colon => b':',
                 St::Key => b'"',
@@ -354,6 +414,23 @@ mod tests {
     fn valid(s: &str) -> bool {
         let mut g = JsonGrammar::new();
         g.feed_all(s.as_bytes()) && g.is_done()
+    }
+
+    #[test]
+    fn agent_headers_require_file_markers_during_sampling() {
+        for (name, value, alternative) in [
+            ("new", r#"{"text": true}"#, r#""escaped source""#),
+            ("content", r#"{"text":true}"#, r#""source""#),
+            ("old", r#""""#, r#""old source""#),
+        ] {
+            let mut grammar = JsonGrammar::new().with_file_blocks();
+            let header = format!(r#"{{"tool":"code_edit_batch","args":{{"edits":[{{"path":"a.rs","{name}":"#);
+            assert!(grammar.feed_all(header.as_bytes()));
+            assert!(grammar.accepts(alternative.as_bytes()).is_none());
+            let rest = format!("{value}}}]}}}}");
+            assert!(grammar.feed_all(rest.as_bytes()));
+            assert!(grammar.is_done());
+        }
     }
 
     #[test]

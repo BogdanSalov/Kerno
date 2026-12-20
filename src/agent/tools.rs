@@ -137,7 +137,7 @@ const SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "write_file",
-        args: r#"{"path": "notes.md", "content": "...", "append": false}"#,
+        args: r#"{"path": "notes.md", "content": {"text":true}, "append": false}"#,
         description: "write a text file in the workspace (overwriting asks the user for confirmation)",
         dangerous: true,
         web: false,
@@ -185,7 +185,7 @@ const SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "code_edit",
-        args: r#"{"path": "src/main.rs", "old": "exact unique text to replace", "new": "replacement"}"#,
+        args: r#"{"path": "src/main.rs", "old": {"text":true}, "new": {"text":true}}"#,
         description: "replace a unique fragment of a project file (copy old exactly from code_read, without line numbers); empty old creates a new file; the user confirms the diff",
         dangerous: true,
         web: false,
@@ -193,7 +193,7 @@ const SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "code_edit_batch",
-        args: r#"{"edits":[{"path":"Cargo.toml","old":"","new":"..."},{"path":"src/main.rs","old":"","new":"..."}]}"#,
+        args: r#"{"edits":[{"path":"Cargo.toml","old":"","new":{"text":true}},{"path":"src/main.rs","old":"","new":{"text":true}}]}"#,
         description: "create or edit multiple project files with one confirmation; use the same path, old and new as code_edit, once per file",
         dangerous: true,
         web: false,

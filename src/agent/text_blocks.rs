@@ -4,7 +4,7 @@ use serde_json::Value;
 
 pub(super) const END: &str = "\n<<<KERNO_END>>>\n";
 pub(super) const INSTRUCTIONS: &str = concat!(
-    "\nFor file text put {\"text\":true} in old, new or content in the JSON header. ",
+    "\nFor every nonempty file fragment and every new or content field, put {\"text\":true} in old, new or content in the JSON header. ",
     "After JSON, start on a new line and write literal text without Markdown or escaping. ",
     "End each block with \n<<<KERNO_END>>>\n. The separator's first newline is framing, ",
     "so add a second newline if the file should end in one. Emit blocks in edits array order, ",
@@ -17,32 +17,44 @@ pub(super) const EXAMPLE: &str = concat!(
     "\nHello!\n\n<<<KERNO_END>>>\n",
 );
 
-fn slots(header: &Value) -> Vec<String> {
+fn fields(header: &Value) -> Vec<String> {
+    let tool = header["tool"].as_str();
     let mut fields = Vec::new();
-    let mut check = |path: String| {
-        if header.pointer(&path).and_then(Value::as_object)
-            .is_some_and(|v| v.len() == 1 && v.get("text") == Some(&Value::Bool(true)))
-        {
-            fields.push(path);
-        }
-    };
-    match header["tool"].as_str() {
-        Some("write_file") => check("/args/content".into()),
-        Some("code_edit") => {
-            check("/args/old".into());
-            check("/args/new".into());
-        }
+    match tool {
+        Some("write_file") => fields.push("/args/content".into()),
+        Some("code_edit") => fields.extend(["/args/old".into(), "/args/new".into()]),
         Some("code_edit_batch") => {
             if let Some(edits) = header["args"]["edits"].as_array() {
                 for i in 0..edits.len() {
-                    check(format!("/args/edits/{i}/old"));
-                    check(format!("/args/edits/{i}/new"));
+                    fields.push(format!("/args/edits/{i}/old"));
+                    fields.push(format!("/args/edits/{i}/new"));
                 }
             }
         }
         _ => {}
     }
     fields
+}
+
+fn slots(header: &Value) -> Vec<String> {
+    fields(header).into_iter().filter(|path| {
+        header.pointer(path).and_then(Value::as_object)
+            .is_some_and(|v| v.len() == 1 && v.get("text") == Some(&Value::Bool(true)))
+    }).collect()
+}
+
+/// Legacy in-process tool calls can still carry strings. The public step header never does.
+pub(super) fn redact(header: &mut Value) -> bool {
+    let mut changed = false;
+    for path in fields(header) {
+        if let Some(value) = header.pointer_mut(&path) {
+            if value.is_string() && !(path.ends_with("/old") && value.as_str() == Some("")) {
+                *value = serde_json::json!({"text": true});
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 pub(super) fn count(header: &[u8]) -> usize {

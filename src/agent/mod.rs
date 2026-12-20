@@ -23,6 +23,7 @@ pub mod tools;
 mod text_blocks;
 pub(crate) mod workspace_tasks;
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -168,85 +169,6 @@ pub trait Llm {
 
 /// Системний промпт: формат, інструменти, приклад. Англійською, бо так малі моделі
 /// краще тримають формат; відповідь користувачу — його мовою.
-/*pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, _workspace_root: Option<&PathBuf>) -> String {
-    let mut s = format!(
-        "You are Kerno, a helpful assistant that solves tasks step by step using tools.\n\
-         Current date and time: {now}.\n\n\
-         Start every turn with ONE JSON object in one of these forms:\n\
-         {{\"thought\": \"short reasoning\", \"tool\": \"tool_name\", \"args\": {{...}}}}\n\
-         {{\"thought\": \"short reasoning\", \"answer\": \"final answer for the user\"}}\n\n\
-         After a tool call you get a message starting with \"Observation\" that contains the result. \
-         Use tools for calculations, dates, tasks, files and fresh facts; never invent tool results. \
-         After a successful write, do not repeat it. If a file already exists, call code_read before editing it; copy a short exact old fragment and provide the replacement in new. Every code_edit needs path, old and new; never swap old and new. If a tool fails, change the approach instead of repeating the same call. When you have enough information, give the answer. \
-         Write the answer in the same language as the user's request.\n\nTools:\n"
-    );
-
-    if let Some(root) = _workspace_root {
-        s.push_str(&format!(
-            "\nWorkspace root: {}\nAll file path on code_* tools MUST be relative to this root. Never use absolute paths or '..'.\n",
-            root.display()
-        ));
-    }
-
-    s.push_str("To create a new file, set \"old\":\"\" (empty string) and put the full content in \"new\". \
-        Never pass a non-empty \"old\" for a file that does not exist.\n
-        \
-        Example creating a file: {\"tool\":
-        \"code_edit\",\"args\":{\"path\":\"src/lib.rs\",\"old\":\"\",\"new\":\"pub fn hello() {}\"}}\n"
-    );
-
-    for t in specs {
-        s.push_str(&format!("- {} {}: {}\n", t.name, t.args, t.description));
-    }
-    if specs.iter().any(|t| t.name == "run") && specs.iter().any(|t| t.name == "code_edit") {
-        s.push_str(
-            "\nCode tasks: use code_symbol with context=true to get a definition, its usages and a likely test in one step. For Rust, use a file path and line to resolve an ambiguous name through rust-analyzer when available. Use code_search for text and code_read to inspect exact lines, \
-             use code_edit_batch for a project scaffold or any edit spanning multiple files, giving \
-             complete new file contents and one edit per path. Use code_edit for a single file. \
-             create new project files with code_edit (empty old and full file content in new), \
-             or change existing files with code_edit using a small unique old fragment (copied exactly, without line numbers), \
-             then use run_test for the affected Cargo or pytest test and run for broader checks. \
-             Never claim that code works without running it. Keep edits minimal.\n\
-             Example:\nUser: тест test_add падає, виправ\n\
-             {\"thought\": \"Run tests to see the failure\", \"tool\": \"run\", \"args\": {\"command\": \"cargo test\"}}\n\
-             Observation (run): ... assertion failed: add(2, 2) == 4 ... src/lib.rs\n\
-             {\"thought\": \"Find add\", \"tool\": \"code_search\", \"args\": {\"pattern\": \"fn add\"}}\n\
-             Observation (code_search): src/lib.rs:1: pub fn add(a: i32, b: i32) -> i32 {\n\
-             {\"thought\": \"Read it\", \"tool\": \"code_read\", \"args\": {\"path\": \"src/lib.rs\", \"start\": 1, \"end\": 5}}\n\
-             Observation (code_read): src/lib.rs ... 2|     a - b\n\
-             {\"thought\": \"Wrong operator\", \"tool\": \"code_edit\", \"args\": {\"path\": \"src/lib.rs\", \"old\": \"    a - b\", \"new\": \"    a + b\"}}\n\
-             Observation (code_edit): готово ...\n\
-             {\"thought\": \"Check\", \"tool\": \"run\", \"args\": {\"command\": \"cargo test\"}}\n\
-             Observation (run): код виходу 0 ...\n\
-             {\"thought\": \"Tests pass\", \"answer\": \"Виправив add у src/lib.rs (було a - b), тести проходять.\"}\n",
-        );
-    }
-    if plan {
-        s.push_str("\nThe task is complex: in the first thought write a short numbered plan, then follow it.\n");
-    }
-    if specs.iter().any(|t| t.name == "task_add") {
-        s.push_str(
-            "\nExample:\nUser: Скільки буде 17% від 2350? Нагадай мені завтра оплатити рахунок.\n\
-             {\"thought\": \"Need arithmetic\", \"tool\": \"calc\", \"args\": {\"expr\": \"2350*17/100\"}}\n\
-             Observation (calc): 2350*17/100 = 399.5\n\
-             {\"thought\": \"Now add the reminder\", \"tool\": \"task_add\", \"args\": {\"title\": \"Оплатити рахунок\", \"due\": \"завтра\"}}\n\
-             Observation (task_add): додано #1 Оплатити рахунок (термін ...)\n\
-             {\"thought\": \"Both done\", \"answer\": \"17% від 2350 — це 399.5. Нагадування «Оплатити рахунок» додано на завтра.\"}\n",
-        );
-    }
-    if specs.iter().any(|tool| matches!(tool.name, "code_edit" | "code_edit_batch" | "write_file")) {
-        s.push_str(text_blocks::INSTRUCTIONS);
-        s.push_str(text_blocks::EXAMPLE);
-    }
-    if !context.is_empty() {
-        s.push('\n');
-        s.push_str(context);
-    }
-    s
-}*/
-
-use std::path::Path;
-
 pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, workspace_root: Option<&Path>,) -> String {
     let has_run = specs.iter().any(|t| t.name == "run");
     let has_code_edit = specs.iter().any(|t| t.name == "code_edit");
@@ -289,10 +211,7 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
             "\nFile editing rules:\n\
             - For existing files, use code_edit with a small, exact, unique \"old\" fragment \
             (no line numbers) and minimal \"new\" replacement.\n\
-            - To create a new single file, set \"old\": \"\" and put the full file content in \"new\". \
-            Never pass a non-empty \"old\" for a file that does not exist.\n\
-            - Example creating a file: \
-            {\"thought\": \"Create module\", \"tool\": \"code_edit\", \"args\": {\"path\": \"pkg/greet.py\", \"old\": \"\", \"new\": \"def hello():\\n    return \\\"hi\\\"\\n\"}}\n",
+            - To create a new single file, set \"old\": \"\" and put the full file content in the new text block.\n",
         );
     }
 
@@ -327,7 +246,7 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
             Observation (code_search): src/math_ops.py:1: def add(a, b):\n\
             {{\"thought\": \"Read implementation\", \"tool\": \"code_read\", \"args\": {{\"path\": \"src/math_ops.py\", \"start\": 1, \"end\": 5}}}}\n\
             Observation (code_read): src/math_ops.py ... 2|     return a - b\n\
-            {{\"thought\": \"Fix operator\", \"tool\": \"code_edit\", \"args\": {{\"path\": \"src/math_ops.py\", \"old\": \"    return a - b\", \"new\": \"    return a + b\"}}}}\n\
+            {{\"thought\": \"Fix operator\", \"tool\": \"code_edit\", \"args\": {{\"path\": \"src/math_ops.py\", \"old\": {{\"text\":true}}, \"new\": {{\"text\":true}}}}}}\n    return a - b\n<<<KERNO_END>>>\n    return a + b\n<<<KERNO_END>>>\n\
             Observation (code_edit): ok\n\
             {{\"thought\": \"Re-run test\", \"tool\": \"run_test\", \"args\": {{\"target\": \"test_add\"}}}}\n\
             Observation (run_test): 1 passed\n\
@@ -541,7 +460,13 @@ impl AgentRun {
             };
             self.tokens += tokens;
             let (header, parsed) = text_blocks::parse(&raw);
-            self.messages.push(("assistant".into(), header.to_owned()));
+            let public_header = match serde_json::from_str::<Value>(header) {
+                Ok(mut value) => {
+                    if text_blocks::redact(&mut value) { value.to_string() } else { header.to_owned() }
+                }
+                Err(_) => String::new(),
+            };
+            self.messages.push(("assistant".into(), public_header.clone()));
             let mut step = AgentStep {
                 n: self.steps.len() + 1,
                 thought: String::new(),
@@ -552,7 +477,7 @@ impl AgentRun {
                 full_log: None,
                 ok: false,
                 answer: None,
-                raw: header.to_owned(),
+                raw: public_header,
                 tokens,
                 millis: 0,
             };
@@ -611,12 +536,11 @@ impl AgentRun {
                 }
             }
             step.tool = Some(tool.clone());
-            if file_call.is_some() {
-                step.args = v.get("args").cloned();
+            let mut display = serde_json::json!({"tool":tool, "args":args});
+            if text_blocks::redact(&mut display) {
                 step.file_args = Some(args.clone());
-            } else {
-                step.args = Some(args.clone());
             }
+            step.args = display.get_mut("args").map(Value::take);
             let create = tool == "code_edit"
                 && args["old"].as_str().unwrap_or("").is_empty()
                 && args["new"].is_string();
@@ -832,6 +756,9 @@ fn generate_json_with_status(
     file_blocks: bool,
 ) -> (String, usize, bool) {
     let mut g = JsonGrammar::new();
+    if file_blocks {
+        g = g.with_file_blocks();
+    }
     let mut out = prefix.as_bytes().to_vec();
     assert!(g.feed_all(&out), "префікс має бути валідним JSON");
     let mut logits = next_logits(None);
@@ -1347,7 +1274,8 @@ mod tests {
         assert!(obs(4, &run).contains("код виходу 0"), "{}", obs(4, &run));
         assert!(run.steps[4].ok);
         assert!(run.steps[4].full_log.as_deref().unwrap().contains("test test_add ... ok"));
-        assert!(run.steps[3].raw.contains("    a + b"));
+        assert!(!run.steps[3].raw.contains("    a + b"));
+        assert!(!serde_json::to_string(&run.steps[3].args).unwrap().contains("    a + b"));
         assert!(!run.messages.iter().any(|(_, content)| content.contains("new\": \"    a + b")));
         assert!(std::fs::read_to_string(proj.join("src/lib.rs"))
             .unwrap()
