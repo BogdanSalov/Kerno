@@ -493,21 +493,14 @@ impl Llm for HfLlm<'_> {
             let head: String = m.1.chars().take(120).collect();
             m.1 = format!("{head} …[скорочено]");
         };
-        let lcp = self
-            .state
-            .tokens
-            .iter()
-            .zip(&ids)
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(ids.len() - 1);
-        self.state.truncate(lcp);
         let (model, state, lora) = (self.model, &mut *self.state, self.lora);
-        let ids_tail = &ids[lcp..];
+        let mut first = Some(model.prefill(state, &ids, lora).0);
         let stop_at = max_ctx;
         let (text, n) = generate_json(
             |t| match t {
-                None => model.feed_lora(state, ids_tail, lora),
+                None => first
+                    .take()
+                    .unwrap_or_else(|| vec![f32::NEG_INFINITY; model.cfg.vocab]),
                 Some(t) if state.pos() < stop_at => model.feed_lora(state, &[t], lora),
                 Some(_) => vec![f32::NEG_INFINITY; model.cfg.vocab],
             },

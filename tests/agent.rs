@@ -102,6 +102,7 @@ fn engine_full(
             quant: kerno::hf::HfQuant::None,
             max_ctx,
             kv: Default::default(),
+            draft: None,
         }),
         agent: AgentConfig {
             dir: dir.join("agent"),
@@ -211,6 +212,7 @@ fn roles_routing_and_hf_lora_end_to_end() {
         quant: kerno::hf::HfQuant::Int8,
         max_ctx: 0,
         kv: Default::default(),
+        draft: None,
     };
     let mut e = engine_with(
         &work,

@@ -289,6 +289,7 @@ fn main() -> Result<()> {
                 quant,
                 max_ctx: 0,
                 kv: Default::default(),
+                draft: None,
             };
             let b = kerno::pool::load_bundle(&opts)?;
             let store = hf_store(adapters_dir, &name);

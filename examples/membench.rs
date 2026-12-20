@@ -154,6 +154,7 @@ fn main() -> anyhow::Result<()> {
             max_new,
             max_ctx,
             kv,
+            draft: None,
             quant: Default::default(),
         }),
         max_new,

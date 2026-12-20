@@ -31,6 +31,12 @@ models_dir = "models"
 # code = "qwen2.5-coder-7b"
 # keep_loaded = "auto"          # auto — друга модель лишається в RAM, якщо вміщається, інакше
 #                               # вивантажується (повернення ~5–15 с); all — завжди обидві; one — лише одна
+#
+# Draft-моделі для speculative decoding: мала модель з тим самим токенізатором пропонує кілька
+# токенів, велика перевіряє їх одним проходом. Вимикається сама, якщо не прискорює.
+# [models.drafts]
+# "Falcon3-7B-Instruct-1.58bit" = "Falcon3-1B-Instruct-1.58bit"
+# "qwen2.5-coder-7b" = "qwen2.5-coder-0.5b"
 
 # Інтернет-пошук. Сервер сам запускає SearXNG (метапошук: Google, Bing, DuckDuckGo, Вікіпедія)
 # і зупиняє його на виході. При першому запуску SearXNG ставиться в Python venv у data/searxng/
