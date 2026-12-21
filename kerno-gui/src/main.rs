@@ -1345,7 +1345,8 @@ impl App {
                 ui.label("Користувач (user_id)");
                 ui.add(egui::TextEdit::singleline(&mut self.draft.user).desired_width(260.0));
                 ui.end_row();
-                ui.label("Тайм-аут запиту, с");
+                ui.label("Тайм-аут з’єднання, с")
+                    .on_hover_text("Для чату й агента це час очікування на оновлення. Для інших запитів це загальний ліміт.");
                 ui.add(egui::DragValue::new(&mut self.draft.timeout_secs).range(5..=3600));
                 ui.end_row();
                 ui.label("Тема");

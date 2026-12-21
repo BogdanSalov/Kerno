@@ -43,16 +43,18 @@ pub enum Feedback {
 pub struct Client {
     base: String,
     agent: ureq::Agent,
+    timeout: Duration,
 }
 
 impl Client {
     pub fn new(base: &str, timeout_secs: u64) -> Self {
+        let timeout = Duration::from_secs(timeout_secs.max(1));
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
+            .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .build()
             .into();
-        Self { base: normalize_base(base), agent }
+        Self { base: normalize_base(base), agent, timeout }
     }
 
     fn url(&self, path: &str) -> String {
@@ -94,17 +96,39 @@ impl Client {
     fn stream_reply(&self, path: &str, body: &Value, mut update: impl FnMut(Value)) -> Result<Value, String> {
         let response = self.agent.post(&self.url(path))
             .header("Accept", "application/x-ndjson")
+            .config()
+            // Progress streams can outlast ordinary requests. A live server sends heartbeats.
+            .timeout_global(None)
+            .timeout_resolve(Some(self.timeout))
+            .timeout_connect(Some(self.timeout))
+            .timeout_send_request(Some(self.timeout))
+            .timeout_send_body(Some(self.timeout))
+            .timeout_recv_response(Some(self.timeout))
+            .timeout_per_read(Some(self.timeout))
+            .build()
             .send_json(body);
-        let mut response = response.map_err(|e| format!("немає з’єднання з сервером: {e}"))?;
+        let mut response = response.map_err(|e| match e {
+            ureq::Error::Timeout(_) => format!("Сервер не почав відповідати за {} с.", self.timeout.as_secs()),
+            _ => format!("немає з’єднання з сервером: {e}"),
+        })?;
         if !response.status().is_success()
             || response.headers().get("content-type").and_then(|v| v.to_str().ok()) != Some("application/x-ndjson")
         {
             return Self::handle(Ok(response));
         }
         for line in BufReader::new(response.body_mut().as_reader()).lines() {
-            let event: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+            let line = line.map_err(|e| {
+                let timed_out = e.kind() == std::io::ErrorKind::TimedOut
+                    || matches!(e.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()), Some(ureq::Error::Timeout(_)));
+                if timed_out {
+                    format!("Сервер не надсилав оновлень протягом {} с.", self.timeout.as_secs())
+                } else {
+                    e.to_string()
+                }
+            })?;
+            let event: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
             match event["kind"].as_str() {
+                Some("heartbeat") => {}
                 Some("result") => return Ok(event["result"].clone()),
                 Some("error") => return Err(event["text"].as_str().unwrap_or("Помилка сервера").to_string()),
                 _ => update(event),
@@ -381,4 +405,55 @@ pub fn session_end_text(j: &Value) -> String {
         n("forgotten"),
         n("total")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn heartbeats_keep_a_stream_open_past_the_request_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // This response uses Connection: close, so no second HTTP request is handled.
+            let length = {
+                let mut request = BufReader::new(&mut stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                request.read_exact(&mut body).unwrap();
+                length
+            };
+            assert_ne!(length, 0);
+
+            let heartbeat = "{\"kind\":\"heartbeat\"}\n";
+            let result = "{\"kind\":\"result\",\"result\":{\"reply\":\"done\"}}\n";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                heartbeat.len() * 4 + result.len()).unwrap();
+            for _ in 0..4 {
+                stream.write_all(heartbeat.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            stream.write_all(result.as_bytes()).unwrap();
+        });
+        let client = Client::new(&format!("http://{address}"), 1);
+        let reply = client.stream_reply("/api/agent", &json!({"message": "test"}), |_| {
+            panic!("heartbeats should not update the UI");
+        }).unwrap();
+        assert_eq!(reply["reply"], "done");
+        server.join().unwrap();
+    }
 }

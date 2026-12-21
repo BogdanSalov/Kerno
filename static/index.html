@@ -133,7 +133,7 @@ async function streamReply(path, body, update) {
         const event = JSON.parse(line);
         if (event.kind === "result") return event.result;
         if (event.kind === "error") throw new Error(event.text);
-        update(event);
+        if (event.kind !== "heartbeat") update(event);
       }
     }
   } finally {

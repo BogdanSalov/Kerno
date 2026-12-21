@@ -401,11 +401,22 @@ async fn reply_with_progress<T: Send + serde::Serialize + 'static>(
         };
         let _ = tx.send(event).await;
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        let event = rx.recv().await?;
-        Some((Ok::<_, std::convert::Infallible>(format!("{event}\n")), rx))
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(1));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stream = futures_util::stream::unfold((rx, heartbeat), |(mut rx, mut heartbeat)| async move {
+        let line = tokio::select! {
+            biased;
+            event = rx.recv() => format!("{}\n", event?),
+            _ = heartbeat.tick() => "{\"kind\":\"heartbeat\"}\n".to_owned(),
+        };
+        Some((Ok::<_, std::convert::Infallible>(line), (rx, heartbeat)))
     });
-    Ok(([(axum::http::header::CONTENT_TYPE, STREAM_TYPE)], axum::body::Body::from_stream(stream)).into_response())
+    let headers = [
+        (axum::http::header::CONTENT_TYPE, STREAM_TYPE),
+        (axum::http::header::CACHE_CONTROL, "no-cache, no-transform"),
+        (axum::http::HeaderName::from_static("x-accel-buffering"), "no"),
+    ];
+    Ok((headers, axum::body::Body::from_stream(stream)).into_response())
 }
 
 async fn chat(
