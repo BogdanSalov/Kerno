@@ -1770,6 +1770,17 @@ impl HfModel {
         ids: &[u32],
         lora: Option<&HfLora>,
     ) -> (Vec<f32>, usize) {
+        self.prefill_checked(st, ids, lora, || Ok(())).expect("infallible prefill")
+    }
+
+    pub(crate) fn prefill_checked(
+        &self,
+        st: &mut HfState,
+        ids: &[u32],
+        lora: Option<&HfLora>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<(Vec<f32>, usize)> {
+        check()?;
         assert!(!ids.is_empty());
         let mut lcp = common_prefix(&st.tokens, ids).min(ids.len() - 1);
         let fresh = lcp == 0;
@@ -1783,11 +1794,19 @@ impl HfModel {
             }
         }
         st.truncate(lcp);
-        let logits = self.feed_lora(st, &ids[lcp..], lora);
+        let tail = &ids[lcp..];
+        let final_start = ((tail.len() - 1) / 32) * 32;
+        for chunk in tail[..final_start].chunks(32) {
+            check()?;
+            self.forward_chunk(st, chunk, lora, 0);
+        }
+        check()?;
+        let logits = self.forward_chunk(st, &tail[final_start..], lora, 1).pop().unwrap();
+        check()?;
         if lora.is_none() && fresh {
             self.prefix_cache.learn(st, ids);
         }
-        (logits, lcp)
+        Ok((logits, lcp))
     }
 
     /// Подає токени в модель (prefill шматками) і повертає логіти після останнього.

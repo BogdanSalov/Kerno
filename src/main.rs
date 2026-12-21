@@ -268,6 +268,7 @@ struct AppState {
     hf_lora: HfLoraSettings,
     github_issues: bool,
     engine: Shared,
+    model_info: Arc<std::sync::RwLock<kerno::pipeline::ModelInfo>>,
     /// Налаштування LoRA для активної моделі (None — модель не чекпойнт Kerno).
     lora: Arc<Mutex<Option<LoraSettings>>>,
     models: Arc<ModelsState>,
@@ -389,12 +390,20 @@ async fn reply_with_progress<T: Send + serde::Serialize + 'static>(
     }
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
+        let mut guard = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            guard = engine.lock_owned() => guard,
+        };
         let updates = tx.clone();
-        let result = blocking(engine, move |engine| {
-            kerno::progress::with_sink(move |event| {
-                let _ = updates.blocking_send(event);
-            }, || f(engine))
-        }).await;
+        let closed = tx.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            // The stream can close after the lock is acquired but before this worker runs.
+            anyhow::ensure!(!closed.is_closed(), "Клієнт закрив з’єднання");
+            kerno::progress::with_stream(move |event| {
+                let _ = updates.try_send(event);
+            }, move || closed.is_closed(), || f(&mut guard))
+        }).await.map_err(AppError::from).and_then(|result| result.map_err(AppError::from));
         let event = match result {
             Ok(result) => serde_json::json!({"kind":"result", "result":result}),
             Err(error) => serde_json::json!({"kind":"error", "text":error.0.to_string()}),
@@ -714,16 +723,20 @@ async fn agent_tool(
 }
 
 async fn tasks(
-    State(AppState { engine: e, .. }): State<AppState>,
+    State(st): State<AppState>,
     Query(q): Query<UserReq>,
 ) -> Result<impl IntoResponse, AppError> {
-    Ok(Json(blocking(e, move |e| Ok(e.tasks(&q.user_id))).await?))
+    let dir = st.models.base.agent.dir.clone();
+    let tasks = tokio::task::spawn_blocking(move || Engine::tasks_in(&dir, &q.user_id)).await?;
+    Ok(Json(tasks))
 }
 
-async fn info(
-    State(AppState { engine: e, .. }): State<AppState>,
-) -> Result<impl IntoResponse, AppError> {
-    Ok(Json(blocking(e, |e| Ok(e.info())).await?))
+async fn info(State(st): State<AppState>) -> Result<impl IntoResponse, AppError> {
+    let mut snapshot = st.model_info.write().map_err(|_| anyhow::anyhow!("стан моделі недоступний"))?;
+    if let Ok(engine) = st.engine.try_lock() {
+        *snapshot = engine.info();
+    }
+    Ok(Json(snapshot.clone()))
 }
 
 async fn list_models(State(st): State<AppState>) -> Result<impl IntoResponse, AppError> {
@@ -779,8 +792,11 @@ async fn select_model(State(st): State<AppState>, Json(r): Json<SelectReq>) -> R
     ms.loading.store(false, Ordering::SeqCst);
     let engine = built??;
     let info = engine.info();
+    let snapshot = st.model_info.clone();
+    let next_info = info.clone();
     blocking(st.engine.clone(), move |current| {
         *current = engine;
+        *snapshot.write().map_err(|_| anyhow::anyhow!("стан моделі недоступний"))? = next_info;
         Ok(())
     }).await?;
     if let Ok(mut l) = st.lora.lock() {
@@ -1105,6 +1121,7 @@ async fn main() -> anyhow::Result<()> {
                 include_unrated: args.lora_include_unrated,
                 on_session_end: args.online_lora,
             },
+            model_info: Arc::new(std::sync::RwLock::new(engine.info())),
             engine: Arc::new(tokio::sync::Mutex::new(engine)),
             lora: Arc::new(Mutex::new(lora)),
             models: Arc::new(ModelsState {

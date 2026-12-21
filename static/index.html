@@ -252,11 +252,18 @@ function confirmBox(box, p) {
   c.appendChild(el("pre", "confirm-preview", p.description));
   const yes = el("button", "primary", "Дозволити"), no = el("button", "", "Відхилити");
   const go = async (approve) => {
+    if ($("send").disabled || yes.disabled) return;
+    $("send").disabled = true;
     yes.disabled = no.disabled = true;
     c.appendChild(el("span", "", "агент продовжує…"));
     try {
       renderAgent(box, await streamReply("/api/agent/confirm", {user_id: user(), run_id: p.run_id, approve}, liveAgent(box)));
-    } catch (err) { c.appendChild(el("div", "", "Помилка: " + err.message)); }
+    } catch (err) {
+      c.appendChild(el("div", "", "Помилка: " + err.message));
+      yes.disabled = no.disabled = false;
+    } finally {
+      $("send").disabled = false;
+    }
   };
   yes.onclick = () => go(true);
   no.onclick = () => go(false);
@@ -317,6 +324,7 @@ updateAgentInput();
 
 $("f").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if ($("send").disabled) return;
   const text = $("text").value.trim();
   if (!text) return;
   $("text").value = "";

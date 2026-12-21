@@ -215,6 +215,11 @@ impl WebClient {
         &self.cfg
     }
 
+    fn request_timeout(&self) -> Result<Duration> {
+        crate::progress::check()?;
+        Ok(crate::progress::remaining().map_or(self.cfg.timeout, |remaining| self.cfg.timeout.min(remaining)))
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
         let mut url = Url::parse(&self.cfg.searxng_url)
             .context("неправильна адреса SearXNG")?
@@ -227,7 +232,7 @@ impl WebClient {
             url.query_pairs_mut()
                 .append_pair("engines", &self.cfg.engines);
         }
-        let resp = match self.http().get(url).send() {
+        let resp = match self.http().get(url).timeout(self.request_timeout()?).send() {
             Ok(r) => r,
             Err(e) => match crate::searxng::status() {
                 Some(st) => bail!("SearXNG недоступний: {st}"),
@@ -269,8 +274,9 @@ impl WebClient {
 
     /// Завантажує сторінку й повертає (заголовок, текст).
     pub fn fetch(&self, raw: &str) -> Result<(String, String)> {
+        crate::progress::check()?;
         let url = self.check_url(raw)?;
-        let resp = self.http().get(url).send()?.error_for_status()?;
+        let resp = self.http().get(url).timeout(self.request_timeout()?).send()?.error_for_status()?;
         let ctype = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)

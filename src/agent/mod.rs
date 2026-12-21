@@ -143,6 +143,7 @@ pub struct AgentRun {
     pub tokens: usize,
     pub error: Option<String>,
     pub(crate) web: Option<crate::web::WebResult>,
+    pub(crate) active_time: Duration,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -343,6 +344,7 @@ impl AgentRun {
             tokens: 0,
             error: None,
             web: None,
+            active_time: Duration::ZERO,
         }
     }
 
@@ -455,23 +457,35 @@ impl AgentRun {
 
     /// Головний цикл: кроки моделі й виконання інструментів.
     pub fn drive(&mut self, llm: &mut dyn Llm, env: &mut ToolEnv, limits: &Limits) -> AgentStatus {
-        let t0 = Instant::now();
+        let _deadline = crate::progress::Deadline::start(Instant::now(), limits.max_time);
         loop {
+            if crate::progress::expired() {
+                return AgentStatus::TimeLimit;
+            }
+            if crate::progress::cancelled() {
+                self.error = Some("Клієнт закрив з’єднання".into());
+                return AgentStatus::Error;
+            }
             if self.steps.len() >= limits.max_steps {
                 return AgentStatus::StepLimit;
             }
-            if t0.elapsed() > limits.max_time {
-                return AgentStatus::TimeLimit;
-            }
             let ts = Instant::now();
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Агент готує крок {}", self.steps.len() + 1)}));
-            let (raw, tokens) = match llm.step(&self.messages) {
+            let result = llm.step(&self.messages);
+            if crate::progress::expired() {
+                return AgentStatus::TimeLimit;
+            }
+            let (raw, tokens) = match result {
                 Ok(r) => r,
                 Err(e) => {
                     self.error = Some(format!("{e:#}"));
                     return AgentStatus::Error;
                 }
             };
+            if crate::progress::cancelled() {
+                self.error = Some("Клієнт закрив з’єднання".into());
+                return AgentStatus::Error;
+            }
             self.tokens += tokens;
             let (header, parsed) = text_blocks::parse(&raw);
             let public_header = match serde_json::from_str::<Value>(header) {
@@ -567,6 +581,13 @@ impl AgentRun {
                     && (prior.ok || prior.observation.as_deref().is_some_and(|s| s.starts_with("The user DENIED")))
             })).flatten();
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Інструмент агента · {tool}")}));
+            if crate::progress::expired() {
+                return AgentStatus::TimeLimit;
+            }
+            if crate::progress::cancelled() {
+                self.error = Some("Клієнт закрив з’єднання".into());
+                return AgentStatus::Error;
+            }
             let res = if !self.profile.allows(&tool) {
                 Err(anyhow::anyhow!("This tool is unavailable for the selected agent profile: {tool}"))
             } else if env.code.is_some() && tools::sandbox_file_tool(&tool) {
@@ -639,11 +660,7 @@ impl AgentRun {
     }
 
     pub(crate) fn confirmation_id(&self) -> String {
-        if self.pending_batch.is_some() || self.needs_confirmation() {
-            format!("{}-step-{}", self.id, self.steps.len())
-        } else {
-            self.id.clone()
-        }
+        format!("{}-step-{}", self.id, self.steps.len())
     }
 
     pub fn pending_action(&self) -> Option<PendingAction> {
@@ -782,6 +799,9 @@ fn generate_json_with_status(
     let mut searched = 0;
     let mut complete = false;
     while n < max_tokens {
+        if file_blocks && crate::progress::check().is_err() {
+            break;
+        }
         let t = if let Some(remaining) = &mut blocks {
             let t = crate::hf::sample(&mut logits, &[], sampling, rng);
             let Some(bytes) = vocab.get(t as usize).filter(|b| !b.is_empty()) else { break };
@@ -872,6 +892,7 @@ impl Llm for HfLlm<'_> {
         }
         let mut batch = 1;
         let (ids, max_tokens) = loop {
+            crate::progress::check()?;
             let text = self.tok.render(&msgs)? + STEP_PREFIX;
             let ids = self.tok.encode(&text)?;
             let available = max_ctx.saturating_sub(ids.len());
@@ -921,7 +942,7 @@ impl Llm for HfLlm<'_> {
             );
         };
         let (model, state, lora) = (self.model, &mut *self.state, self.lora);
-        let mut first = Some(model.prefill(state, &ids, lora).0);
+        let mut first = Some(model.prefill_checked(state, &ids, lora, crate::progress::check)?.0);
         let stop_at = max_ctx;
         let (text, n, complete) = generate_json_with_status(
             |t| match t {
@@ -938,6 +959,7 @@ impl Llm for HfLlm<'_> {
             max_tokens,
             true,
         );
+        crate::progress::check()?;
         ensure_complete_step(complete, n)?;
         Ok((text, n))
     }
@@ -1083,6 +1105,54 @@ mod tests {
         assert!(run.steps[2].observation.as_deref().unwrap().contains("рядка new"));
         assert!(run.answer(AgentStatus::Error).contains("Записано main.cs"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+    }
+
+    #[test]
+    fn expired_generation_does_not_start_file_tool() {
+        struct Slow;
+        impl Llm for Slow {
+            fn step(&mut self, _: &[(String, String)]) -> Result<(String, usize)> {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok((r#"{"tool":"code_edit","args":{"path":"late.rs","new":"late"}}"#.into(), 10))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(5)).unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let mut run = AgentRun::new("deadline".into(), "system".into(), "create a file");
+        let limits = Limits {
+            max_time: Duration::from_millis(10),
+            auto_approve: true,
+            ..Limits::default()
+        };
+        assert_eq!(run.drive(&mut Slow, &mut env, &limits), AgentStatus::TimeLimit);
+        assert!(run.pending_action().is_none());
+        assert!(!dir.path().join("late.rs").exists());
+    }
+
+    #[test]
+    fn each_single_file_confirmation_has_its_own_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(5)).unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let mut model = Script(vec![
+            r#"{"tool":"code_edit","args":{"path":"first.rs","new":"first"}}"#,
+            r#"{"tool":"code_edit","args":{"path":"second.rs","new":"second"}}"#,
+        ]);
+        let mut run = AgentRun::new("two-edits".into(), "system".into(), "create two files");
+        let limits = Limits::default();
+
+        assert_eq!(run.drive(&mut model, &mut env, &limits), AgentStatus::NeedsConfirmation);
+        let first = run.pending_action().unwrap().run_id;
+        run.resolve_pending(&mut env, true).unwrap();
+        assert_eq!(run.drive(&mut model, &mut env, &limits), AgentStatus::NeedsConfirmation);
+        let second = run.pending_action().unwrap().run_id;
+        assert_ne!(first, second);
+        assert!(!dir.path().join("second.rs").exists());
     }
 
     #[test]

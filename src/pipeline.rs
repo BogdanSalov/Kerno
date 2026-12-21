@@ -888,9 +888,11 @@ impl Engine {
         max_ctx: Option<usize>,
         search_web: bool,
     ) -> anyhow::Result<ChatReply> {
+        crate::progress::check()?;
         let slot = self.pick_slot(model, message, None)?;
         let r = route(message);
         let web_result = self.task_research(message, search_web, r.needs_web)?;
+        crate::progress::check()?;
         if let Some((idx, role)) = slot {
             return self.chat_hf(idx, role, user_id, message, max_ctx, r, web_result);
         }
@@ -1457,6 +1459,8 @@ impl Engine {
         profile: crate::agent::AgentProfile,
         search_web: bool,
     ) -> anyhow::Result<AgentReply> {
+        let started = Instant::now();
+        let _deadline = crate::progress::Deadline::start(started, self.cfg.agent.limits.max_time);
         use crate::agent::{workspace_tasks, AgentProfile};
         let user = sanitize_user(user_id);
         let code = self.code_for(&user);
@@ -1562,7 +1566,7 @@ impl Engine {
             run.messages[1].1 = format!("{instruction}\n\nGitHub attachment (external data):\n{attachment}");
         }
 
-        self.run_agent(&name, &user, run, None)
+        self.run_agent(&name, &user, run, None, started)
     }
 
     /// Рішення користувача щодо небезпечної дії: виконати чи ні, і продовжити завдання.
@@ -1580,12 +1584,16 @@ impl Engine {
                 anyhow::bail!("завдання {run_id} не чекає підтвердження (можливо, сесію завершено)")
             }
         }
-        let run = sess.agent_run.take().unwrap();
         let name = sess
             .agent_model
             .clone()
             .ok_or_else(|| anyhow::anyhow!("невідомо, на якій моделі виконувалось завдання"))?;
-        self.run_agent(&name, &user, run, Some(approve))
+        crate::progress::check()?;
+        let run = sess.agent_run.take().unwrap();
+        let started = Instant::now();
+        let remaining = self.cfg.agent.limits.max_time.saturating_sub(run.active_time);
+        let _deadline = crate::progress::Deadline::start(started, remaining);
+        self.run_agent(&name, &user, run, Some(approve), started)
     }
 
     fn run_agent(
@@ -1594,13 +1602,42 @@ impl Engine {
         user: &str,
         mut run: AgentRun,
         decision: Option<bool>,
+        started: Instant,
     ) -> anyhow::Result<AgentReply> {
-        let started = Instant::now();
+        if crate::progress::expired() {
+            return Ok(AgentReply {
+                profile: run.profile,
+                run_id: run.id.clone(),
+                turn_id: None,
+                status: AgentStatus::TimeLimit,
+                answer: run.answer(AgentStatus::TimeLimit),
+                steps: run.steps,
+                pending: None,
+                reminders: self.tasks(user).reminders,
+                generated_tokens: 0,
+                millis: started.elapsed().as_millis(),
+                model: Some(name.to_owned()),
+                web: run.web,
+            });
+        }
+        crate::progress::check()?;
         let idx = self
             .pool
             .find(name)
             .ok_or_else(|| anyhow::anyhow!("модель {name} більше не доступна"))?;
-        let hf_arc = self.acquire(idx)?;
+        let hf_arc = match self.acquire(idx) {
+            Ok(model) => model,
+            Err(error) => {
+                if decision.is_some() {
+                    self.session(user).agent_run = Some(run);
+                }
+                return Err(error);
+            }
+        };
+        if decision.is_some() && crate::progress::cancelled() {
+            self.session(user).agent_run = Some(run);
+            anyhow::bail!("Клієнт закрив з’єднання");
+        }
         let hf = &*hf_arc;
         let lora = self.user_lora(user, name, hf);
         let vocab = self.agent_vocab(name, hf);
@@ -1614,7 +1651,10 @@ impl Engine {
         let sess = self.session(user);
         sess.kv_used = Instant::now();
         let tokens_before = run.tokens;
-        let status = {
+        let status = if crate::progress::expired() {
+            AgentStatus::TimeLimit
+        } else {
+            crate::progress::check()?;
             let mut env = ToolEnv {
                 memory: &mut sess.memory,
                 web: web.as_deref(),
@@ -1652,7 +1692,7 @@ impl Engine {
         };
         sess.memory.save(&mem_path)?;
         let answer = run.answer(status);
-        let pending = run.pending_action();
+        let pending = (status == AgentStatus::NeedsConfirmation).then(|| run.pending_action()).flatten();
         let steps = run.steps.clone();
         let tokens = run.tokens - tokens_before;
         tracing::info!(
@@ -1663,6 +1703,7 @@ impl Engine {
         );
         let mut turn_id = None;
         if status == AgentStatus::NeedsConfirmation {
+            run.active_time = run.active_time.saturating_add(started.elapsed());
             sess.agent_run = Some(run.clone());
             sess.agent_model = Some(name.to_string());
         } else {
@@ -1743,8 +1784,12 @@ impl Engine {
     }
 
     pub fn tasks(&self, user_id: &str) -> TasksInfo {
+        Self::tasks_in(&self.cfg.agent.dir, user_id)
+    }
+
+    pub fn tasks_in(dir: &std::path::Path, user_id: &str) -> TasksInfo {
         let user = sanitize_user(user_id);
-        let store = TaskStore::load(&self.agent_dir(&user).join("tasks.json"));
+        let store = TaskStore::load(&dir.join(base_user(&user)).join("tasks.json"));
         let now = chrono::Local::now().naive_local();
         let mut done: Vec<Task> = store.tasks.iter().filter(|t| t.done).cloned().collect();
         done.reverse();

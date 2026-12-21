@@ -648,6 +648,7 @@ impl CodeConfig {
     pub(super) fn run_argv_capture(
         &self, args: &[String], cmd: &str, max_chars: usize, stdout_summary: bool,
     ) -> Result<(CommandResult, String)> {
+        crate::progress::check()?;
         let started = Instant::now();
         let mut child = Command::new(&args[0])
             .args(&args[1..])
@@ -671,7 +672,7 @@ impl CodeConfig {
             if let Some(s) = child.try_wait()? {
                 break Some(s);
             }
-            if started.elapsed() > self.timeout {
+            if started.elapsed() > self.timeout || crate::progress::check().is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -698,7 +699,11 @@ impl CodeConfig {
                 s.code().map(|c| c.to_string()).unwrap_or_else(|| "сигнал".into()),
                 started.elapsed().as_secs_f32()
             ),
-            None => format!("$ {cmd}\nперервано: тайм-аут {} с", self.timeout.as_secs()),
+            None => {
+                let reason = crate::progress::check().err()
+                    .map_or_else(|| format!("тайм-аут {} с", self.timeout.as_secs()), |e| e.to_string());
+                format!("$ {cmd}\nперервано: {reason}")
+            }
         };
         let important = if stdout_summary && !stdout.trim().is_empty() {
             stdout.clone()

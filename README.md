@@ -211,7 +211,7 @@ cargo run --release -- --host 127.0.0.1 --hf-model models/my-code-model \
 | POST | `/api/adapters/rollback` | відкат адаптера на попередню версію |
 | POST | `/api/adapters/train` | запустити донавчання вручну |
 | POST | `/api/agent` | `{"user_id","message"}` → кроки агента, відповідь, дія на підтвердження |
-| POST | `/api/agent/confirm` | `{"user_id","run_id","approve":true\|false}` → продовжити після рішення |
+| POST | `/api/agent/confirm` | `{"user_id","run_id","approve":true\|false}` → продовжити після рішення, використовуючи `pending.run_id` поточного кроку |
 | POST | `/api/agent/tool` | `{"user_id","tool","args"}` → викликати інструмент напряму, без моделі |
 | GET | `/api/tasks?user_id=...` | задачі: відкриті, виконані, нагадування |
 | GET | `/api/models` | моделі з теки `models_dir` (kerno.toml) і активна модель |

@@ -7,16 +7,22 @@ type Sink = Box<dyn Fn(Value)>;
 type Decoder = Box<dyn Fn(&[u32]) -> String>;
 
 thread_local! {
+    static DEADLINE: RefCell<Option<Instant>> = const { RefCell::new(None) };
     static PROGRESS: RefCell<Option<Progress>> = const { RefCell::new(None) };
 }
 
 struct Progress {
     sink: Sink,
+    cancelled: Box<dyn Fn() -> bool>,
     decoder: Option<Decoder>,
     last: Option<Instant>,
 }
 
-pub fn with_sink<T>(sink: impl Fn(Value) + 'static, run: impl FnOnce() -> T) -> T {
+pub fn with_stream<T>(
+    sink: impl Fn(Value) + 'static,
+    cancelled: impl Fn() -> bool + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
     struct Restore(Option<Progress>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -25,10 +31,52 @@ pub fn with_sink<T>(sink: impl Fn(Value) + 'static, run: impl FnOnce() -> T) -> 
     }
     let _restore = Restore(PROGRESS.with(|slot| slot.replace(Some(Progress {
         sink: Box::new(sink),
+        cancelled: Box::new(cancelled),
         decoder: None,
         last: None,
     }))));
     run()
+}
+
+pub(crate) struct Deadline(Option<Instant>);
+
+impl Deadline {
+    pub(crate) fn start(started: Instant, budget: Duration) -> Self {
+        let next = started.checked_add(budget);
+        DEADLINE.with(|deadline| {
+            let previous = *deadline.borrow();
+            let first = match (previous, next) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            deadline.replace(first);
+            Self(previous)
+        })
+    }
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        DEADLINE.with(|deadline| deadline.replace(self.0));
+    }
+}
+
+pub(crate) fn remaining() -> Option<Duration> {
+    DEADLINE.with_borrow(|deadline| deadline.map(|at| at.saturating_duration_since(Instant::now())))
+}
+
+pub(crate) fn expired() -> bool {
+    remaining().is_some_and(|duration| duration.is_zero())
+}
+
+pub(crate) fn cancelled() -> bool {
+    PROGRESS.with_borrow(|slot| slot.as_ref().is_some_and(|p| (p.cancelled)()))
+}
+
+pub(crate) fn check() -> anyhow::Result<()> {
+    anyhow::ensure!(!expired(), "Вичерпано ліміт часу на завдання");
+    anyhow::ensure!(!cancelled(), "Клієнт закрив з’єднання");
+    Ok(())
 }
 
 pub(crate) fn decoder(make: impl FnOnce() -> Decoder) {
