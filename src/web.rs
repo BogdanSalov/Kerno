@@ -300,6 +300,12 @@ impl WebClient {
 
     /// Пошук + завантаження сторінок + відбір найрелевантніших уривків.
     pub fn research(&self, query: &str, extra_urls: &[String], top_passages: usize) -> WebResult {
+        self.research_with_search(query, extra_urls, top_passages, false)
+    }
+
+    pub(crate) fn research_with_search(
+        &self, query: &str, extra_urls: &[String], top_passages: usize, force_search: bool,
+    ) -> WebResult {
         let mut res = WebResult {
             query: query.to_string(),
             ..Default::default()
@@ -318,7 +324,7 @@ impl WebClient {
                 Err(e) => res.errors.push(format!("{u}: {e:#}")),
             }
         }
-        if extra_urls.is_empty() {
+        if extra_urls.is_empty() || (force_search && !query.is_empty()) {
             match self.search(query) {
                 Ok(hits) => {
                     for h in &hits {
@@ -332,7 +338,11 @@ impl WebClient {
                             Err(e) => res.errors.push(format!("{}: {e:#}", h.url)),
                         }
                     }
-                    res.hits = hits;
+                    for hit in hits {
+                        if !res.hits.iter().any(|current| current.url == hit.url) {
+                            res.hits.push(hit);
+                        }
+                    }
                 }
                 Err(e) => res.errors.push(format!("пошук: {e:#}")),
             }
@@ -413,6 +423,13 @@ mod tests {
             .passages
             .iter()
             .all(|p| !p.text.contains("var x") && !p.text.contains("меню")));
+
+        let with_link = c.research_with_search(
+            "столиця України Київ", &[format!("{base}/other")], 3, true,
+        );
+        assert!(with_link.errors.is_empty(), "{:?}", with_link.errors);
+        assert!(with_link.hits.iter().any(|h| h.url == format!("{base}/page")));
+        assert!(with_link.hits.iter().any(|h| h.url == format!("{base}/other")));
 
         // Без allow_private локальні адреси не завантажуються (захист від SSRF).
         cfg.allow_private = false;

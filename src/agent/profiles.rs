@@ -41,7 +41,7 @@ impl AgentProfile {
 
     pub(crate) fn allows(self, tool: &str) -> bool {
         use AgentProfile::*;
-        if matches!(tool, "code_tree" | "code_search" | "code_symbol" | "code_read") {
+        if matches!(tool, "code_tree" | "code_search" | "code_symbol" | "code_read" | "web_search" | "fetch") {
             return true;
         }
         match self {

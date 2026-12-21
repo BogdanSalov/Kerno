@@ -246,6 +246,7 @@ pub fn model_line(r: &Value) -> Option<String> {
 pub fn diagnostics(r: &Value) -> Vec<String> {
     let mut out = Vec::new();
     out.extend(model_line(r));
+    out.extend(web_diagnostics(&r["web"]));
     let route = &r["route"];
     let complex = route["complexity"].as_str() == Some("Complex");
     let reasons: Vec<&str> = route["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
@@ -310,6 +311,20 @@ pub fn diagnostics(r: &Value) -> Vec<String> {
         out.push(format!("LoRA-адаптер: v{a}"));
     }
     out
+}
+
+pub fn web_diagnostics(web: &Value) -> Vec<String> {
+    let Some(hits) = web["hits"].as_array() else { return Vec::new() };
+    let mut result = vec![format!("Вебпошук · {} джерел", hits.len())];
+    for hit in hits {
+        if let Some(url) = hit["url"].as_str() {
+            result.push(format!("{} · {url}", hit["title"].as_str().unwrap_or("Джерело")));
+        }
+    }
+    if let Some(error) = web["errors"].as_array().and_then(|list| list.first()).and_then(Value::as_str) {
+        result.push(error.to_string());
+    }
+    result
 }
 
 /// Кроки агента для показу: думка, виклик інструмента, результат.

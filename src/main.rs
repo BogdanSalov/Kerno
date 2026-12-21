@@ -355,6 +355,8 @@ struct ChatReq {
     #[serde(default)]
     max_ctx: Option<usize>,
     #[serde(default)]
+    web_search: bool,
+    #[serde(default)]
     profile: kerno::agent::AgentProfile,
 }
 
@@ -415,7 +417,7 @@ async fn chat(
         return Err(anyhow::anyhow!("порожнє повідомлення").into());
     }
     let msg: String = req.message.chars().take(4000).collect();
-    reply_with_progress(&headers, e, move |e| e.chat_with_context(&req.user_id, &msg, req.model.as_deref(), req.max_ctx)).await
+    reply_with_progress(&headers, e, move |e| e.chat_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, req.web_search)).await
 }
 
 async fn end_session(
@@ -638,7 +640,7 @@ async fn agent(
             if let Some(ws) = ws {
                 e.set_workspace(&req.user_id, ws);
             }
-            e.agent_with_profile(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), req.profile)
+            e.agent_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), req.profile, req.web_search)
     }).await
 }
 

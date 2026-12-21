@@ -65,6 +65,7 @@
       <option value="auto">Авто</option>
       <option value="(вбудована)">Гібрид Kerno</option>
     </select></label>
+    <label id="webLabel" title="Пошук через SearXNG перед відповіддю"><input type="checkbox" id="webSearch" disabled> Пошук в інтернеті</label>
     <label id="agentProfileLabel" hidden>Роль <select id="agentProfile"><option value="general">Загальний</option></select></label>
     <button id="end" title="Консолідація пам'яті та скидання стану діалогу">Завершити сесію</button>
     <button id="clear">Стерти пам'ять</button>
@@ -178,7 +179,7 @@ function details(r) {
 function sources(web) {
   const box = el("details");
   box.open = true;
-  box.appendChild(el("summary", "", `Інтернет: ${web.hits.length} джерел, ${web.passages.length} уривків передано моделі`));
+  box.appendChild(el("summary", "", `Інтернет: ${web.hits.length} джерел`));
   const ul = el("ul");
   for (const h of web.hits) {
     const li = el("li");
@@ -267,6 +268,7 @@ function renderAgent(box, r) {
   box.replaceChildren(document.createTextNode(r.answer || "(порожня відповідь)"));
   if (STATUS[r.status]) { box.appendChild(document.createTextNode(" ")); box.appendChild(el("span", "tag", STATUS[r.status])); }
   box.appendChild(stepsBox(r));
+  if (r.web) box.appendChild(sources(r.web));
   if (r.pending) box.appendChild(confirmBox(box, r.pending));
   if (r.turn_id) box.appendChild(feedbackBar(r.turn_id));
   log.scrollTop = log.scrollHeight;
@@ -324,15 +326,18 @@ $("f").addEventListener("submit", async (e) => {
   const selected = $("messageModel").value;
   const model = agentOn && selected === "(вбудована)" ? "auto" : selected;
   const pending = add("bot", agentOn ? "" : "…");
+  const web_search = $("webSearch").checked && !$("webSearch").disabled;
   try {
     if (agentOn) {
-      renderAgent(pending, await streamReply("/api/agent", {user_id: user(), message: text, model, profile: $("agentProfile").value}, liveAgent(pending)));
+      renderAgent(pending, await streamReply("/api/agent", {user_id: user(), message: text, model, web_search, profile: $("agentProfile").value}, liveAgent(pending)));
       return;
     }
-    const r = await streamReply("/api/chat", {user_id: user(), message: text, model}, event => {
+    const r = await streamReply("/api/chat", {user_id: user(), message: text, model, web_search}, event => {
       if (event.kind === "text") {
         pending.textContent = event.text;
         log.scrollTop = log.scrollHeight;
+      } else if (event.kind === "stage") {
+        pending.textContent = event.text;
       }
     });
     pending.textContent = r.reply || "(порожня відповідь)";
@@ -422,6 +427,8 @@ $("messageModel").addEventListener("change", loadAdapters);
 
 async function loadInfo() {
   const i = await api("/api/info");
+  $("webSearch").disabled = !i.web_available;
+  $("webLabel").title = i.web_available ? "Пошук через SearXNG перед відповіддю" : "Увімкніть вебпошук на сервері через --web або [web] enabled = true";
   if (!i.agent || !i.agent.available) {
     $("agentMode").disabled = true;
     $("agentLabel").title = "Агент працює лише з готовою моделлю: запустіть сервер з --hf-model. Задачі в бічній панелі працюють і без неї.";

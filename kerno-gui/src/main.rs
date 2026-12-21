@@ -181,6 +181,7 @@ struct App {
     initial_send: Option<String>,
     /// Модель для наступних повідомлень: "auto", "chat", "code" або ім'я моделі.
     msg_model: String,
+    search_web: bool,
 }
 
 impl App {
@@ -245,6 +246,7 @@ impl App {
             reminded: false,
             initial_send: cli.send,
             msg_model: "auto".into(),
+            search_web: false,
         };
         app.refresh_all(&cc.egui_ctx);
         app
@@ -335,12 +337,17 @@ impl App {
         self.info.as_ref().is_some_and(|i| i["agent"]["available"].as_bool() == Some(true))
     }
 
+    fn web_available(&self) -> bool {
+        self.info.as_ref().is_some_and(|info| info["web_available"].as_bool() == Some(true))
+    }
+
     fn send(&mut self, ctx: &egui::Context, text: String) {
         let text = text.trim().to_string();
         if text.is_empty() || self.cur().busy {
             return;
         }
         let agent = self.cur().agent && self.agent_available();
+        let web_search = self.search_web && self.web_available();
         let chat = self.cur();
         if !chat.titled && !chat.log.iter().any(|m| matches!(m, Msg::User(_))) {
             chat.title = title_from(&text);
@@ -363,11 +370,11 @@ impl App {
         let (c, key, m) = (self.client.clone(), self.chat_key(&id), model.to_owned());
         if agent {
             api::spawn_reply(&self.tx, ctx, c, id, idx, "/api/agent", serde_json::json!({
-                "user_id":key, "message":text, "workspace":ws, "model":m, "max_ctx":max_ctx, "profile":profile
+                "user_id":key, "message":text, "workspace":ws, "model":m, "max_ctx":max_ctx, "profile":profile, "web_search":web_search
             }));
         } else {
             api::spawn_reply(&self.tx, ctx, c, id, idx, "/api/chat", serde_json::json!({
-                "user_id":key, "message":text, "model":m, "max_ctx":max_ctx
+                "user_id":key, "message":text, "model":m, "max_ctx":max_ctx, "web_search":web_search
             }));
         }
     }
@@ -387,7 +394,10 @@ impl App {
                 let Some(Msg::Bot(b)) = ch.log.get_mut(idx) else { return };
                 let text = event["text"].as_str().unwrap_or_default();
                 match event["kind"].as_str() {
-                    Some("text") => b.text = text.to_string(),
+                    Some("text") => {
+                        b.text = text.to_string();
+                        b.live_status.clear();
+                    }
                     Some("thought" | "stage") => b.live_status = text.to_string(),
                     Some("step") => {
                         let step = &event["step"];
@@ -435,6 +445,7 @@ impl App {
                             b.text = api::agent_answer(&r);
                             b.error = false;
                             b.diag = api::model_line(&r).into_iter().collect();
+                            b.diag.extend(api::web_diagnostics(&r["web"]));
                             b.steps = api::agent_steps(&r);
                             b.step_logs = r["steps"].as_array().into_iter().flatten()
                                 .filter_map(|s| Some((s["n"].as_u64()?, s["full_log"].as_str()?.to_owned())))
@@ -1235,6 +1246,8 @@ impl App {
             "Напишіть повідомлення… (Enter — надіслати, Shift+Enter — новий рядок)"
         };
         self.message_model_picker(ui);
+        ui.add_enabled(self.web_available(), egui::Checkbox::new(&mut self.search_web, "Пошук в інтернеті"))
+            .on_disabled_hover_text("Увімкніть вебпошук на сервері через --web або [web] enabled = true");
         ui.horizontal(|ui| {
             let btn_w = 110.0;
             let r = ui.add(
