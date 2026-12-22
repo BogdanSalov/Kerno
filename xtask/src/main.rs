@@ -8,7 +8,7 @@
 //!   cargo xtask android           лише Android-додаток: target/dist/kerno-android.apk
 //!
 //! Образ містить release-бінарники kerno, kerno-tools і kerno-gui, kerno.toml (з kerno.toml.example),
-//! Android-додаток kerno-android.apk, configs/, порожні models/ і data/, скрипти запуску та README. Моделі не включаються:
+//! Android-додаток kerno-android.apk, configs/, порожні models/, data/ і projects/, скрипти запуску та README. Моделі не включаються:
 //! їх кладуть у models/ (кожна модель — окрема підтека).
 
 mod android;
@@ -207,7 +207,7 @@ fn dist(o: &Opts) -> Result<(), String> {
     run(&mut build)?;
     let apk = android_tools.map(|tools| android::build(&root, &tools)).transpose()?;
 
-    // 2. Тека образу. Наявні models/ і data/ користувача не чіпаємо, решту оновлюємо.
+    // 2. Тека образу. Наявні models/, data/ і projects/ користувача не чіпаємо, решту оновлюємо.
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let release = root.join("target").join("release");
     let mut bins = vec!["kerno", "kerno-tools"];
@@ -237,7 +237,7 @@ fn dist(o: &Opts) -> Result<(), String> {
         write(&settings, &example)?;
     }
     write(&out.join("kerno.toml.example"), &example)?;
-    for d in ["models", "data"] {
+    for d in ["models", "data", "projects"] {
         fs::create_dir_all(out.join(d)).map_err(|e| format!("{d}: {e}"))?;
     }
     write(&out.join("models").join("README.txt"), MODELS_NOTE)?;
@@ -262,12 +262,12 @@ fn dist(o: &Opts) -> Result<(), String> {
     }
     let _ = fs::copy(root.join("LICENSE"), out.join("LICENSE"));
 
-    // 3. Архів без вмісту models/ і data/ (там можуть бути моделі й дані користувача).
+    // 3. Архів без вмісту models/, data/ і projects/ (там можуть бути моделі, дані й проєкти користувача).
     if o.archive && o.out.is_none() {
         let parent = out.parent().expect("батьківська тека");
         let tgz = parent.join(format!("{name}.tar.gz"));
         let mut tar = Command::new("tar");
-        tar.current_dir(parent).arg("czf").arg(&tgz).arg(format!("--exclude={name}/data/*"));
+        tar.current_dir(parent).arg("czf").arg(&tgz).args(["data", "projects"].map(|d| format!("--exclude={name}/{d}/*")));
         // Підтеки models/ (самі моделі) не пакуємо, а підказку й порожню теку — так.
         for e in fs::read_dir(out.join("models")).into_iter().flatten().flatten() {
             if e.path().is_dir() {

@@ -36,6 +36,14 @@ class DemoTest {
     }
 
     @Test
+    fun projectsAreChosenByName() {
+        val created = client.createProject("Мій сайт")
+        assertTrue(created to "Мій сайт" in client.projects())
+        assertEquals("app", Chat("1", "s").apply { workspace = "/home/me/app/" }.project)
+        assertEquals("", Chat("1", "s").project)
+    }
+
+    @Test
     fun agentAsksBeforeEditing() {
         val waiting = agent("/api/agent", "ask")
         assertEquals(3, waiting.steps.length())

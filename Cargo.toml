@@ -7,6 +7,8 @@ description = "Навчальний прототип гібридної моде
 
 [workspace]
 members = [".", "kerno-gui", "xtask"]
+# Проєкти користувачів, якщо сервер запущено з репозиторію: інакше cargo шукатиме їх серед members.
+exclude = ["projects", "data"]
 
 [features]
 default = []

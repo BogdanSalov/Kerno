@@ -71,6 +71,7 @@
   dialog p { margin:0 0 10px; }
   dialog form { padding:0; border:0; }
   dialog form input { flex:1; min-width:0; padding:8px 10px; border:1px solid var(--border); border-radius:6px; background:var(--bg); text-transform:uppercase; letter-spacing:.1em; }
+  dialog form input.name { text-transform:none; letter-spacing:normal; }
   dialog img { display:block; margin:0 auto 10px; width:220px; border-radius:8px; }
   .code { font-size:22px; font-weight:600; letter-spacing:.08em; text-align:center; }
   .error { color:#d33; min-height:1.5em; margin:8px 0 0; }
@@ -92,6 +93,10 @@
     <label>Модель <select id="messageModel">
       <option value="auto">Авто</option>
       <option value="(вбудована)">Гібрид Kerno</option>
+    </select></label>
+    <label title="Проєкт, з яким працює Kerno: код і документи. Де він лежить, вирішує сервер">Проєкт <select id="project">
+      <option value="">Без проєкту</option>
+      <option value="+">+ Новий проєкт…</option>
     </select></label>
     <label id="webLabel" title="Пошук через SearXNG перед відповіддю"><input type="checkbox" id="webSearch" disabled> Пошук в інтернеті</label>
     <button id="phone" hidden title="Відкрити цей чат на телефоні чи іншому комп'ютері">📱 Телефон</button>
@@ -127,6 +132,12 @@
   <form id="codeForm"><input id="codeInput" aria-label="Код доступу" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false"><button class="primary">Увійти</button></form>
   <p class="error" id="codeError" role="alert"></p>
 </dialog>
+<dialog id="projectDialog">
+  <h2>Новий проєкт</h2>
+  <form id="projectForm"><input id="projectName" class="name" aria-label="Назва проєкту" placeholder="Назва, наприклад «Мій сайт»" maxlength="100" autocomplete="off"><button class="primary">Створити</button></form>
+  <p class="error" id="projectError" role="alert"></p>
+  <button id="projectClose">Скасувати</button>
+</dialog>
 <dialog id="phoneDialog">
   <h2>Підключити телефон</h2>
   <div id="phoneBody"></div>
@@ -137,7 +148,7 @@ const $ = (id) => document.getElementById(id);
 const log = $("log");
 const user = () => $("user").value.trim() || "default";
 $("user").value = localStorage.getItem("kerno-user") || "default";
-$("user").addEventListener("change", () => { localStorage.setItem("kerno-user", user()); loadFacts(); loadAdapters(); loadTasks(); loadDocs(); restoreAgent(); });
+$("user").addEventListener("change", () => { localStorage.setItem("kerno-user", user()); loadFacts(); loadAdapters(); loadTasks(); loadDocs(); loadProjects(); restoreAgent(); });
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function add(cls, text) { const m = el("div", "msg " + cls, text); log.appendChild(m); log.scrollTop = log.scrollHeight; return m; }
@@ -665,6 +676,44 @@ $("filePicker").onchange = () => { upload([...$("filePicker").files]); $("filePi
 document.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
 document.addEventListener("drop", (e) => { if (e.dataTransfer.files.length) { e.preventDefault(); upload([...e.dataTransfer.files]); } });
 
+// ---------- Проєкти: користувач бачить лише назви, теки розміщує сервер ----------
+const projectKey = () => "kerno-project:" + user();
+// null — ще не вибирали: тоді лишається те, що чат уже має на сервері.
+const savedProject = () => localStorage.getItem(projectKey());
+const workspace = () => savedProject() ?? undefined;
+async function loadProjects() {
+  const select = $("project");
+  const r = await api("/api/projects").catch(() => null);
+  if (!r) return;
+  const options = r.projects.map(p => { const o = el("option", "", p.name); o.value = p.workspace; return o; });
+  select.replaceChildren(select.options[0], ...options, select.options[select.options.length - 1]);
+  // Проєкт могли прибрати на сервері.
+  if (savedProject() && !r.projects.some(p => p.workspace === savedProject())) {
+    add("sys", `Проєкту «${savedProject()}» більше немає на сервері. Чат працює без проєкту.`);
+    localStorage.setItem(projectKey(), "");
+  }
+  select.value = savedProject() ?? "";
+}
+$("project").addEventListener("change", () => {
+  if ($("project").value !== "+") return localStorage.setItem(projectKey(), $("project").value);
+  $("project").value = savedProject() ?? "";
+  $("projectName").value = "";
+  $("projectError").textContent = "";
+  $("projectDialog").showModal();
+});
+$("projectForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const p = await api("/api/projects", { method: "POST", body: JSON.stringify({ name: $("projectName").value }) });
+    localStorage.setItem(projectKey(), p.workspace);
+    $("projectDialog").close();
+    await loadProjects();
+    add("sys", `Проєкт «${p.name}» створено. Kerno працює з ним у цьому чаті.`);
+  } catch (err) { $("projectError").textContent = "Не вдалося створити: " + err.message; }
+});
+$("projectName").oninput = () => { $("projectError").textContent = ""; };
+$("projectClose").onclick = () => $("projectDialog").close();
+
 const MAX_MESSAGE = 4000;
 $("f").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -684,10 +733,10 @@ $("f").addEventListener("submit", async (e) => {
   const web_search = $("webSearch").checked && !$("webSearch").disabled;
   try {
     // Звичайна відповідь чи робота з інструментами, вирішує сервер.
-    const route = await api("/api/dispatch", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model }) });
+    const route = await api("/api/dispatch", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model, workspace: workspace() }) });
     if (route.agent) {
       pending.replaceChildren();
-      renderAgent(pending, await runAgent("/api/agent", {user_id: user(), message: text, model, web_search, helper: route.helper}, pending));
+      renderAgent(pending, await runAgent("/api/agent", {user_id: user(), message: text, model, web_search, helper: route.helper, workspace: workspace()}, pending));
       return;
     }
     const r = await streamReply("/api/chat", {user_id: user(), message: text, model, web_search}, event => {
@@ -810,6 +859,7 @@ async function loadInfo() {
 loadFacts();
 loadAdapters();
 loadDocs();
+loadProjects();
 loadTasks().then(t => {
   if (t && t.reminders.length) add("sys", "Нагадування: " + t.reminders.map(k => `${k.title} (${overdue(k) ? "прострочено, " : ""}до ${k.due})`).join("; "));
 });

@@ -146,7 +146,9 @@ class Chat(val id: String, val server: String) {
     var title = NEW
     var web = false
     var model = "auto"
+    /** Проєкт: назва або, для старих чатів, шлях на комп'ютері. */
     var workspace = ""
+    val project get() = workspace.trimEnd('/').substringAfterLast('/')
     var draft = ""
     var updated = System.currentTimeMillis()
     val messages = mutableListOf<Message>()

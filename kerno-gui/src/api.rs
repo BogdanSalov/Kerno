@@ -35,6 +35,9 @@ pub enum Event {
     TestConn(String, Result<String, String>),
     /// Перевірка workspace чату на сервері.
     Workspace { chat: String, res: Result<Value, String> },
+    /// Проєкти на сервері.
+    Projects(Result<Value, String>),
+    ProjectCreated { chat: String, res: Result<Value, String> },
     /// Список моделей сервера.
     Models(Result<Value, String>),
     /// Результат перемикання моделі.
@@ -273,6 +276,15 @@ impl Client {
         self.post("/api/workspace", &json!({ "user_id": user, "path": path }))
     }
 
+    pub fn projects(&self) -> Result<Value, String> {
+        self.get("/api/projects")
+    }
+
+    /// Теку для проєкту вибирає сервер.
+    pub fn create_project(&self, name: &str) -> Result<Value, String> {
+        self.post("/api/projects", &json!({ "name": name }))
+    }
+
     pub fn tool(&self, user: &str, tool: &str, args: Value) -> Result<Value, String> {
         self.post("/api/agent/tool", &json!({ "user_id": user, "tool": tool, "args": args }))
     }
@@ -374,6 +386,13 @@ pub fn spawn(tx: &Sender<Event>, ctx: &egui::Context, f: impl FnOnce() -> Event 
         let _ = tx.send(f());
         ctx.request_repaint();
     });
+}
+
+/// Чи працює сервер на цьому ж комп'ютері.
+pub fn is_local(base: &str) -> bool {
+    let address = base.split_once("://").map_or(base, |(_, rest)| rest).split('/').next().unwrap_or_default();
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host).trim_matches(['[', ']']);
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// «localhost:8080» → «http://localhost:8080», без кінцевого «/».
@@ -741,5 +760,11 @@ mod tests {
         assert_eq!(reply["answer"], "done");
         assert!(lost);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn local_servers() {
+        assert!(is_local("http://127.0.0.1:8080") && is_local("http://localhost") && is_local("http://[::1]:8080"));
+        assert!(!is_local("http://192.168.1.10:8080/?token=A") && !is_local("https://localhost.example.com"));
     }
 }
