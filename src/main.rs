@@ -705,7 +705,12 @@ async fn choose_helper(
         Err(_) => st.model_info.read().map_err(|_| anyhow::anyhow!("стан моделі недоступний"))?.clone(),
     };
     // Вбудована демомодель не вміє викликати інструменти.
-    let available = info.agent.available && model != Some(kerno::models::BUILTIN);
+    let available = match model.map(str::trim) {
+        Some(kerno::models::BUILTIN) => false,
+        None | Some("" | "auto" | "chat" | "code") => info.agent.available,
+        // Вибрана готова модель завантажиться сама, навіть якщо досі жодної не було.
+        Some(_) => true,
+    };
     let chosen = workspace.map(str::trim).filter(|p| !p.is_empty());
     let code = match chosen {
         Some(path) => st.workspaces.resolve(Some(path), local).ok().flatten(),
@@ -1199,6 +1204,7 @@ async fn main() -> anyhow::Result<()> {
             chat_name: String::new(),
             code,
             models_dir: settings.models_dir.clone(),
+            hf_template: hf_template.clone(),
             keep_loaded: args.keep_loaded.unwrap_or(settings.models.keep_loaded),
             adapters_root: Some(args.adapters_dir.clone()),
         },
