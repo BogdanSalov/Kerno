@@ -63,4 +63,12 @@ class DemoTest {
     fun demoAddressCannotBeTyped() {
         assertThrows(IllegalArgumentException::class.java) { Address.parse(Demo.BASE) }
     }
+
+    @Test
+    fun filesAreListedAndRemoved() {
+        assertEquals("a b.pdf", client.upload("u", "a b.pdf", ByteArray(3_000).inputStream(), Call()) {})
+        assertEquals(listOf("a b.pdf" to 3_000L), client.files("u").map { it.getString("name") to it.getLong("size") })
+        client.removeFile("u", "a b.pdf")
+        assertTrue(client.files("u").isEmpty())
+    }
 }

@@ -25,7 +25,7 @@
 //!   POST   /api/agent/undo         {"user_id", "run_id"} — повернути файли до стану перед завданням
 //!   GET    /api/agent/job?user_id= завдання чату: активне, завершене або збережене на диску
 //!   POST   /api/agent/tool         {"user_id", "tool", "args": {...}} — викликати інструмент напряму
-//!   GET    /api/files?user_id=     документи користувача; POST ?name= з вмістом у тілі — додати, DELETE ?name= — прибрати
+//!   GET    /api/files?user_id=     файли користувача; POST ?name= з вмістом у тілі — додати, DELETE ?name= — прибрати
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
 //!   GET    /api/models             моделі з теки models_dir (kerno.toml), активна модель, ролі chat/code
 //!   POST   /api/models/select      {"name": "..."} — завантажити іншу модель на льоту

@@ -1,6 +1,7 @@
 package ua.kerno.app
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.AtomicFile
@@ -25,6 +26,9 @@ class Hub(context: Context) {
         fun progress(chat: Chat, message: Message)
         fun infoChanged()
 
+        /** Змінився стан надсилання файлів. */
+        fun uploadsChanged()
+
         /** Сервер більше не приймає збережений код доступу. */
         fun codeRejected(error: String)
     }
@@ -36,6 +40,14 @@ class Hub(context: Context) {
     private val file = AtomicFile(File(context.filesDir, "chats.json"))
     private val prefs = context.getSharedPreferences("kerno", Context.MODE_PRIVATE)
     private val calls = HashMap<Message, Call>()
+    private val resolver = context.contentResolver
+
+    /** Файли надсилаються по одному, у порядку вибору. */
+    private val uploader = Executors.newSingleThreadExecutor()
+    val uploads = mutableListOf<Upload>()
+
+    /** Вибрані, поки додаток ще не підключився: система могла закрити його під вікном вибору. */
+    private val waiting = mutableListOf<Uri>()
 
     var listener: Listener? = null
     val chats = mutableListOf<Chat>()
@@ -103,6 +115,7 @@ class Hub(context: Context) {
             info = data.first
             models = data.second
             resumeAll()
+            sendFiles(waiting.toList().also { waiting.clear() })
         }
         done(result.map { it.first })
     }
@@ -112,6 +125,7 @@ class Hub(context: Context) {
         val open = calls.values.toList()
         calls.clear()
         network.execute { open.forEach(Call::cancel) }
+        uploads.toList().forEach(::dismiss)
         if (!demo) prefs.edit().remove("last").apply()
         server = null
         info = null
@@ -189,6 +203,8 @@ class Hub(context: Context) {
     /** Чи вистачить звичайної відповіді, чи потрібен агент, вирішує сервер. */
     fun send(chat: Chat, text: String) {
         if (chat.busy) return
+        uploads.removeAll { !it.running }
+        listener?.uploadsChanged()
         chat.messages += Message(true, text)
         val reply = Message(false)
         chat.messages += reply
@@ -375,6 +391,78 @@ class Hub(context: Context) {
         val client = current()
         val body = JSONObject().put("user_id", userId(chat))
         background({ client.post("/api/session/end", body) }, done)
+    }
+
+    // ---------- Файли: копії лежать на комп'ютері, спільні для всіх чатів ----------
+
+    fun sendFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val asked = server ?: run {
+            waiting += uris
+            return
+        }
+        val client = client(asked)
+        val user = user
+        for (uri in uris) {
+            val upload = Upload()
+            uploads += upload
+            uploader.execute { send(client, user, uri, upload) }
+        }
+        listener?.uploadsChanged()
+    }
+
+    private fun send(client: Client, user: String, uri: Uri, upload: Upload) {
+        fun show(change: Upload.() -> Unit) = main.post {
+            if (upload in uploads) {
+                upload.change()
+                listener?.uploadsChanged()
+            }
+        }
+        if (upload.call.cancelled) return
+        val file = picked(resolver, uri)
+        show { text = "Надсилаю «${file.name}»…" }
+        val result = runCatching {
+            if ((file.size ?: 0) > Client.MAX_FILE) throw ServerError(Client.TOO_BIG)
+            var shown = -1L
+            file.open().use { input ->
+                client.upload(user, file.name, input, upload.call) { sent ->
+                    val percent = file.size?.takeIf { it > 0 }?.let { (sent * 100 / it).coerceAtMost(100) }
+                    val step = percent ?: (sent / (1024 * 1024))
+                    if (step != shown) {
+                        shown = step
+                        show { text = "Надсилаю «${file.name}»: " + (percent?.let { "$it%" } ?: fileSize(sent)) }
+                    }
+                }
+            }
+        }
+        show {
+            running = false
+            result.onSuccess { text = "Додано файл «$it». Запитайте про нього, назвавши файл." }.onFailure {
+                error = true
+                val why = if (it is ServerError || it is ConnectionLost || it is Unreachable) it.message else "файл не відкривається"
+                text = "Не вдалося додати «${file.name}»: $why"
+                noticeCode(it)
+            }
+        }
+    }
+
+    /** Прибирає рядок про файл; якщо файл ще надсилається, зупиняє це. */
+    fun dismiss(upload: Upload) {
+        uploads -= upload
+        network.execute(upload.call::cancel)
+        listener?.uploadsChanged()
+    }
+
+    fun files(done: (Result<List<JSONObject>>) -> Unit) {
+        val client = current()
+        val user = user
+        background({ client.files(user) }, done)
+    }
+
+    fun removeFile(name: String, done: (Result<JSONObject>) -> Unit) {
+        val client = current()
+        val user = user
+        background({ client.removeFile(user, name) }, done)
     }
 
     // ---------- Можливості сервера ----------

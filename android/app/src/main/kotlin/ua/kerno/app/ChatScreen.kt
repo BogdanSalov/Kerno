@@ -18,6 +18,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
     private val log: LinearLayout = activity.column { setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(12)) }
     private val scroll = ScrollView(activity).apply { addView(log) }
     private val chips = activity.row { setPadding(context.dp(12), context.dp(6), context.dp(12), context.dp(2)) }
+    private val uploads = activity.column { setPadding(context.dp(16), 0, context.dp(8), 0) }
     private val input = activity.field("", chat.draft).apply {
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         maxLines = 6
@@ -36,13 +37,15 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
             setBackgroundColor(context.getColor(R.color.warn_bg))
         })
         put(scroll, height = 0, weight = 1f)
+        put(uploads)
         put(HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             addView(chips)
         })
         put(context.row {
             gravity = Gravity.BOTTOM
-            setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(10))
+            setPadding(context.dp(4), context.dp(4), context.dp(12), context.dp(10))
+            put(context.iconButton(R.drawable.ic_attach, "Додати файли") { activity.pickFiles() }, context.dp(48), context.dp(48))
             put(input, 0, weight = 1f)
             put(action, context.dp(48), context.dp(48), start = 8)
         })
@@ -51,11 +54,20 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
     override fun shown() {
         render(true)
         options()
+        uploadsChanged()
     }
 
     override fun hidden() { chat.draft = input.text.toString() }
 
     override fun infoChanged() = options()
+
+    override fun uploadsChanged() {
+        uploads.removeAllViews()
+        for (upload in hub.uploads) uploads.put(activity.row {
+            put(context.label(upload.text, 14, if (upload.error) R.color.error else R.color.muted), 0, weight = 1f)
+            put(context.closeButton(if (upload.running) "Не надсилати" else "Сховати") { hub.dismiss(upload) }, WRAP)
+        })
+    }
 
     override fun chatChanged(chat: Chat) {
         if (chat === this.chat) render(atEnd())
@@ -184,6 +196,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
     private fun menu(anchor: View) {
         PopupMenu(activity, anchor).apply {
             menu.add("Перейменувати").setOnMenuItemClickListener { renameChat(activity, chat) { title.text = chat.title }; true }
+            menu.add("Файли").setOnMenuItemClickListener { showFiles(activity); true }
             menu.add("Завершити сесію").setOnMenuItemClickListener { endSession(); true }
             menu.add("Видалити").setOnMenuItemClickListener { deleteChat(activity, chat, back); true }
         }.show()

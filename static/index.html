@@ -102,7 +102,7 @@
     <div class="msg sys">Ваги вбудованої демомоделі не навчені, тому її текст випадковий. Зате видно, як працює весь конвеєр: роутер, пам'ять, speculative decoding, early exit і MoE. Розкажіть про себе («Мене звати…», «Я живу в…»), завершіть сесію і спитайте «Як мене звати?».</div>
   </div>
   <form id="f">
-    <button type="button" id="attach" title="Додати документ: PDF, Word, Excel, CSV або текст">📎 Документ</button>
+    <button type="button" id="attach" title="Додати файл, щоб запитати про нього">📎 Файл</button>
     <input type="file" id="filePicker" multiple hidden>
     <textarea id="text" placeholder="Запитання або завдання… (Enter — надіслати, Shift+Enter — новий рядок)"></textarea>
     <button class="primary" id="send">Надіслати</button>
@@ -112,7 +112,7 @@
   <h2>Задачі</h2>
   <ul id="tasks"><li>порожньо</li></ul>
   <form id="taskForm"><input id="taskTitle" placeholder="Нова задача"><input id="taskDue" placeholder="завтра 9:00"><button>+</button></form>
-  <h2>Документи</h2>
+  <h2>Файли</h2>
   <ul id="docs"><li>немає</li></ul>
   <h2>Довготривала пам'ять</h2>
   <ul id="facts"><li>порожньо</li></ul>
@@ -622,23 +622,22 @@ $("taskForm").addEventListener("submit", async (e) => {
     loadTasks();
   } catch (err) { add("sys", "Задачу не додано: " + err.message); }
 });
-// ---------- Документи: файли лежать на сервері, спільні для чатів користувача ----------
+// ---------- Файли лежать на сервері, спільні для чатів користувача ----------
 async function loadDocs() {
   const r = await api("/api/files?user_id=" + encodeURIComponent(user())).catch(() => null);
   const ul = $("docs");
   ul.replaceChildren();
   if (!r || !r.files.length) { ul.appendChild(el("li", "", "немає")); return; }
-  $("filePicker").accept = r.types.map(t => "." + t).join(",");
   for (const f of r.files) {
     const li = el("li", "", f.name + " ");
     const del = el("button", "remove", "✕");
-    del.title = "Прибрати документ із Kerno";
+    del.title = "Прибрати файл із Kerno";
     del.setAttribute("aria-label", "Прибрати " + f.name);
     // Друге натискання підтверджує: копію на сервері не відновити.
     del.onclick = async () => {
       if (!del.dataset.sure) { del.dataset.sure = 1; del.textContent = "Прибрати?"; return; }
       await api(`/api/files?user_id=${encodeURIComponent(user())}&name=${encodeURIComponent(f.name)}`, { method: "DELETE" })
-        .catch(e => add("sys", "Документ не прибрано: " + e.message));
+        .catch(e => add("sys", "Файл не прибрано: " + e.message));
       loadDocs();
     };
     li.append(del);
@@ -652,7 +651,7 @@ async function upload(files) {
     try {
       const r = await api(`/api/files?user_id=${encodeURIComponent(user())}&name=${encodeURIComponent(file.name)}`,
         { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file });
-      note.textContent = `Додано документ «${r.name}». Запитайте про нього, назвавши файл.`;
+      note.textContent = `Додано файл «${r.name}». Запитайте про нього, назвавши файл.`;
     } catch (err) {
       note.textContent = `Не вдалося додати «${file.name}»: ${err.message}`;
     }

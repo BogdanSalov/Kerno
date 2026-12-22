@@ -8,6 +8,7 @@
 //! а довготривала пам'ять, задачі й LoRA-адаптери спільні для всіх чатів користувача.
 
 mod api;
+mod files;
 mod text;
 mod theme;
 mod view;
@@ -44,6 +45,7 @@ struct Settings {
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum SideTab {
     Tasks,
+    Files,
     Memory,
     Model,
 }
@@ -258,6 +260,7 @@ enum Dialog {
     Rename { id: String, name: String },
     DeleteChat(String),
     ClearMemory,
+    RemoveFile(String),
     Undo { idx: usize, run_id: String, files: Vec<String> },
 }
 
@@ -311,6 +314,7 @@ struct App {
     /// Модель, яка зараз завантажується.
     model_loading: Option<String>,
     tasks: Option<Value>,
+    files: files::Files,
     task_title: String,
     task_due: String,
     reminded: bool,
@@ -386,6 +390,7 @@ impl App {
             models: None,
             model_loading: None,
             tasks: None,
+            files: Default::default(),
             task_title: String::new(),
             task_due: String::new(),
             reminded: false,
@@ -479,6 +484,7 @@ impl App {
         api::spawn(&self.tx, ctx, move || Event::Facts(c.facts(&u)));
         self.refresh_adapters(ctx);
         self.refresh_tasks(ctx);
+        self.refresh_files(ctx);
     }
 
     fn refresh_adapters(&self, ctx: &egui::Context) {
@@ -804,6 +810,7 @@ impl App {
                     b.live_status = format!("Не вдалося зупинити: {e}");
                 }
             }
+            event @ (Event::Files(_) | Event::FilesChosen(_) | Event::FileSent { .. } | Event::FileRemoved(_)) => self.files_event(ctx, event),
             Event::Tasks(r) => {
                 if let (Ok(t), false) = (&r, self.reminded) {
                     self.reminded = true;
