@@ -4,16 +4,22 @@ use serde_json::Value;
 
 pub(super) const END: &str = "\n<<<KERNO_END>>>\n";
 pub(super) const INSTRUCTIONS: &str = concat!(
-    "\nFor every nonempty file fragment and every new or content field, put {\"text\":true} in old, new or content in the JSON header. ",
-    "After JSON, start on a new line and write literal text without Markdown or escaping. ",
-    "End each block with \n<<<KERNO_END>>>\n. The separator's first newline is framing, ",
-    "so add a second newline if the file should end in one. Emit blocks in edits array order, ",
-    "old then new, skipping fields without a marker. Use old=\"\" to create a file.\n",
+    "\nFile text never goes inside the JSON. In old, new or content put {\"text\":true}, close the JSON, start a new line and write the text itself: ",
+    "literally, without Markdown fences or escaping. End each block with a line containing only <<<KERNO_END>>>. ",
+    "Leave an empty line before it if the file should end with a newline. ",
+    "Blocks go in the order of the fields: old, then new, edit after edit. Use old=\"\" (no block) to create a file.\n",
 );
 
 pub(super) const EXAMPLE: &str = concat!(
     "Example:\n",
     r#"{"thought":"create","tool":"code_edit","args":{"path":"hello.txt","old":"","new":{"text":true}}}"#,
+    "\nHello!\n\n<<<KERNO_END>>>\n",
+);
+
+/// Без проєкту коду файли пише write_file: приклад із code_edit кликав би інструмент, якого немає.
+pub(super) const WRITE_EXAMPLE: &str = concat!(
+    "Example:\n",
+    r#"{"thought":"create","tool":"write_file","args":{"path":"hello.txt","content":{"text":true}}}"#,
     "\nHello!\n\n<<<KERNO_END>>>\n",
 );
 

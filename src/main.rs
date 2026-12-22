@@ -229,7 +229,7 @@ struct Args {
     /// Точність KV-кешу HF-моделі: int8 (~40 КБ/токен для BitNet 2B), f16 (~77 КБ), f32 (~154 КБ)
     #[arg(long, env = "KERNO_KV_CACHE", value_enum, default_value = "int8")]
     kv_cache: kerno::hf::KvPrecision,
-    /// Системний промпт для HF-моделі
+    /// Системний промпт для HF-моделі замість вбудованих правил чату ("" — без правил)
     #[arg(long)]
     system: Option<String>,
     /// Температура семплінгу HF-моделі (0 — жадібно)

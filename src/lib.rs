@@ -35,6 +35,7 @@ pub mod moe;
 pub mod pipeline;
 pub mod pool;
 pub mod projects;
+mod prompts;
 pub mod quant;
 mod rank;
 pub mod router;

@@ -129,7 +129,7 @@ pub struct HfOptions {
     pub dir: PathBuf,
     pub scale: ScaleMode,
     pub sampling: Sampling,
-    /// Системний промпт (None — без нього).
+    /// Системний промпт (None — вбудовані правила чату, порожній — без нього).
     pub system: Option<String>,
     /// Максимум нових токенів у відповіді.
     pub max_new: usize,
@@ -1204,7 +1204,7 @@ impl Engine {
         let mut mem_texts: Vec<String> = recalled.iter().map(|f| f.text.clone()).collect();
         let mut context = String::new();
         if !recalled.is_empty() {
-            context.push_str("Що відомо про користувача:\n");
+            context.push_str(crate::prompts::FACTS);
             for f in &recalled {
                 context.push_str(&format!("- {}\n", f.text));
             }
@@ -1239,9 +1239,17 @@ impl Engine {
         let mut skip = 0;
         let mut limit = max_ctx;
         let mut trim_batch = 2;
+        // Порожній --system вимикає правила.
+        let system = match &hf.opts.system {
+            Some(own) => Some(own.clone()).filter(|s| !s.trim().is_empty()),
+            None => {
+                let rules = crate::prompts::chat(chrono::Local::now().date_naive());
+                crate::prompts::fits(hf.tok.encode(&rules)?.len(), max_ctx).then_some(rules)
+            }
+        };
         let ids = loop {
             let mut msgs = Vec::new();
-            if let Some(sys) = &hf.opts.system {
+            if let Some(sys) = &system {
                 msgs.push(("system".to_string(), sys.clone()));
             }
             msgs.extend(history[skip..].iter().cloned());
