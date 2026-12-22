@@ -96,6 +96,7 @@ fn make_model(dir: &Path, ctx: usize) -> anyhow::Result<()> {
 
 fn engine(dir: &Path, hf: Option<HfOptions>, max_new: usize) -> anyhow::Result<Engine> {
     Engine::new(EngineConfig {
+        check_code: true,
         roles: Default::default(),
         seed: 1,
         target_precision: Precision::Int8,

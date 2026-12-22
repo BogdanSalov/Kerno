@@ -2,6 +2,7 @@
 //! відповіді дослівно. Модель переписувала б його заново: повільно й не завжди так само.
 //! Правила навмисно вузькі, як у [`super::quick`]: усе незрозуміле йде до моделі.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -75,32 +76,46 @@ pub(crate) fn target(task: &str) -> Option<String> {
     (plain && !known.is_empty() && !path.split('/').any(|part| part == "..")).then(|| path.to_owned())
 }
 
-/// Закриті блоки ``` з відповіді: мова й текст.
-fn code_blocks(text: &str) -> Vec<(String, String)> {
+/// Закритий блок ``` з відповіді.
+pub(crate) struct CodeBlock {
+    /// Мова з першого рядка блоку, малими літерами; порожня, якщо її не вказано.
+    pub language: String,
+    pub code: String,
+    /// Де в тексті відповіді стоять рядки коду (без ```) і який відступ вони мають у списку.
+    pub range: Range<usize>,
+    pub indent: usize,
+}
+
+pub(crate) fn code_blocks(text: &str) -> Vec<CodeBlock> {
     let mut blocks = Vec::new();
-    let mut open: Option<(usize, usize, String, String)> = None;
-    for line in text.lines() {
+    let mut open: Option<(usize, CodeBlock)> = None;
+    let mut next = 0;
+    for full in text.split_inclusive('\n') {
+        let start = next;
+        next += full.len();
+        let line = full.trim_end_matches(['\n', '\r']);
         let trimmed = line.trim_start();
         let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
         match &mut open {
-            Some((fence, _, _, _)) if ticks >= *fence && trimmed[ticks..].trim().is_empty() => {
-                let (_, _, language, code) = open.take().expect("блок відкрито");
-                blocks.push((language, code));
+            Some((fence, _)) if ticks >= *fence && trimmed[ticks..].trim().is_empty() => {
+                let (_, mut block) = open.take().expect("блок відкрито");
+                block.range.end = start;
+                blocks.push(block);
             }
-            Some((_, indent, _, code)) => {
+            Some((_, block)) => {
                 // Блок у пункті списку має відступ, який не належить коду.
                 let extra = line.len() - trimmed.len();
-                code.push_str(&line[extra.min(*indent)..]);
-                code.push('\n');
+                block.code.push_str(&line[extra.min(block.indent)..]);
+                block.code.push('\n');
             }
             None if ticks >= 3 => {
                 let language = trimmed[ticks..].split_whitespace().next().unwrap_or_default().to_lowercase();
-                open = Some((ticks, line.len() - trimmed.len(), language, String::new()));
+                open = Some((ticks, CodeBlock { language, code: String::new(), range: next..next, indent: line.len() - trimmed.len() }));
             }
             None => {}
         }
     }
-    blocks.retain(|(_, code)| !code.trim().is_empty());
+    blocks.retain(|block| !block.code.trim().is_empty());
     blocks
 }
 
@@ -109,12 +124,12 @@ pub(crate) fn code(history: &[(String, String)], path: &str) -> Option<String> {
     let known: Vec<_> = languages(path).collect();
     for (_, text) in history.iter().rev().filter(|(role, _)| role == "assistant") {
         let blocks = code_blocks(text);
-        let labelled = blocks.iter().any(|(language, _)| known.contains(&language.as_str()));
-        let mut fitting = blocks.into_iter().filter(|(language, _)| {
-            if labelled { known.contains(&language.as_str()) } else { language.is_empty() }
+        let labelled = blocks.iter().any(|block| known.contains(&block.language.as_str()));
+        let mut fitting = blocks.into_iter().filter(|block| {
+            if labelled { known.contains(&block.language.as_str()) } else { block.language.is_empty() }
         });
-        if let Some((_, code)) = fitting.next() {
-            return fitting.next().is_none().then_some(code);
+        if let Some(block) = fitting.next() {
+            return fitting.next().is_none().then_some(block.code);
         }
     }
     None
@@ -123,7 +138,7 @@ pub(crate) fn code(history: &[(String, String)], path: &str) -> Option<String> {
 /// Код останньої відповіді для контексту моделі, якщо він там поміщається.
 pub(crate) fn recent_code(history: &[(String, String)], max_chars: usize) -> Option<String> {
     let (_, text) = history.iter().rev().find(|(role, _)| role == "assistant")?;
-    let code: String = code_blocks(text).into_iter().map(|(language, code)| format!("```{language}\n{code}```\n")).collect();
+    let code: String = code_blocks(text).into_iter().map(|b| format!("```{}\n{}```\n", b.language, b.code)).collect();
     (!code.is_empty() && code.chars().count() <= max_chars).then_some(code)
 }
 

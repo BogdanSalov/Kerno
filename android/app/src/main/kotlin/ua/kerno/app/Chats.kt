@@ -27,6 +27,8 @@ class Message(val mine: Boolean, var text: String = "") {
     var web: JSONArray? = null
     /** Попередження сервера: відповідь обірвано або запит не вмістився в контекст. */
     var warning: String? = null
+    /** Підсумок перевірки коду у відповіді. */
+    var note: String? = null
     var tokens = 0
     var millis = 0L
     /** Токенів за секунду; 0 — модель ще не писала або сервер старіший і не повідомляє. */
@@ -96,10 +98,13 @@ class Message(val mine: Boolean, var text: String = "") {
     /** Відповідь `/api/chat`. */
     fun chatReply(r: JSONObject) {
         text = r.optString("reply")
-        val list = r.optJSONArray("warnings")
-        warning = (0 until (list?.length() ?: 0)).joinToString("\n") { list!!.getString(it) }.ifEmpty { null }
+        warning = lines(r.optJSONArray("warnings"))
+        note = lines(r.optJSONArray("notes"))
         common(r)
     }
+
+    private fun lines(list: JSONArray?): String? =
+        (0 until (list?.length() ?: 0)).joinToString("\n") { list!!.getString(it) }.ifEmpty { null }
 
     private fun common(r: JSONObject) {
         turnId = r.text("turn_id")
@@ -112,7 +117,7 @@ class Message(val mine: Boolean, var text: String = "") {
     }
 
     fun toJson(): JSONObject = JSONObject()
-        .put("mine", mine).put("text", text).put("agent", agent).put("live", live).put("detached", detached).put("warning", warning)
+        .put("mine", mine).put("text", text).put("agent", agent).put("live", live).put("detached", detached).put("warning", warning).put("note", note)
         .put("error", error).put("request_id", requestId).put("run_id", runId).put("turn_id", turnId)
         .put("status", status).put("steps", steps).put("pending", pending).put("resumable", resumable)
         .put("rating", rating).put("model", model).put("web", web).put("tokens", tokens).put("millis", millis).put("speed", speed)
@@ -125,6 +130,7 @@ class Message(val mine: Boolean, var text: String = "") {
             detached = j.optBoolean("detached")
             error = j.text("error")
             warning = j.text("warning")
+            note = j.text("note")
             requestId = j.text("request_id")
             runId = j.text("run_id")
             turnId = j.text("turn_id")

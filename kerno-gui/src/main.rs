@@ -78,6 +78,7 @@ struct Bot {
     diag: Vec<String>,
     /// Попередження сервера: відповідь обірвано або запит не вмістився в контекст.
     warnings: Vec<String>,
+    notes: Vec<String>,
     rating: i8,
     #[serde(skip)]
     details: bool,
@@ -775,6 +776,7 @@ impl App {
                             b.speed = api::speed_line(&r["stats"]);
                             b.diag = api::diagnostics(&r);
                             b.warnings = api::warnings(&r);
+                            b.notes = api::notes(&r);
                             success = true;
                         }
                         // Написане до «Стоп» лишається.

@@ -996,6 +996,9 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
         ui.add(egui::Label::new(RichText::new(b.text.as_str()).color(p.err)).wrap().selectable(true));
     } else {
         rich_text(ui, &b.text, idx);
+        for note in &b.notes {
+            ui.add(egui::Label::new(RichText::new(format!("✓ {note}")).small().weak()).wrap().selectable(true));
+        }
         for warning in &b.warnings {
             ui.add(egui::Label::new(RichText::new(format!("⚠ {warning}")).color(p.warn)).wrap().selectable(true));
         }

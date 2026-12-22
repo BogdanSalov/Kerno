@@ -12,6 +12,7 @@ fn engine(dir: &Path) -> Engine {
 
 fn engine_web(dir: &Path, web: Option<kerno::web::WebConfig>) -> Engine {
     Engine::new(EngineConfig {
+        check_code: true,
         seed: 1,
         target_precision: Precision::Int8,
         draft: kerno::pipeline::DraftKind::Int4,

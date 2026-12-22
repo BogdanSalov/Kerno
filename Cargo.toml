@@ -78,6 +78,18 @@ csv = "1.4.0"
 encoding_rs = "0.8.44"
 calamine = { version = "0.40", features = ["chrono"] }
 pdf-extract = "0.12"
+# Перевірка синтаксису коду, який пише модель
+tree-sitter = "0.27"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-bash = "0.25"
+tree-sitter-c-sharp = "0.25"
 
 [profile.release]
 opt-level = 3

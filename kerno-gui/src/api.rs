@@ -455,6 +455,11 @@ pub fn warnings(r: &Value) -> Vec<String> {
     r["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect()
 }
 
+/// Підсумок перевірки коду у відповіді.
+pub fn notes(r: &Value) -> Vec<String> {
+    r["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect()
+}
+
 pub fn diagnostics(r: &Value) -> Vec<String> {
     let mut out = Vec::new();
     out.extend(model_line(r));

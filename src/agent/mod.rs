@@ -14,6 +14,7 @@
 
 pub mod calc;
 pub mod code;
+pub(crate) mod code_check;
 pub mod dispatch;
 pub mod docs;
 pub mod grammar;
@@ -515,7 +516,7 @@ impl AgentRun {
         if self.draft.is_none() && self.tests_fail() {
             // Файли могли виправити вручну, тож наступна відповідь перевіряється знову.
             self.verification = None;
-            self.tell("The project's tests still fail after your edits. Continue: find the cause, fix it with a minimal edit, then answer.".into());
+            self.tell("The checks still fail after your edits. Continue: find the cause, fix it with a minimal edit, then answer.".into());
         }
     }
 
@@ -604,13 +605,41 @@ impl AgentRun {
                     self.draft = Some(Draft { answer, allowed: None });
                     return None;
                 }
-                Some((_, verify::Scope::NoTests)) => {
-                    self.verification = Some(verify::Verification::not_run("у проєкті не знайдено тестів для цього коду"));
+                Some((code, verify::Scope::NoTests)) => {
+                    return self.check_files(answer, code, "у проєкті не знайдено тестів для цього коду".into());
                 }
                 Some((_, verify::Scope::Nothing)) | None => {}
             }
         }
         Some(self.accept(answer))
+    }
+
+    /// Тестів немає, тож змінені файли перевіряє хоча б компілятор. None — модель виправляє помилки далі.
+    fn check_files(&mut self, answer: String, code: &code::CodeConfig, reason: String) -> Option<AgentStatus> {
+        let Some((ok, report)) = code_check::files(code, &self.unchecked) else {
+            self.verification = Some(verify::Verification::not_run(reason));
+            return Some(self.accept(answer));
+        };
+        if ok {
+            self.verification = Some(verify::Verification::not_run(format!("{reason}. {report}")));
+            return Some(self.accept(answer));
+        }
+        self.failed_checks += 1;
+        // Діє до наступної правки: відповідь без неї вдруге не перевіряється.
+        self.verification = Some(verify::Verification { state: verify::CheckState::Failed, command: String::new(), note: report.clone() });
+        if self.failed_checks >= MAX_FAILED_CHECKS {
+            return Some(self.accept(answer));
+        }
+        self.service_step(verify::TOOL, serde_json::json!({"command": "компілятор"}));
+        if let Some(step) = self.steps.last_mut() {
+            step.ok = false;
+        }
+        self.note(report.clone());
+        self.tell(format!(
+            "Observation ({}):\n{}\nThe task is not finished: the code you wrote has errors. Fix them with a minimal edit, then answer.",
+            verify::TOOL, clip(&report, MAX_OBSERVATION)
+        ));
+        None
     }
 
     fn accept(&mut self, mut answer: String) -> AgentStatus {
@@ -667,7 +696,10 @@ impl AgentRun {
         self.verification = Some(result);
         match state {
             verify::CheckState::Passed => self.unchecked.clear(),
-            verify::CheckState::NotRun => {}
+            verify::CheckState::NotRun => {
+                let reason = self.verification.as_ref().map(|v| v.note.clone()).unwrap_or_default();
+                return self.check_files(draft.answer, code, reason);
+            }
             verify::CheckState::Failed => {
                 self.failed_checks += 1;
                 if self.failed_checks < MAX_FAILED_CHECKS {
@@ -692,6 +724,9 @@ impl AgentRun {
         let command = |v: &verify::Verification| if v.command.is_empty() { String::new() } else { format!(" ({})", v.command) };
         match (&self.verification, status) {
             (_, AgentStatus::NeedsConfirmation) => answer,
+            (Some(v), AgentStatus::ChecksFailed) if !v.note.is_empty() => {
+                format!("⚠ Завдання не завершено: у коді лишилися помилки. Можна продовжити або скасувати зміни.\n{}\n\n{answer}", v.note)
+            }
             (Some(v), AgentStatus::ChecksFailed) => format!(
                 "⚠ Завдання не завершено: після змін тести не проходять{}. Можна продовжити або скасувати зміни.\n\n{answer}", command(v)
             ),
@@ -1980,6 +2015,33 @@ mod tests {
         assert_eq!(run.answer(status), "Готово");
         assert_eq!(run.report(status), "Готово\n\n✓ Тести проходять (pytest).");
         assert!(run.messages.windows(2).all(|w| w[0].0 != w[1].0), "ролі чергуються");
+    }
+
+    #[test]
+    fn code_without_tests_must_at_least_compile() {
+        if std::process::Command::new("g++").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(60)).unwrap();
+        let mut memory = MemoryStore::new(32);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let limits = Limits { auto_approve: true, ..Default::default() };
+        let edit = |old: &str, new: &str| serde_json::json!({"tool":"code_edit", "args":{"path":"a.cpp", "old":old, "new":new}}).to_string();
+        let (wrong, right) = (edit("", "int main() { return x; }\n"), edit("return x", "return 0"));
+
+        let mut run = AgentRun::new("v".into(), "s".into(), "write");
+        let status = run.drive(&mut Script(vec![&wrong, DONE, &right, DONE]), &mut env, &limits);
+        assert_eq!((status, tools_used(&run)), (AgentStatus::Answered, vec!["code_edit", "verify", "code_edit", "-"]));
+        assert!(!run.steps[1].ok && run.steps[1].observation.as_ref().unwrap().contains("a.cpp: код не збирається"));
+        assert!(run.report(status).contains("не знайдено тестів для цього коду. a.cpp: код збирається (g++"), "{}", run.report(status));
+
+        std::fs::remove_file(dir.path().join("a.cpp")).unwrap();
+        let mut run = AgentRun::new("v".into(), "s".into(), "write");
+        let status = run.drive(&mut Script(vec![&wrong, DONE, DONE]), &mut env, &limits);
+        assert_eq!(status, AgentStatus::ChecksFailed);
+        assert!(run.report(status).contains("у коді лишилися помилки") && run.resumable(status), "{}", run.report(status));
     }
 
     #[test]
