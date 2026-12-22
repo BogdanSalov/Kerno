@@ -1,0 +1,359 @@
+package ua.kerno.app
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.AtomicFile
+import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+
+data class Server(val name: String, val base: String, val token: String?)
+
+/**
+ * Стан додатка: сервер, чати й запити, що виконуються. Живе довше за екран.
+ * Поля читає і змінює лише головний потік.
+ */
+class Hub(context: Context) {
+    interface Listener {
+        /** Змінився список чатів або репліки цього чату. */
+        fun chatChanged(chat: Chat)
+
+        /** Нові дані в репліці, яка ще виконується (до ~12 разів на секунду). */
+        fun progress(chat: Chat, message: Message)
+        fun infoChanged()
+
+        /** Сервер більше не приймає збережений код доступу. */
+        fun codeRejected(error: String)
+    }
+
+    val lan = Lan(context)
+    private val main = Handler(Looper.getMainLooper())
+    private val network = Executors.newCachedThreadPool()
+    private val disk = Executors.newSingleThreadExecutor()
+    private val file = AtomicFile(File(context.filesDir, "chats.json"))
+    private val prefs = context.getSharedPreferences("kerno", Context.MODE_PRIVATE)
+    private val calls = HashMap<Message, Call>()
+
+    var listener: Listener? = null
+    val chats = mutableListOf<Chat>()
+    var server: Server? = null
+        private set
+
+    /** Відповіді /api/info та /api/models поточного сервера. */
+    var info: JSONObject? = null
+        private set
+    var models: JSONObject? = null
+        private set
+
+    var user: String
+        get() = prefs.getString("user", null) ?: "default"
+        set(value) = prefs.edit().putString("user", value.filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "-_" }.ifEmpty { "default" }).apply()
+
+    /** Останній сервер: до нього підключаємося під час запуску. */
+    val last: Server?
+        get() = prefs.getString("last", null)?.let(::saved)
+
+    init {
+        runCatching { JSONArray(file.readFully().decodeToString()).objects().forEach { chats += Chat.fromJson(it) } }
+            .onFailure { if (file.baseFile.exists()) Log.w("Kerno", "chats.json", it) }
+    }
+
+    private fun saved(name: String): Server? = prefs.getString("server:$name", null)?.let {
+        val j = JSONObject(it)
+        Server(name, j.getString("base"), j.text("token"))
+    }
+
+    fun client(server: Server) = Client(server.base, server.token, lan::open)
+
+    private fun current(): Client = client(checkNotNull(server))
+
+    /** Виконує `work` у фоні, а `done` — на головному потоці. */
+    fun <T> background(work: () -> T, done: (Result<T>) -> Unit) {
+        network.execute {
+            val result = runCatching(work)
+            main.post { done(result) }
+        }
+    }
+
+    // ---------- Підключення ----------
+
+    /** Перевіряє адресу й код. ServerError з кодом 401 означає, що потрібен (інший) код. */
+    fun connect(base: String, code: String?, done: (Result<Server>) -> Unit) = background({
+        val hello = Client(base, null, lan::open).hello()
+        val token = code?.trim()?.ifEmpty { null } ?: saved(hello.name)?.token
+        if (hello.auth && token == null) throw ServerError("", 401)
+        val next = Server(hello.name, base, token)
+        val client = client(next)
+        next to (client.get("/api/info") to runCatching { client.get("/api/models") }.getOrNull())
+    }) { result ->
+        result.onSuccess { (next, data) ->
+            prefs.edit()
+                .putString("server:${next.name}", JSONObject().put("base", next.base).put("token", next.token).toString())
+                .putString("last", next.name)
+                .apply()
+            server = next
+            info = data.first
+            models = data.second
+            resumeAll()
+        }
+        done(result.map { it.first })
+    }
+
+    fun disconnect() {
+        // Завдання агента тривають на сервері; після повернення додаток приєднається до них знову.
+        val open = calls.values.toList()
+        calls.clear()
+        network.execute { open.forEach(Call::cancel) }
+        prefs.edit().remove("last").apply()
+        server = null
+        info = null
+        models = null
+    }
+
+    fun refresh() {
+        val asked = server ?: return
+        background({
+            val client = client(asked)
+            client.get("/api/info") to client.get("/api/models")
+        }) { result ->
+            if (server != asked) return@background
+            result.onSuccess {
+                info = it.first
+                models = it.second
+                listener?.infoChanged()
+            }.onFailure(::noticeCode)
+        }
+    }
+
+    private fun noticeCode(error: Throwable) {
+        if ((error as? ServerError)?.code == 401) listener?.codeRejected(error.message.orEmpty())
+    }
+
+    // ---------- Чати ----------
+
+    fun serverChats(): List<Chat> = chats.filter { it.server == server?.name }.sortedByDescending { it.updated }
+
+    fun newChat(): Chat {
+        // Порожній чат уже є — нового не треба.
+        serverChats().firstOrNull { it.messages.isEmpty() && it.title == Chat.NEW }?.let { return it }
+        val previous = serverChats().firstOrNull()
+        val chat = Chat("m" + java.lang.Long.toHexString(System.currentTimeMillis()), checkNotNull(server).name)
+        if (previous != null) {
+            chat.agent = previous.agent
+            chat.web = previous.web
+            chat.model = previous.model
+            chat.profile = previous.profile
+            chat.workspace = previous.workspace
+        }
+        chats += chat
+        save()
+        return chat
+    }
+
+    fun delete(chat: Chat) {
+        chat.messages.lastOrNull()?.let { stop(chat, it) {} }
+        chats -= chat
+        save()
+    }
+
+    fun save() {
+        val snapshot = JSONArray().also { a -> chats.forEach { a.put(it.toJson()) } }.toString()
+        disk.execute {
+            var out: java.io.FileOutputStream? = null
+            try {
+                out = file.startWrite()
+                out.write(snapshot.toByteArray())
+                file.finishWrite(out)
+            } catch (e: java.io.IOException) {
+                Log.w("Kerno", "chats.json", e)
+                file.failWrite(out)
+            }
+        }
+    }
+
+    private fun changed(chat: Chat) {
+        save()
+        listener?.chatChanged(chat)
+    }
+
+    private fun userId(chat: Chat) = "$user~${chat.id}"
+
+    // ---------- Запити ----------
+
+    fun send(chat: Chat, text: String) {
+        if (chat.busy) return
+        val agent = chat.agent && agentAvailable
+        chat.messages += Message(true, text)
+        val reply = Message(false).also { it.agent = agent }
+        chat.messages += reply
+        chat.titleFrom(text)
+        chat.draft = ""
+        chat.updated = System.currentTimeMillis()
+        val body = JSONObject().put("user_id", userId(chat)).put("message", text)
+            .put("model", if (agent && chat.model == BUILTIN) "auto" else chat.model)
+            .put("web_search", chat.web && webAvailable)
+        if (agent) body.put("profile", chat.profile).put("workspace", chat.workspace)
+        run(chat, reply, if (agent) "/api/agent" else "/api/chat", body)
+    }
+
+    fun confirm(chat: Chat, message: Message, approve: Boolean) {
+        val action = message.pending ?: return
+        run(chat, message, "/api/agent/confirm", JSONObject().put("user_id", userId(chat))
+            .put("run_id", action.optString("run_id")).put("approve", approve))
+    }
+
+    fun resume(chat: Chat, message: Message) =
+        run(chat, message, "/api/agent/resume", JSONObject().put("user_id", userId(chat)).put("run_id", message.runId))
+
+    /** Надіслати останнє повідомлення ще раз, коли воно завершилося помилкою. */
+    fun retry(chat: Chat) {
+        val question = chat.messages.dropLast(1).lastOrNull()?.takeIf { it.mine && !chat.busy } ?: return
+        repeat(2) { chat.messages.removeAt(chat.messages.lastIndex) }
+        send(chat, question.text)
+    }
+
+    /** Знову стежити за завданням, відстеження якого припинили. */
+    fun reattach(chat: Chat, message: Message) = run(chat, message, null, null)
+
+    /** Після запуску додатка: приєднатися до завдань агента, а обірвані відповіді чату закрити. */
+    private fun resumeAll() {
+        for (chat in serverChats()) {
+            val message = chat.messages.lastOrNull()?.takeIf { it.live && it !in calls } ?: continue
+            if (message.agent && message.requestId != null) {
+                run(chat, message, null, null)
+            } else {
+                message.live = false
+                message.error = "Відповідь перервано"
+            }
+        }
+        save()
+    }
+
+    private fun run(chat: Chat, message: Message, path: String?, body: JSONObject?) {
+        if (chat.messages.any { it in calls }) return
+        val client = current()
+        val call = Call()
+        val user = userId(chat)
+        // Якщо підтвердження чи продовження не дійде до сервера, кнопки мають повернутися.
+        val before = if (path == null) null else message.toJson()
+        if (path != null) message.requestId = java.util.UUID.randomUUID().toString()
+        val request = message.requestId.orEmpty()
+        message.live = true
+        message.detached = false
+        message.error = null
+        message.stage = if (message.agent) "Агент працює…" else "Kerno думає…"
+        calls[message] = call
+        changed(chat)
+
+        val update = { event: JSONObject ->
+            main.post {
+                if (calls[message] === call) {
+                    when (event.optString("kind")) {
+                        "text" -> message.text = event.optString("text")
+                        "stage", "thought" -> message.stage = event.optString("text")
+                        "step" -> event.optJSONObject("step")?.let(message::step)
+                    }
+                    listener?.progress(chat, message)
+                }
+            }
+            Unit
+        }
+        background({
+            if (message.agent) client.runAgent(user, request, path, body, call, update)
+            else client.stream(checkNotNull(path), body, call, update)
+        }) { result ->
+            if (calls[message] !== call) return@background
+            calls -= message
+            message.live = false
+            message.stage = ""
+            chat.updated = System.currentTimeMillis()
+            result.onSuccess { if (message.agent) message.agentReply(it) else message.chatReply(it) }
+                .onFailure { error ->
+                    when {
+                        error !is Cancelled -> message.error = error.message ?: error.toString()
+                        message.agent -> {
+                            message.detached = true
+                            message.error = "Немає зв'язку з комп'ютером. Завдання може тривати там далі"
+                        }
+                        message.text.isEmpty() -> message.error = "Зупинено"
+                    }
+                    if (before != null && message.agent && error !is Cancelled) {
+                        message.pending = before.optJSONObject("pending")
+                        message.resumable = before.optBoolean("resumable")
+                    }
+                    noticeCode(error)
+                }
+            changed(chat)
+        }
+    }
+
+    /** Агента зупиняє сервер (виконані кроки збережуться), звичайну відповідь — закрите з'єднання. */
+    fun stop(chat: Chat, message: Message, failed: (String) -> Unit) {
+        val call = calls[message] ?: return
+        if (!message.agent) {
+            network.execute(call::cancel)
+            return
+        }
+        val client = current()
+        val body = JSONObject().put("user_id", userId(chat))
+        background({ client.post("/api/agent/stop", body) }) { result ->
+            result.onSuccess {
+                message.stage = "Зупиняється…"
+                listener?.progress(chat, message)
+            }.onFailure {
+                if (it is ServerError) failed(it.message.orEmpty()) else network.execute(call::cancel)
+            }
+        }
+    }
+
+    /** Додаток знову на екрані або мережа змінилася: не чекати наступної спроби. */
+    fun retryNow() = calls.values.forEach(Call::retryNow)
+
+    fun rate(chat: Chat, message: Message, rating: Int, failed: (String) -> Unit) {
+        val turn = message.turnId ?: return
+        val old = message.rating
+        message.rating = rating
+        changed(chat)
+        val client = current()
+        val body = JSONObject().put("user_id", userId(chat)).put("turn_id", turn).put("rating", rating)
+        background({ client.post("/api/feedback", body) }) { result ->
+            result.onFailure {
+                message.rating = old
+                changed(chat)
+                failed(it.message.orEmpty())
+            }
+        }
+    }
+
+    fun endSession(chat: Chat, done: (Result<JSONObject>) -> Unit) {
+        val client = current()
+        val body = JSONObject().put("user_id", userId(chat))
+        background({ client.post("/api/session/end", body) }, done)
+    }
+
+    // ---------- Можливості сервера ----------
+
+    val agentAvailable get() = info?.optJSONObject("agent")?.optBoolean("available") == true
+    val webAvailable get() = info?.optBoolean("web_available") == true
+
+    /** id → назва для списків вибору. */
+    fun profiles(): List<Pair<String, String>> =
+        info?.optJSONObject("agent")?.optJSONArray("profiles")?.objects()?.map { it.optString("id") to it.optString("label") }
+            ?.ifEmpty { null } ?: listOf("general" to "Загальний")
+
+    fun modelNames(): List<Pair<String, String>> {
+        val roles = models?.optJSONObject("roles")
+        val names = models?.optJSONArray("models")?.objects().orEmpty()
+            .filter { it.optString("kind") == "hf" }.map { it.optString("name") } +
+            listOfNotNull(roles?.text("chat"), roles?.text("code"))
+        return listOf("auto" to "Авто", BUILTIN to "Гібрид Kerno") +
+            names.filter { it != BUILTIN }.distinct().map { it to it }
+    }
+
+    companion object {
+        const val BUILTIN = "(вбудована)"
+    }
+}

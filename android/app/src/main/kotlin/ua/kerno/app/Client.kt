@@ -1,0 +1,249 @@
+package ua.kerno.app
+
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+/** Сервер відповів помилкою. */
+class ServerError(message: String, val code: Int = 0) : IOException(message)
+
+/** З'єднання не встановилося: запит до сервера не дійшов. */
+class Unreachable(message: String) : IOException(message)
+
+/** Зв'язок обірвався посеред запиту; завдання агента на сервері від цього не зупиняється. */
+class ConnectionLost(message: String) : IOException(message)
+
+class Cancelled : IOException("Зупинено")
+
+/** Ручка для скасування запиту з іншого потоку. */
+class Call {
+    private val lock = Object()
+    private var connection: HttpURLConnection? = null
+    private var wake = false
+
+    @Volatile
+    var cancelled = false
+        private set
+
+    fun attach(c: HttpURLConnection) = synchronized(lock) {
+        if (cancelled) throw Cancelled()
+        connection = c
+    }
+
+    /** Закриває з'єднання, тож викликати не з головного потоку. */
+    fun cancel() {
+        val c = synchronized(lock) {
+            cancelled = true
+            lock.notifyAll()
+            connection
+        }
+        c?.disconnect()
+    }
+
+    /** Повторити підключення зараз, не чекаючи паузи (додаток знову на екрані). */
+    fun retryNow() = synchronized(lock) {
+        wake = true
+        lock.notifyAll()
+    }
+
+    fun pause(millis: Long) = synchronized(lock) {
+        val until = System.nanoTime() + millis * 1_000_000
+        wake = false
+        while (!cancelled && !wake) {
+            val left = (until - System.nanoTime()) / 1_000_000
+            if (left <= 0) break
+            lock.wait(left)
+        }
+        if (cancelled) throw Cancelled()
+    }
+}
+
+data class Hello(val base: String, val name: String, val auth: Boolean)
+
+/** HTTP-клієнт Kerno. Усі виклики блокуючі. `open` обирає мережу, через яку видно сервер. */
+class Client(
+    val base: String,
+    private val token: String?,
+    private val open: (URL) -> HttpURLConnection,
+) {
+    private fun connect(
+        method: String, path: String, body: JSONObject?, stream: Boolean, call: Call?,
+        connectMs: Int = 10_000, readMs: Int = 60_000,
+    ): HttpURLConnection {
+        val c = open(URL(base + path))
+        call?.attach(c)
+        c.requestMethod = method
+        c.connectTimeout = connectMs
+        c.readTimeout = readMs
+        c.useCaches = false
+        c.instanceFollowRedirects = false
+        c.setRequestProperty("Accept", if (stream) STREAM else "application/json")
+        // Нове з'єднання на кожен запит: після зміни мережі старі сокети мертві.
+        c.setRequestProperty("Connection", "close")
+        if (!token.isNullOrBlank()) c.setRequestProperty("Authorization", "Bearer $token")
+        val bytes = body?.toString()?.toByteArray()
+        if (bytes != null) {
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            // Фіксована довжина не дає HttpURLConnection мовчки повторити POST.
+            c.setFixedLengthStreamingMode(bytes.size)
+        }
+        try {
+            c.connect()
+        } catch (e: IOException) {
+            c.disconnect()
+            if (call?.cancelled == true) throw Cancelled()
+            throw Unreachable("Немає з'єднання з $base")
+        }
+        lossy(call) {
+            bytes?.let { b -> c.outputStream.use { it.write(b) } }
+            c.responseCode
+        }
+        return c
+    }
+
+    private inline fun <T> lossy(call: Call?, block: () -> T): T = try {
+        block()
+    } catch (e: ServerError) {
+        throw e
+    } catch (e: Exception) {
+        if (e !is IOException && e !is JSONException && e !is IllegalStateException && e !is NullPointerException) throw e
+        if (call?.cancelled == true) throw Cancelled()
+        throw ConnectionLost("Зв'язок із сервером обірвався")
+    }
+
+    private fun check(c: HttpURLConnection, call: Call?) {
+        val code = lossy(call) { c.responseCode }
+        if (code in 200..299) return
+        val text = runCatching { c.errorStream?.use { it.readBytes().decodeToString() } }.getOrNull().orEmpty()
+        val error = runCatching { JSONObject(text).optString("error") }.getOrNull().orEmpty()
+        throw ServerError(error.ifBlank { text.trim().take(300).ifBlank { "Сервер відповів кодом $code" } }, code)
+    }
+
+    private fun text(
+        method: String, path: String, body: JSONObject? = null, call: Call? = null,
+        connectMs: Int = 10_000, readMs: Int = 60_000,
+    ): String {
+        val c = connect(method, path, body, false, call, connectMs, readMs)
+        try {
+            check(c, call)
+            return lossy(call) { c.inputStream.use { it.readBytes().decodeToString() } }
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    fun get(path: String, call: Call? = null): JSONObject = json(text("GET", path, call = call))
+
+    fun post(path: String, body: JSONObject): JSONObject = json(text("POST", path, body))
+
+    private fun json(text: String) = try {
+        JSONObject(text)
+    } catch (e: JSONException) {
+        throw ServerError("Сервер надіслав незрозумілу відповідь")
+    }
+
+    /** Чи є за цією адресою Kerno. Код доступу тут не потрібен і не надсилається. */
+    fun hello(connectMs: Int = 5_000, readMs: Int = 5_000): Hello {
+        val open = Client(base, null, open)
+        try {
+            val h = json(open.text("GET", "/api/hello", connectMs = connectMs, readMs = readMs))
+            if (h.optString("app") != "kerno") throw ServerError("За цією адресою працює не Kerno")
+            return Hello(base, h.optString("name").ifBlank { base.substringAfter("://") }, h.optBoolean("auth"))
+        } catch (e: ServerError) {
+            // Сервери, старші за /api/hello: пошук не має знаходити чужі програми на цьому порту.
+            if (e.code != 404) throw e
+            if (open.text("GET", "/health", connectMs = connectMs, readMs = readMs).trim() != "ok" ||
+                !open.get("/api/info").has("target_precision")
+            ) throw ServerError("За цією адресою працює не Kerno")
+            return Hello(base, base.substringAfter("://"), false)
+        }
+    }
+
+    /** Потік подій NDJSON; без `body` — GET, щоб приєднатися до завдання, яке вже виконується. */
+    fun stream(path: String, body: JSONObject?, call: Call, update: (JSONObject) -> Unit): JSONObject {
+        // Сервер надсилає heartbeat щосекунди, тож 30 с тиші означають обрив.
+        val c = connect(if (body == null) "GET" else "POST", path, body, true, call, readMs = 30_000)
+        try {
+            check(c, call)
+            lossy(call) {
+                c.inputStream.bufferedReader().use { reader ->
+                    if (c.contentType != STREAM) return JSONObject(reader.readText())
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isBlank()) continue
+                        val event = JSONObject(line)
+                        when (event.optString("kind")) {
+                            "heartbeat" -> {}
+                            "result" -> return event.getJSONObject("result")
+                            "error" -> throw ServerError(event.optString("text", "Помилка сервера"))
+                            else -> update(event)
+                        }
+                    }
+                }
+            }
+            if (call.cancelled) throw Cancelled()
+            throw ConnectionLost("З'єднання завершилося до отримання відповіді")
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /**
+     * Запускає завдання агента (`path` і `body`) або приєднується до вже запущеного (`path == null`).
+     * Після обриву зв'язку підключається знову, бо завдання триває на сервері.
+     */
+    fun runAgent(
+        user: String, requestId: String, path: String?, body: JSONObject?, call: Call, update: (JSONObject) -> Unit,
+    ): JSONObject {
+        var started = path == null
+        var lost: IOException? = null
+        if (path != null) {
+            try {
+                return stream(path, JSONObject(body.toString()).put("request_id", requestId), call) {
+                    if (it.optString("kind") == "job") started = true
+                    update(it)
+                }
+            } catch (e: ConnectionLost) {
+                lost = e
+            }
+        }
+        val job = "/api/agent/job?user_id=" + encode(user)
+        var delay = 1_000L
+        while (true) {
+            if (lost != null) {
+                update(stage("Зв'язок втрачено, завдання триває на сервері. Підключаюся знову…"))
+                call.pause(delay)
+                delay = (delay * 2).coerceAtMost(15_000)
+            }
+            try {
+                val state = get(job, call)
+                if (state.optString("state") == "saved" && started) return state.getJSONObject("result")
+                if (state.optString("request_id") != requestId) {
+                    throw ServerError(lost?.message ?: "Завдання більше немає на сервері")
+                }
+                when (state.optString("state")) {
+                    "done" -> return state.getJSONObject("result")
+                    "error" -> throw ServerError(state.optString("error", "Помилка сервера"))
+                }
+                delay = 1_000
+                return stream(job, null, call, update)
+            } catch (e: ConnectionLost) {
+                lost = e
+            } catch (e: Unreachable) {
+                lost = e
+            }
+        }
+    }
+
+    companion object {
+        const val STREAM = "application/x-ndjson"
+
+        fun encode(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+        fun stage(text: String): JSONObject = JSONObject().put("kind", "stage").put("text", text)
+    }
+}
