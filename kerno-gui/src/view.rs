@@ -941,6 +941,9 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
         ui.horizontal(|ui| {
             working(ui);
             ui.label(RichText::new(duration(b.elapsed())).weak());
+            if !b.speed.is_empty() {
+                ui.label(RichText::new(&b.speed).weak());
+            }
             let status = match (b.stopping, b.live_status.is_empty()) {
                 (true, _) => "Зупиняю…",
                 (_, false) => b.live_status.lines().next().unwrap_or(""),
@@ -1023,7 +1026,10 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
             b.details = !b.details;
         }
         // Відповіді зі старих версій часу не мають.
-        if b.took > 0 {
+        if !b.speed.is_empty() {
+            let tip = format!("Швидкість, з якою модель писала. Час містить і читання запиту.\nУсього минуло: {}", duration(b.took));
+            ui.label(RichText::new(&b.speed).small().weak()).on_hover_text(tip);
+        } else if b.took > 0 {
             ui.label(RichText::new(duration(b.took)).small().weak());
         }
     });

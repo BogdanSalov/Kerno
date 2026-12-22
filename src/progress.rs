@@ -16,6 +16,8 @@ struct Progress {
     cancelled: Box<dyn Fn() -> bool>,
     decoder: Option<Decoder>,
     last: Option<Instant>,
+    /// Коли модель дочитала запит і почала писати.
+    writing: Option<Instant>,
 }
 
 pub fn with_stream<T>(
@@ -34,6 +36,7 @@ pub fn with_stream<T>(
         cancelled: Box::new(cancelled),
         decoder: None,
         last: None,
+        writing: None,
     }))));
     run()
 }
@@ -84,8 +87,32 @@ pub(crate) fn decoder(make: impl FnOnce() -> Decoder) {
         if let Some(p) = slot {
             p.decoder = Some(make());
             p.last = None;
+            p.writing = Some(Instant::now());
         }
     });
+}
+
+/// Запит прочитано: від цього моменту рахується швидкість генерації.
+pub(crate) fn writing() {
+    PROGRESS.with_borrow_mut(|slot| {
+        if let Some(p) = slot {
+            p.writing = Some(Instant::now());
+        }
+    });
+}
+
+/// Токенів за секунду; None, якщо міряти ще нічого.
+pub fn speed(tokens: usize, time: Duration) -> Option<f32> {
+    let seconds = time.as_secs_f32();
+    (tokens > 0 && seconds > 0.0).then(|| tokens as f32 / seconds)
+}
+
+impl Progress {
+    /// Подія про текст, який модель саме пише. Перший токен дає ще читання запиту, тож у швидкість не входить.
+    fn written(&self, kind: &str, text: String, tokens: usize) -> Value {
+        let speed = self.writing.and_then(|at| speed(tokens.saturating_sub(1), at.elapsed()));
+        json!({"kind":kind, "text":text, "tokens":tokens, "tokens_per_second":speed})
+    }
 }
 
 pub fn emit(event: impl FnOnce() -> Value) {
@@ -112,17 +139,22 @@ fn tick(event: impl FnOnce(&Progress) -> Option<Value>) {
 }
 
 pub(crate) fn tokens(ids: &[u32]) {
-    tick(|p| Some(json!({"kind":"text", "text":p.decoder.as_ref()?(ids)})));
+    tick(|p| Some(p.written("text", p.decoder.as_ref()?(ids), ids.len())));
 }
 
-/// Стан тривалої дії (читання контексту, генерація виклику); частоту обмежує `tick`.
+/// Стан тривалої дії (наприклад, читання контексту); частоту обмежує `tick`.
 pub(crate) fn stage(text: impl FnOnce() -> String) {
     tick(|_| Some(json!({"kind":"stage", "text":text()})));
 }
 
+/// Модель пише вміст файлу.
+pub(crate) fn file(tokens: usize) {
+    tick(|p| Some(p.written("stage", "Агент пише вміст файлу".into(), tokens)));
+}
+
 /// Показує думку, доки модель її пише; далі — скільки токенів виклику вже готово.
 pub(crate) fn thought(raw: &[u8], tokens: usize) {
-    tick(|_| {
+    tick(|p| {
         let raw = raw.strip_prefix(crate::agent::STEP_PREFIX.as_bytes())?;
         let mut escaped = false;
         let end = raw.iter().position(|&b| {
@@ -131,7 +163,7 @@ pub(crate) fn thought(raw: &[u8], tokens: usize) {
             close
         }).unwrap_or(raw.len());
         if end < raw.len() {
-            return Some(json!({"kind":"stage", "text":format!("Агент готує дію або відповідь · {tokens} токенів")}));
+            return Some(p.written("stage", "Агент готує дію або відповідь".into(), tokens));
         }
         // An unfinished JSON escape or UTF-8 character may span several tokens.
         for len in ((end.saturating_sub(12))..=end).rev() {
@@ -140,9 +172,36 @@ pub(crate) fn thought(raw: &[u8], tokens: usize) {
             quoted.extend_from_slice(&raw[..len]);
             quoted.push(b'"');
             if let Ok(text) = serde_json::from_slice::<String>(&quoted) {
-                return Some(json!({"kind":"thought", "text":text}));
+                return Some(p.written("thought", text, tokens));
             }
         }
         None
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn speed_counts_only_tokens_written_after_reading_the_prompt() {
+        let events = Rc::new(RefCell::new(vec![]));
+        let seen = Rc::clone(&events);
+        with_stream(move |event| seen.borrow_mut().push(event), || false, || {
+            stage(|| "Читання".into());
+            decoder(|| Box::new(|ids| ids.len().to_string()));
+            tokens(&[1]);
+            std::thread::sleep(Duration::from_millis(100));
+            tokens(&[1, 2, 3]);
+        });
+        let events = events.borrow();
+        assert!(events[0]["tokens_per_second"].is_null() && events[0].get("tokens").is_none());
+        assert!(events[1]["tokens_per_second"].is_null());
+        assert_eq!((&events[2]["text"], &events[2]["tokens"]), (&json!("3"), &json!(3)));
+        // Два токени щонайменше за 100 мс.
+        let live = events[2]["tokens_per_second"].as_f64().unwrap();
+        assert!(live > 0.0 && live <= 20.0, "{live}");
+        assert_eq!((speed(0, Duration::from_secs(1)), speed(5, Duration::ZERO)), (None, None));
+    }
 }

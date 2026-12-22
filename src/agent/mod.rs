@@ -171,6 +171,8 @@ pub struct AgentRun {
     pub pending: Option<(String, Value, String)>,
     pending_batch: Option<code::PreparedBatch>,
     pub tokens: usize,
+    #[serde(default)]
+    pub(crate) generation_time: Duration,
     pub error: Option<String>,
     pub(crate) web: Option<crate::web::WebResult>,
     pub(crate) active_time: Duration,
@@ -223,6 +225,9 @@ pub struct AgentReply {
     /// Прострочені задачі й задачі з терміном у найближчі 24 години.
     pub reminders: Vec<Task>,
     pub generated_tokens: usize,
+    /// Скільки з `millis` модель писала (без читання контексту й роботи інструментів).
+    pub generation_millis: u128,
+    pub tokens_per_second: Option<f32>,
     pub millis: u128,
     /// Яка модель виконувала завдання.
     pub model: Option<String>,
@@ -240,6 +245,11 @@ pub trait Llm {
 
     /// Початок наступного кроку, який модель уже написала до переривання.
     fn continue_from(&mut self, _partial: Option<String>) {}
+
+    /// Скільки часу модель писала останній крок, без читання контексту.
+    fn generation_time(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Модель не дописала крок: вичерпано токени, час або завдання зупинили.
@@ -440,6 +450,7 @@ impl AgentRun {
             pending: None,
             pending_batch: None,
             tokens: 0,
+            generation_time: Duration::ZERO,
             error: None,
             web: None,
             active_time: Duration::ZERO,
@@ -817,6 +828,7 @@ impl AgentRun {
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Агент готує крок {}", self.steps.len() + 1)}));
             llm.continue_from(self.partial.clone());
             let result = llm.step(&self.messages);
+            self.generation_time += llm.generation_time();
             let interrupted = result.as_ref().err().and_then(|e| e.downcast_ref::<Interrupted>());
             if let Some(part) = interrupted {
                 self.tokens += part.tokens;
@@ -1332,7 +1344,7 @@ fn generate_json_with_status(
         if blocks.is_none() {
             crate::progress::thought(&out, n);
         } else {
-            crate::progress::stage(|| format!("Агент пише вміст файлу · {n} токенів"));
+            crate::progress::file(n);
         }
         if complete || blocks == Some(0) {
             break;
@@ -1374,6 +1386,8 @@ pub struct HfLlm<'a> {
     pub(crate) workspace_evidence: Option<String>,
     /// Недописаний крок, з якого починати (None — новий крок).
     pub(crate) partial: Option<String>,
+    /// Скільки часу модель писала останній крок.
+    pub(crate) generation_time: Duration,
     /// LoRA-адаптер користувача для цієї моделі (None — базова модель).
     pub lora: Option<&'a crate::hf_lora::HfLora>,
 }
@@ -1396,7 +1410,12 @@ impl Llm for HfLlm<'_> {
         self.partial = partial;
     }
 
+    fn generation_time(&self) -> Duration {
+        self.generation_time
+    }
+
     fn step(&mut self, messages: &[(String, String)]) -> Result<(String, usize)> {
+        self.generation_time = Duration::ZERO;
         let max_ctx = self.max_ctx;
         let prefix = self.partial.take().unwrap_or_else(|| STEP_PREFIX.into());
         let requested_tokens = self.max_tokens.min(max_ctx.saturating_sub(1));
@@ -1477,6 +1496,8 @@ impl Llm for HfLlm<'_> {
             Ok(())
         })?.0);
         let stop_at = max_ctx;
+        crate::progress::writing();
+        let started = Instant::now();
         let (text, n, complete) = generate_json_with_status(
             |t| match t {
                 None => first
@@ -1492,6 +1513,7 @@ impl Llm for HfLlm<'_> {
             max_tokens,
             true,
         );
+        self.generation_time = started.elapsed();
         ensure_complete_step(text, complete, n, &prefix)
     }
 }

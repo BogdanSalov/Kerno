@@ -363,6 +363,11 @@ cargo run --release -- --host 127.0.0.1 --hf-model models/my-code-model \
 Якщо запит пішов в інтернет, відповідь `/api/chat` містить поле `web` із запитом, знайденими сторінками
 (`hits`) і використаними уривками (`passages`).
 
+Швидкість генерації є в `stats` відповіді `/api/chat` і в самій відповіді `/api/agent`: `tokens_per_second` рахує лише
+час, коли модель писала (`generation_millis`), а `millis` — увесь час. Для чату окремо є `prefill_tokens` і
+`prefill_millis`: скільки модель читала запит. У потоці подій поточні `tokens` і `tokens_per_second` надходять разом із
+текстом. Веб-чат, програма для ПК і Android показують їх рядком «3,0 ток/с · 80 токенів · 27 с».
+
 ```bash
 curl -s localhost:8080/api/chat -H 'content-type: application/json' \
   -d '{"user_id":"bogdan","message":"Мене звати Богдан. Я живу в Києві."}'

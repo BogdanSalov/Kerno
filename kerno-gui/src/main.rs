@@ -68,6 +68,9 @@ struct Bot {
     pending: bool,
     #[serde(skip)]
     live_status: String,
+    /// Швидкість генерації: під час роботи поточна, після неї — підсумок відповіді.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    speed: String,
     error: bool,
     turn_id: Option<String>,
     diag: Vec<String>,
@@ -649,6 +652,7 @@ impl App {
         if let Some(Msg::Bot(b)) = chat.log.get_mut(idx) {
             b.request_id = Some(request_id.clone());
             b.live_status.clear();
+            b.speed.clear();
             b.stopping = false;
         }
         api::spawn_agent(&self.tx, ctx, self.client.clone(), key, chat_id, idx, request_id, Some((path, body)));
@@ -679,6 +683,9 @@ impl App {
                 let Some(ch) = self.chat_by_id(&chat) else { return };
                 let Some(Msg::Bot(b)) = ch.log.get_mut(idx) else { return };
                 let text = event["text"].as_str().unwrap_or_default();
+                if matches!(event["kind"].as_str(), Some("text" | "thought" | "stage")) {
+                    b.speed = api::speed_line(&event);
+                }
                 match event["kind"].as_str() {
                     Some("text") => {
                         b.text = text.to_string();
@@ -715,6 +722,7 @@ impl App {
                             let t = r["reply"].as_str().unwrap_or("");
                             b.text = if t.is_empty() { "(порожня відповідь)".into() } else { t.to_string() };
                             b.turn_id = r["turn_id"].as_str().map(str::to_string);
+                            b.speed = api::speed_line(&r["stats"]);
                             b.diag = api::diagnostics(&r);
                             b.warnings = api::warnings(&r);
                             success = true;
@@ -723,6 +731,7 @@ impl App {
                         Err(_) if b.stopping => b.text = format!("{} [зупинено]", b.text).trim_start().to_string(),
                         Err(e) => {
                             b.text = format!("Помилка: {e}");
+                            b.speed.clear();
                             b.error = true;
                         }
                     }
@@ -739,6 +748,7 @@ impl App {
                     match res {
                         Ok(r) => {
                             b.text = api::agent_answer(&r);
+                            b.speed = api::speed_line(&r);
                             b.error = false;
                             b.diag = api::model_line(&r).into_iter().collect();
                             b.diag.extend(api::web_diagnostics(&r["web"]));
@@ -763,6 +773,7 @@ impl App {
                         }
                         Err(e) => {
                             b.text = format!("Помилка: {e}");
+                            b.speed.clear();
                             b.error = true;
                             b.confirm = None;
                             b.resume = None;

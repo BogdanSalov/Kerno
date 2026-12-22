@@ -278,6 +278,7 @@ class Hub(context: Context) {
         message.live = true
         message.detached = false
         message.error = null
+        message.speed = 0.0
         message.stage = if (message.agent) "Агент працює…" else "Kerno думає…"
         calls[message] = call
         changed(chat)
@@ -286,8 +287,7 @@ class Hub(context: Context) {
             main.post {
                 if (calls[message] === call) {
                     when (event.optString("kind")) {
-                        "text" -> message.text = event.optString("text")
-                        "stage", "thought" -> message.stage = event.optString("text")
+                        "text", "stage", "thought" -> message.live(event)
                         "step" -> event.optJSONObject("step")?.let(message::step)
                     }
                     listener?.progress(chat, message)

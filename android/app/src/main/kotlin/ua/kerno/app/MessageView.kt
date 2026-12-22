@@ -13,7 +13,6 @@ import android.view.View
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import org.json.JSONObject
-import java.util.Locale
 
 /** Шматок відповіді: звичайний текст або блок коду між ```. */
 data class Block(val text: String, val code: Boolean)
@@ -41,6 +40,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
     private val hub = activity.hub
     private val stage = activity.label("", 14, R.color.muted)
     private val answer = activity.label("", 16)
+    private val speed = activity.label("", 12, R.color.muted)
     private val steps = activity.column()
     private var stepsShown = -1
     private var stepsOpen = message.live || message.pending != null
@@ -63,6 +63,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         if (message.live) {
             put(stage)
             put(answer, top = 4)
+            put(speed, top = 4)
             put(steps)
             progress()
             return@column
@@ -92,6 +93,8 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         answer.text = message.text
         answer.visibility = if (message.text.isEmpty() || message.agent) View.GONE else View.VISIBLE
         stage.visibility = if (message.agent || message.text.isEmpty()) View.VISIBLE else View.GONE
+        speed.text = message.speedLine()
+        speed.visibility = if (message.speed > 0) View.VISIBLE else View.GONE
         if (message.agent) renderSteps()
     }
 
@@ -183,12 +186,8 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
     }
 
     private fun footer() = activity.row {
-        val facts = listOfNotNull(
-            message.model,
-            message.tokens.takeIf { it > 0 }?.let { "$it ток." },
-            message.millis.takeIf { it > 0 }?.let { String.format(Locale.forLanguageTag("uk"), "%.1f с", it / 1000.0) },
-        )
-        put(context.label(facts.joinToString(" · "), 12, R.color.muted), 0, weight = 1f)
+        val facts = listOfNotNull(message.model, message.speedLine().ifEmpty { null })
+        put(context.label(facts.joinToString("\n"), 12, R.color.muted), 0, weight = 1f)
         for ((emoji, value, name) in listOf(Triple("👍", 1, "Добра відповідь"), Triple("👎", -1, "Погана відповідь"))) {
             put(context.label(emoji, 17).apply {
                 gravity = Gravity.CENTER
