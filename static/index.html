@@ -10,7 +10,7 @@
     :root { --bg:#14171c; --card:#1d2128; --text:#e6e8ec; --muted:#9aa1ad; --accent:#6c9cff; --user:#23314d; --border:#2c313a; }
   }
   * { box-sizing:border-box; }
-  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); height:100vh; height:100dvh; display:flex; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
   header { padding:12px 18px; border-bottom:1px solid var(--border); display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
   header h1 { font-size:16px; margin:0 auto 0 0; }
@@ -52,7 +52,24 @@
   #taskForm input:first-child { flex:2; } #taskForm input:nth-child(2) { flex:1; }
   label.agent { display:flex; gap:4px; align-items:center; font-size:13.5px; }
   header label.agent input { width:auto; margin:0; }
-  @media (max-width: 800px) { aside { display:none; } }
+  header input[type=checkbox] { width:auto; }
+  dialog { width:min(360px, calc(100vw - 32px)); padding:18px; border:1px solid var(--border); border-radius:12px; background:var(--card); color:var(--text); }
+  dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog h2 { font-size:16px; margin:0 0 8px; }
+  dialog p { margin:0 0 10px; }
+  dialog form { padding:0; border:0; }
+  dialog form input { flex:1; min-width:0; padding:8px 10px; border:1px solid var(--border); border-radius:6px; background:var(--bg); text-transform:uppercase; letter-spacing:.1em; }
+  dialog img { display:block; margin:0 auto 10px; width:220px; border-radius:8px; }
+  .code { font-size:22px; font-weight:600; letter-spacing:.08em; text-align:center; }
+  .error { color:#d33; min-height:1.5em; margin:8px 0 0; }
+  @media (max-width: 800px) {
+    aside { display:none; }
+    header { padding:8px 12px; gap:8px; }
+    header h1 { flex-basis:100%; }
+    #log { padding:12px; }
+    form { padding:10px 12px; }
+    textarea, input, select { font-size:16px; } /* менший шрифт змушує iOS збільшувати сторінку */
+  }
 </style>
 </head>
 <body>
@@ -67,6 +84,7 @@
     </select></label>
     <label id="webLabel" title="Пошук через SearXNG перед відповіддю"><input type="checkbox" id="webSearch" disabled> Пошук в інтернеті</label>
     <label id="agentProfileLabel" hidden>Роль <select id="agentProfile"><option value="general">Загальний</option></select></label>
+    <button id="phone" hidden title="Відкрити цей чат на телефоні чи іншому комп'ютері">📱 Телефон</button>
     <button id="end" title="Консолідація пам'яті та скидання стану діалогу">Завершити сесію</button>
     <button id="clear">Стерти пам'ять</button>
   </header>
@@ -89,6 +107,17 @@
   <h2>Модель</h2>
   <div id="info">завантаження…</div>
 </aside>
+<dialog id="codeDialog">
+  <h2>Код доступу</h2>
+  <p>Його показує Kerno на комп'ютері: у терміналі під час запуску або у вебчаті за кнопкою «Телефон».</p>
+  <form id="codeForm"><input id="codeInput" aria-label="Код доступу" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false"><button class="primary">Увійти</button></form>
+  <p class="error" id="codeError" role="alert"></p>
+</dialog>
+<dialog id="phoneDialog">
+  <h2>Підключити телефон</h2>
+  <div id="phoneBody"></div>
+  <button id="phoneClose">Закрити</button>
+</dialog>
 <script>
 const $ = (id) => document.getElementById(id);
 const log = $("log");
@@ -101,8 +130,87 @@ function add(cls, text) { const m = el("div", "msg " + cls, text); log.appendChi
 const kb = (b) => (b / 1024).toFixed(1) + " КБ";
 const fmt = (n) => n.toLocaleString("uk-UA");
 
+// Код доступу потрібен, коли чат відкрито з іншого пристрою. QR передає його в адресі;
+// звідти код одразу прибираємо, щоб він не лишався в історії браузера.
+const cleanCode = (raw) => raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+{
+  const url = new URL(location.href);
+  if (url.searchParams.has("token")) {
+    localStorage.setItem("kerno-code", cleanCode(url.searchParams.get("token")));
+    url.searchParams.delete("token");
+    history.replaceState(null, "", url);
+  }
+}
+const accessCode = () => localStorage.getItem("kerno-code") || "";
+const withCode = (opts, code) => code ? { ...opts, headers: { ...opts.headers, Authorization: "Bearer " + code } } : opts;
+
+async function request(path, opts = {}) {
+  for (;;) {
+    const code = accessCode();
+    const r = await fetch(path, withCode(opts, code));
+    if (r.status !== 401) return r;
+    if (accessCode() === code) await askCode(code && "Цей код більше не діє.");
+  }
+}
+
+let codeAsked = null;
+function askCode(message) {
+  return codeAsked ??= new Promise(resolve => {
+    $("codeError").textContent = message;
+    $("codeDialog").showModal();
+    $("codeDialog").oncancel = (e) => e.preventDefault();
+    $("codeForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const code = cleanCode($("codeInput").value);
+      if (!code) return;
+      try {
+        const r = await fetch("/api/info", withCode({}, code));
+        if (!r.ok) throw new Error((await r.json()).error);
+      } catch (err) {
+        $("codeError").textContent = err instanceof TypeError ? "Немає з’єднання з сервером." : err.message;
+        return;
+      }
+      localStorage.setItem("kerno-code", code);
+      $("codeDialog").close();
+      codeAsked = null;
+      resolve();
+    };
+  });
+}
+
+// Кнопка «Телефон» є лише на комп'ютері із сервером: іншим пристроям він код не показує.
+async function loadPairing() {
+  const r = await fetch("/api/pairing");
+  if (!r.ok) return null;
+  $("phone").hidden = false;
+  return r.json();
+}
+$("phone").onclick = async () => {
+  const p = await loadPairing().catch(() => null);
+  if (!p) return add("sys", "Немає з’єднання з сервером.");
+  const box = $("phoneBody");
+  box.replaceChildren();
+  if (!p.lan) {
+    box.append(el("p", "", "Зараз сервер доступний лише на цьому комп'ютері. Щоб відкрити його для пристроїв у тій самій мережі Wi-Fi, перезапустіть його з параметром --lan."));
+  } else if (!p.urls.length) {
+    box.append(el("p", "", "Комп'ютер не під'єднано до мережі. Під'єднайте його до Wi-Fi або точки доступу телефона й відкрийте це вікно знову."));
+  } else {
+    box.append(el("p", "", "Телефон і комп'ютер мають бути в одній мережі. Підійде й точка доступу телефона. Наведіть камеру на код:"));
+    if (p.qr_svg) {
+      const img = el("img");
+      img.alt = "QR-код з адресою чату";
+      img.src = "data:image/svg+xml," + encodeURIComponent(p.qr_svg);
+      box.append(img);
+    }
+    box.append(el("p", "", "Або відкрийте адресу в браузері: " + p.urls.join(" чи ")), el("p", "", "Код доступу:"), el("p", "code", p.code));
+  }
+  $("phoneDialog").showModal();
+};
+$("phoneClose").onclick = () => $("phoneDialog").close();
+loadPairing().catch(() => {});
+
 async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const r = await request(path, { headers: { "Content-Type": "application/json" }, ...opts });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
@@ -117,7 +225,7 @@ function connectionLost(message) {
 
 // body === null — GET: приєднатися до завдання, яке вже виконується.
 async function streamReply(path, body, update) {
-  const r = await fetch(path, {
+  const r = await request(path, {
     method: body ? "POST" : "GET",
     headers: {"Content-Type": "application/json", "Accept": "application/x-ndjson"},
     body: body ? JSON.stringify(body) : undefined,
@@ -343,7 +451,7 @@ async function followAgent(userId, requestId, live, lost) {
       await new Promise(resolve => setTimeout(resolve, delay));
     }
     try {
-      const r = await fetch(path).catch(() => { throw connectionLost("Немає з’єднання з сервером."); });
+      const r = await request(path).catch(() => { throw connectionLost("Немає з’єднання з сервером."); });
       if (!r.ok) throw connectionLost(r.statusText);
       const job = await r.json().catch(() => { throw connectionLost("З’єднання обірвалося."); });
       if (job.state === "saved" && live.started) return job.result;

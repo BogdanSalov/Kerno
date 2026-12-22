@@ -1,10 +1,13 @@
 //! HTTP-сервер для доступу до моделі + вбудований веб-чат.
 //!
 //!   cargo run --release -- --host 127.0.0.1 --port 8080
+//!   cargo run --release -- --lan          доступ з локальної мережі за кодом (див. access.rs)
 //!
 //! API:
 //!   GET    /                       веб-чат
 //!   GET    /health                 перевірка
+//!   GET    /api/hello              впізнати сервер у мережі (без коду доступу)
+//!   GET    /api/pairing            адреси, код доступу й QR (лише з цього комп'ютера)
 //!   GET    /api/info               параметри моделі, пам'ять, порівняння стану з Transformer
 //!   POST   /api/chat               {"user_id": "...", "message": "...", "model": "auto|chat|code|<ім'я>"}
 //!   POST   /api/session/end        {"user_id": "..."}  → консолідація пам'яті («сон»)
@@ -33,11 +36,12 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 
+mod access;
 mod github;
 mod jobs;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use clap::Parser;
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
@@ -68,9 +72,23 @@ enum Quant {
     about = "Гібридна модель SSM + увага + MoE + пам'ять: сервер і чат"
 )]
 struct Args {
-    /// Адреса, на якій слухає сервер
-    #[arg(long, default_value = "127.0.0.1", env = "KERNO_HOST")]
-    host: String,
+    /// Адреса, на якій слухає сервер (за замовчуванням 127.0.0.1, а з --lan — 0.0.0.0).
+    /// Якщо вона доступна з мережі, інші пристрої вводять код доступу
+    #[arg(long, env = "KERNO_HOST")]
+    host: Option<String>,
+    /// Відкрити сервер для локальної мережі (спільний Wi-Fi, точка доступу телефона) за кодом доступу;
+    /// те саме дає `[server] lan = true` у kerno.toml
+    #[arg(long)]
+    lan: bool,
+    /// Власний код доступу, щонайменше 8 латинських літер або цифр (інакше створюється й зберігається сам)
+    #[arg(long, env = "KERNO_ACCESS_CODE", hide_env_values = true)]
+    access_code: Option<String>,
+    /// Файл, де зберігається створений код доступу
+    #[arg(long, default_value = "./data/access-code")]
+    access_code_file: PathBuf,
+    /// Створити новий код доступу: пристрої зі старим кодом втратять доступ
+    #[arg(long, conflicts_with = "access_code")]
+    new_access_code: bool,
     /// Порт сервера
     #[arg(short, long, default_value_t = 8080, env = "KERNO_PORT")]
     port: u16,
@@ -292,7 +310,6 @@ struct AppState {
 /// Хто й де може вибирати workspace для агента з чату.
 struct WorkspacePolicy {
     roots: Vec<PathBuf>,
-    loopback_only: bool,
     allow_cmd: Vec<String>,
     cmd_timeout: std::time::Duration,
     cmd_max_time: std::time::Duration,
@@ -300,11 +317,12 @@ struct WorkspacePolicy {
 
 impl WorkspacePolicy {
     /// None або "" — прибрати workspace чату (лишається глобальний --agent-workspace).
-    fn resolve(&self, path: Option<&str>) -> anyhow::Result<Option<kerno::agent::code::CodeConfig>> {
+    /// `trusted` — теку вибрано на комп'ютері із сервером: без workspace_roots дозволено будь-яку.
+    fn resolve(&self, path: Option<&str>, trusted: bool) -> anyhow::Result<Option<kerno::agent::code::CodeConfig>> {
         match path.map(str::trim).filter(|p| !p.is_empty()) {
             None => Ok(None),
             Some(p) => {
-                let dir = kerno::models::check_workspace(p, &self.roots, self.loopback_only)?;
+                let dir = kerno::models::check_workspace(p, &self.roots, trusted)?;
                 let mut code = kerno::agent::code::CodeConfig::new(&dir, &self.allow_cmd, self.cmd_timeout)?;
                 code.max_time = self.cmd_max_time;
                 Ok(Some(code))
@@ -646,6 +664,7 @@ async fn clear_memory(
 
 async fn agent(
     State(AppState { engine: e, workspaces, github_issues, jobs, .. }): State<AppState>,
+    Extension(origin): Extension<access::Origin>,
     headers: HeaderMap,
     Json(req): Json<ChatReq>,
 ) -> Result<Response, AppError> {
@@ -654,7 +673,7 @@ async fn agent(
     }
     let msg: String = req.message.chars().take(4000).collect();
     let ws = match &req.workspace {
-        Some(p) => Some(workspaces.resolve(Some(p))?),
+        Some(p) => Some(workspaces.resolve(Some(p), origin.is_local())?),
         None => None,
     };
     use github::AttachmentKind;
@@ -667,6 +686,9 @@ async fn agent(
     let attachment = if let Some(link) = link {
         if !github_issues {
             return Err(anyhow::anyhow!("імпорт GitHub вимкнено. Запустіть локальний сервер з --github-issues.").into());
+        }
+        if !origin.is_local() {
+            return Err(anyhow::anyhow!("імпорт GitHub доступний лише на комп'ютері із сервером").into());
         }
         github::check_local_request(&headers)?;
         let data = link.load().await?;
@@ -699,8 +721,12 @@ async fn get_workspace(State(st): State<AppState>, Query(q): Query<UserReq>) -> 
     })))
 }
 
-async fn set_workspace(State(st): State<AppState>, Json(r): Json<WorkspaceReq>) -> Result<impl IntoResponse, AppError> {
-    let code = st.workspaces.resolve(r.path.as_deref())?;
+async fn set_workspace(
+    State(st): State<AppState>,
+    Extension(origin): Extension<access::Origin>,
+    Json(r): Json<WorkspaceReq>,
+) -> Result<impl IntoResponse, AppError> {
+    let code = st.workspaces.resolve(r.path.as_deref(), origin.is_local())?;
     let ws = blocking(st.engine, move |e| {
         e.set_workspace(&r.user_id, code);
         Ok(e.workspace(&r.user_id))
@@ -731,7 +757,8 @@ struct ResumeReq {
 /// Після перезапуску сервера повертає чату workspace, з яким почалося незавершене завдання.
 fn restore_workspace(engine: &mut Engine, policy: &WorkspacePolicy, user: &str) -> anyhow::Result<()> {
     if let Some(root) = engine.unfinished_workspace(user) {
-        let code = policy.resolve(root.to_str())?;
+        // Цю теку вже перевірено, коли завдання починалося.
+        let code = policy.resolve(root.to_str(), true)?;
         engine.set_workspace(user, code);
     }
     Ok(())
@@ -939,6 +966,15 @@ async fn main() -> anyhow::Result<()> {
     } else {
         kerno::models::Settings::default()
     };
+    let host = args.host.as_deref().unwrap_or(if args.lan || settings.server.lan { "0.0.0.0" } else { "127.0.0.1" });
+    let addr: SocketAddr = format!("{host}:{}", args.port).parse()?;
+    anyhow::ensure!(!args.lan || !addr.ip().is_loopback(), "--lan несумісний з локальною адресою --host {host}");
+    let code = if addr.ip().is_loopback() {
+        None
+    } else {
+        Some(access::load_code(args.access_code.as_deref(), &args.access_code_file, args.new_access_code)?)
+    };
+    let access = access::Access::new(code, addr);
     let searxng_url = args
         .searxng_url
         .clone()
@@ -1167,15 +1203,18 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
-    anyhow::ensure!(!args.github_issues || addr.ip().is_loopback(), "--github-issues потребує локальної адреси --host");
     let jobs = Arc::new(jobs::Jobs::default());
-    let app = Router::new()
+    // Відкриті маршрути: сторінка чату без даних, перевірка й упізнавання сервера.
+    let open = Router::new()
         .route(
             "/",
             get(|| async { Html(include_str!("../static/index.html")) }),
         )
         .route("/health", get(|| async { "ok" }))
+        .route("/api/hello", get(access::hello))
+        .with_state(access.clone());
+    let pairing = Router::new().route("/api/pairing", get(access::pairing)).with_state(access.clone());
+    let app = Router::new()
         .route("/api/info", get(info))
         .route("/api/chat", post(chat))
         .route("/api/session/end", post(end_session))
@@ -1194,8 +1233,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/models", get(list_models))
         .route("/api/models/select", post(select_model))
         .route("/api/workspace", get(get_workspace).post(set_workspace))
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
         .with_state(AppState {
             jobs: jobs.clone(),
             github_issues: args.github_issues,
@@ -1223,16 +1260,23 @@ async fn main() -> anyhow::Result<()> {
             }),
             workspaces: Arc::new(WorkspacePolicy {
                 roots: settings.workspace_roots.clone(),
-                loopback_only: addr.ip().is_loopback(),
                 allow_cmd: args.agent_allow_cmd.clone(),
                 cmd_timeout: std::time::Duration::from_secs(args.agent_cmd_timeout.max(1)),
                 cmd_max_time: seconds_or_unlimited(args.agent_cmd_max_time),
             }),
-        });
+        })
+        .merge(pairing)
+        .route_layer(axum::middleware::from_fn_with_state(access.clone(), access::guard))
+        .merge(open)
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("сервер слухає http://{addr}  (чат: відкрийте цю адресу в браузері)");
-    axum::serve(listener, app)
+    if let Some(banner) = access.banner() {
+        println!("{banner}");
+    }
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             jobs.stop_all();
