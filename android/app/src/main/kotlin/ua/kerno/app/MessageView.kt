@@ -74,7 +74,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         }
         message.error?.let { put(context.label(it, 15, R.color.error), top = if (message.text.isEmpty()) 0 else 8) }
         status?.let { put(context.label("Зупинка: $it", 14, R.color.warn), top = 6) }
-        message.pending?.let { put(confirmation(it), top = 10) }
+        if (last) message.pending?.let { put(confirmation(it), top = 10) }
         if (message.agent && message.steps.length() > 0) {
             put(steps, top = 6)
             renderSteps()
@@ -107,7 +107,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
                 out.append(line, from, m.range.first)
                 val isCode = m.groupValues[1].isNotEmpty()
                 val at = out.length
-                out.append(if (isCode) m.groupValues[1] else m.groupValues[2])
+                out.append(if (isCode) m.groupValues[1] else m.groupValues[2].replace("`", ""))
                 out.setSpan(if (isCode) TypefaceSpan("monospace") else StyleSpan(Typeface.BOLD), at, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 from = m.range.last + 1
             }

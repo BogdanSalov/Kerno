@@ -2,57 +2,71 @@ package ua.kerno.app
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import java.net.HttpURLConnection
 import java.net.Inet4Address
-import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Proxy
+import java.net.Socket
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Локальна мережа телефона: через що підключатися й де шукати комп'ютер. */
 class Lan(context: Context) {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
 
     /**
-     * Wi-Fi без інтернету не є основною мережею телефона, і звичайний запит пішов би через мобільні дані.
-     * Тому запит прив'язується до мережі, в чиїй підмережі сервер. Власна точка доступу серед цих мереж
-     * не числиться, але маршрут до її клієнтів система має завжди.
+     * Мережа, в чиїй підмережі лежить адреса. Wi-Fi без інтернету не є основною мережею телефона, тож
+     * без явної прив'язки запит пішов би через мобільні дані. Власна точка доступу серед цих мереж
+     * не числиться (null), але маршрут до її клієнтів система має завжди.
      */
     @Suppress("DEPRECATION")
+    private fun networkFor(ip: ByteArray): Network? = manager.allNetworks.firstOrNull { network ->
+        val caps = manager.getNetworkCapabilities(network)
+        caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+            manager.getLinkProperties(network)?.linkAddresses.orEmpty()
+                .any { it.address is Inet4Address && samePrefix(it.address.address, ip, it.prefixLength) }
+    }
+
     fun open(url: URL): HttpURLConnection {
-        val ip = Address.ipv4(url.host)?.let { parts -> InetAddress.getByAddress(ByteArray(4) { parts[it].toByte() }) }
-        if (ip != null) {
-            for (network in manager.allNetworks) {
-                val caps = manager.getNetworkCapabilities(network) ?: continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                ) continue
-                val links = manager.getLinkProperties(network)?.linkAddresses ?: continue
-                if (links.any { it.address is Inet4Address && samePrefix(it.address.address, ip.address, it.prefixLength) }) {
-                    return network.openConnection(url, Proxy.NO_PROXY) as HttpURLConnection
+        val network = Address.ipv4(url.host)?.let { parts -> networkFor(ByteArray(4) { parts[it].toByte() }) }
+        return (network?.openConnection(url, Proxy.NO_PROXY) ?: url.openConnection(Proxy.NO_PROXY)) as HttpURLConnection
+    }
+
+    /**
+     * Обходить підмережі телефона (Wi-Fi і власну точку доступу); `found` викликається з фонових потоків.
+     * Спершу лише перевіряє, чи відкритий порт. Якщо нічого не знайдено, другий прохід чекає довше:
+     * комп'ютер із увімкненим енергозбереженням Wi-Fi може відповісти не одразу.
+     */
+    fun scan(ports: Set<Int>, found: (Hello) -> Unit) {
+        val any = AtomicBoolean()
+        for (timeout in listOf(1_000, 4_000)) {
+            val pool = Executors.newFixedThreadPool(64)
+            for (own in interfaces()) {
+                val network = networkFor(own.address)
+                for (host in neighbours(own.address)) for (port in ports) pool.execute {
+                    runCatching {
+                        (network?.socketFactory?.createSocket() ?: Socket()).use { it.connect(InetSocketAddress(host, port), timeout) }
+                        Client("http://$host:$port", null, ::open).hello()
+                    }.onSuccess {
+                        any.set(true)
+                        found(it)
+                    }
                 }
             }
+            pool.shutdown()
+            if (!pool.awaitTermination(30, TimeUnit.SECONDS)) pool.shutdownNow()
+            if (any.get()) return
         }
-        return url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
     }
 
-    /** Обходить підмережі телефона (Wi-Fi і власну точку доступу); `found` викликається з фонових потоків. */
-    fun scan(ports: Set<Int>, found: (Hello) -> Unit) {
-        val pool = Executors.newFixedThreadPool(64)
-        for (host in hosts()) for (port in ports) pool.execute {
-            runCatching { Client("http://$host:$port", null, ::open).hello(connectMs = 1_200, readMs = 3_000) }
-                .onSuccess(found)
-        }
-        pool.shutdown()
-        if (!pool.awaitTermination(25, TimeUnit.SECONDS)) pool.shutdownNow()
-    }
-
-    fun hosts(): List<String> = interfaces().flatMap { neighbours(it.address) }.distinct()
-
-    fun connected() = interfaces().isNotEmpty()
+    /** Власні адреси телефона в локальних мережах. */
+    fun networks(): Set<String> = interfaces().mapNotNull { it.hostAddress }.toSet()
 
     private fun interfaces(): List<Inet4Address> = runCatching {
         NetworkInterface.getNetworkInterfaces().toList()

@@ -1,5 +1,6 @@
 package ua.kerno.app
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.Insets
 import android.net.ConnectivityManager
@@ -8,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.window.OnBackInvokedCallback
@@ -61,6 +63,10 @@ class MainActivity : Activity(), Hub.Listener {
             }
         }
         setContentView(root)
+        if (Build.VERSION.SDK_INT >= 30) {
+            val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (resources.getBoolean(R.bool.light)) light else 0, light)
+        }
         val chat = state?.getString("chat")?.let { id -> hub.chats.firstOrNull { it.id == id } }
         when {
             hub.server == null -> show(ConnectScreen(this, auto = true))
@@ -109,7 +115,9 @@ class MainActivity : Activity(), Hub.Listener {
         }
     }
 
-    @Deprecated("Для Android 12 і старіших")
+    /** Android 12 і старіші; у новіших працює [backCallback]. */
+    @Deprecated("Deprecated in Java")
+    @SuppressLint("GestureBackNavigation")
     override fun onBackPressed() {
         screen?.back?.invoke() ?: @Suppress("DEPRECATION") super.onBackPressed()
     }
@@ -135,7 +143,7 @@ class MainActivity : Activity(), Hub.Listener {
         val content = column {
             put(label("Код доступу показує Kerno на комп'ютері «$name» поруч з адресою.", 15, R.color.muted))
             put(input, top = 12)
-            if (error != null) put(label(error, 14, R.color.error), top = 8)
+            if (!error.isNullOrEmpty()) put(label(error, 14, R.color.error), top = 8)
         }
         dialog("Код доступу", content, "Підключитися") {
             val code = input.text.toString()

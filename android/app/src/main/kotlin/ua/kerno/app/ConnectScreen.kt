@@ -25,6 +25,14 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
     private var scanning = 0
     private var started = false
     private var busy = false
+    /** Підмережі, які вже обійдено; про ввімкнену точку доступу система додаткам не повідомляє. */
+    private var scanned = emptySet<String>()
+    private val watch = object : Runnable {
+        override fun run() {
+            if (!busy && refresh.isEnabled && hub.lan.networks() != scanned) scan()
+            view.postDelayed(this, 3_000)
+        }
+    }
 
     override val view: View = ScrollView(activity).apply {
         isFillViewport = true
@@ -62,7 +70,11 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
     }
 
     override fun shown() {
-        if (started) return
+        view.postDelayed(watch, 3_000)
+        if (started) {
+            if (!busy) scan()
+            return
+        }
         started = true
         hub.last?.let { address.setText(it.base.removePrefix("http://")) }
         val last = hub.last
@@ -82,7 +94,10 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
         }
     }
 
-    override fun hidden() { scanning++ }
+    override fun hidden() {
+        scanning++
+        view.removeCallbacks(watch)
+    }
 
     private fun needsCode(e: Throwable) = e is ServerError && (e.code == 401 || e.code == 429)
 
@@ -96,7 +111,9 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
     }
 
     private fun scan(prefix: String = "") {
-        if (!hub.lan.connected()) {
+        scanned = hub.lan.networks()
+        if (scanned.isEmpty()) {
+            list.removeAllViews()
             state.text = prefix + "Телефон не в локальній мережі. Підключіться до Wi-Fi або увімкніть точку доступу."
             return
         }

@@ -84,7 +84,7 @@ class Hub(context: Context) {
     fun connect(base: String, code: String?, done: (Result<Server>) -> Unit) = background({
         val hello = Client(base, null, lan::open).hello()
         val token = code?.trim()?.ifEmpty { null } ?: saved(hello.name)?.token
-        if (hello.auth && token == null) throw ServerError("Введіть код доступу, який показує Kerno на комп'ютері", 401)
+        if (hello.auth && token == null) throw ServerError("", 401)
         val next = Server(hello.name, base, token)
         val client = client(next)
         next to (client.get("/api/info") to runCatching { client.get("/api/models") }.getOrNull())
