@@ -91,6 +91,7 @@ impl Drop for PlaceholderGuard {
 }
 
 pub use crate::gguf_quant::GgufQuant;
+pub(crate) use crate::gguf_quant::ActQ256;
 
 /// Сховище ваг шару.
 #[derive(Clone)]
@@ -1029,8 +1030,6 @@ impl Linear {
 pub struct ActQ8 {
     pub q: Vec<i8>,
     pub d: Vec<f32>,
-    /// d · Σq кожного блоку: внесок зсуву (min) у форматах GGUF Q4_K і Q5_K.
-    pub sum: Vec<f32>,
 }
 
 /// Квантизує вектор (довжина кратна 32) блоками по 32 до int8 у [-127, 127].
@@ -1038,7 +1037,6 @@ pub fn quantize_act_q8(x: &[f32]) -> ActQ8 {
     debug_assert_eq!(x.len() % GROUP, 0);
     let mut q = vec![0i8; x.len()];
     let mut d = Vec::with_capacity(x.len() / GROUP);
-    let mut sum = Vec::with_capacity(x.len() / GROUP);
     for (xs, qs) in x.chunks(GROUP).zip(q.chunks_mut(GROUP)) {
         let max = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
         let s = max / 127.0;
@@ -1047,9 +1045,8 @@ pub fn quantize_act_q8(x: &[f32]) -> ActQ8 {
             *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
         }
         d.push(s);
-        sum.push(s * qs.iter().map(|&v| v as i32).sum::<i32>() as f32);
     }
-    ActQ8 { q, d, sum }
+    ActQ8 { q, d }
 }
 
 /// Скалярний int4 × int8 (для CPU без AVX2 і для перевірки).
@@ -1139,7 +1136,8 @@ fn has_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         static FMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *FMA.get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+        *FMA.get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c"))
     }
     #[cfg(not(target_arch = "x86_64"))]
     false
@@ -1265,6 +1263,15 @@ unsafe fn dot_i8_q8_r4(w: [&[i8]; 4], a: &ActQ8) -> [f32; 4] {
     out
 }
 
+/// Готує активації; багато входів — паралельно.
+pub(crate) fn quantize_all<A: Send>(xs: &[Vec<f32>], f: impl Fn(&[f32]) -> A + Sync + Send) -> Vec<A> {
+    if xs.len() >= 8 {
+        xs.par_iter().map(|x| f(x)).collect()
+    } else {
+        xs.iter().map(|x| f(x)).collect()
+    }
+}
+
 impl Linear {
     /// Чи підтримує шар множення на int8-активації ([`Linear::forward_batch_q8`]).
     pub fn supports_q8(&self) -> bool {
@@ -1282,13 +1289,53 @@ impl Linear {
         if !self.supports_q8() {
             return self.forward_batch(xs);
         }
-        let acts: Vec<ActQ8> = xs.iter().map(|x| quantize_act_q8(x)).collect();
-        self.forward_prequantized_q8(&acts)
+        if self.wants_q256() {
+            return self.forward_q256(&quantize_all(xs, ActQ256::new));
+        }
+        self.forward_prequantized_q8(&quantize_all(xs, quantize_act_q8))
+    }
+
+    /// Чи потрібні шару активації з масштабом на 256 значень (GGUF Q4_K, Q5_K, Q6_K).
+    pub(crate) fn wants_q256(&self) -> bool {
+        matches!(self.weights, Weights::Gguf { format, .. } if format.is_k()) && has_fma()
+    }
+
+    /// y = W x для ваг GGUF Q4_K, Q5_K і Q6_K.
+    pub(crate) fn forward_q256(&self, acts: &[ActQ256]) -> Vec<Vec<f32>> {
+        #[cfg(target_arch = "x86_64")]
+        if let (Weights::Gguf { data, format }, true) = (&self.weights, self.wants_q256()) {
+            const RB: usize = 16;
+            let (block, bytes) = format.layout();
+            let row_bytes = self.in_dim / block * bytes;
+            let mut res = Vec::with_capacity(acts.len());
+            for acts in acts.chunks(crate::gguf_quant::MAX_INPUTS) {
+                let t_n = acts.len();
+                let mut acc = vec![0f32; self.out_dim * t_n];
+                let run = |(c, out): (usize, &mut [f32])| {
+                    let start = c * RB * row_bytes;
+                    let rows = &data[start..start + out.len() / t_n * row_bytes];
+                    // SAFETY: wants_q256() перевірив AVX2, FMA і F16C.
+                    unsafe { crate::gguf_quant::k_rows(*format, rows, row_bytes, acts, out) }
+                };
+                if self.params() * t_n >= PAR_MIN_WORK {
+                    acc.par_chunks_mut(RB * t_n).enumerate().for_each(run);
+                } else {
+                    acc.chunks_mut(RB * t_n).enumerate().for_each(run);
+                }
+                if t_n == 1 {
+                    res.push(acc);
+                } else {
+                    res.par_extend((0..t_n).into_par_iter().map(|t| acc.iter().skip(t).step_by(t_n).copied().collect::<Vec<_>>()));
+                }
+            }
+            return res;
+        }
+        unreachable!("wants_q256() не перевірено; входів {}", acts.len())
     }
 
     /// Ті самі ядра, коли кілька проєкцій мають спільні Q8-активації.
     pub(crate) fn forward_prequantized_q8(&self, acts: &[ActQ8]) -> Vec<Vec<f32>> {
-        debug_assert!(self.supports_q8());
+        debug_assert!(self.supports_q8() && !self.wants_q256());
         let n = self.in_dim;
         let gpr = n / GROUP;
         let avx2 = has_avx2();
@@ -1728,11 +1775,12 @@ mod tests {
     fn gguf_q8_kernels_match_decoded_blocks() {
         let (cols, rows) = (512, 19);
         let mut rng = Rng::new(7);
-        let xs: Vec<Vec<f32>> = (0..5).map(|_| rng.normal_vec(cols, 1.0)).collect();
-        // Округлені до int8 входи: так лишається тільки похибка самих ядер.
-        let xs: Vec<Vec<f32>> = xs.iter().map(|x| {
-            let a = quantize_act_q8(x);
-            a.q.iter().enumerate().map(|(i, &q)| q as f32 * a.d[i / GROUP]).collect()
+        // Цілі входи в межах int8 з найбільшим 127 у кожному блоці з 32: квантизація їх не змінює,
+        // тож лишається тільки похибка самих ядер. Крайні значення перевіряють і переповнення i16.
+        let xs: Vec<Vec<f32>> = (0..40).map(|t| {
+            rng.normal_vec(cols, 60.0).iter().enumerate()
+                .map(|(i, v)| if t == 0 || i % GROUP == 0 { 127.0 } else { v.round().clamp(-127.0, 127.0) })
+                .collect()
         }).collect();
         for format in [GgufQuant::Q4_0, GgufQuant::Q8_0, GgufQuant::Q4K, GgufQuant::Q5K, GgufQuant::Q6K] {
             let (block, bytes) = format.layout();
@@ -1750,11 +1798,12 @@ mod tests {
             }
             let l = Linear::from_raw(cols, rows, Weights::Gguf { data: data.into(), format }).unwrap();
             let want = l.forward_batch(&xs);
-            // 5 входів: ядро на 4 входи й хвіст; окремо — один вхід, як під час генерації.
-            let got = l.forward_batch_q8(&xs);
-            let one = l.forward_batch_q8(&xs[..1]);
-            for (g, w) in got.iter().chain(&one).zip(want.iter().chain(&want[..1])) {
-                assert!(rel_err(w, g) < 1e-5, "{format:?}: {}", rel_err(w, g));
+            // 40 входів: кілька викликів ядра; 5: ядро на 4 входи й хвіст (або панель рядків);
+            // 2 і 1: рядок за рядком, як під час генерації.
+            for n in [40, 5, 2, 1] {
+                for (g, w) in l.forward_batch_q8(&xs[..n]).iter().zip(&want) {
+                    assert!(rel_err(w, g) < 1e-5, "{format:?}, входів {n}: {}", rel_err(w, g));
+                }
             }
         }
     }

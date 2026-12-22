@@ -33,7 +33,7 @@ use serde_json::Value;
 
 use crate::buf::Buf;
 use crate::hf_lora::{HfLora, LoraProj};
-use crate::quant::{quantize_act_i8, Linear, Precision, Weights};
+use crate::quant::{quantize_act_i8, quantize_act_q8, quantize_all, ActQ256, Linear, Precision, Weights};
 use crate::tensor::Rng;
 
 // ---------------------------------------------------------------- конфіг
@@ -688,16 +688,18 @@ impl HfLinear {
             let ls: Vec<&Linear> = lins.iter().map(|l| &l.lin).collect();
             return Linear::forward_many_i8(&ls, &q);
         }
-        let mut shared = None;
+        let (mut shared, mut shared256) = (None, None);
         let eligible = |l: &HfLinear| !l.act_quant && l.pre_norm.is_none() && l.lin.supports_q8();
         let share = lins.iter().filter(|l| eligible(l)).take(2).count() == 2;
         lins.iter().map(|l| {
             if !share || !eligible(l) {
                 return l.forward(xs);
             }
-            let acts = shared.get_or_insert_with(|| xs.iter()
-                .map(|x| crate::quant::quantize_act_q8(x)).collect::<Vec<_>>());
-            let mut ys = l.lin.forward_prequantized_q8(acts);
+            let mut ys = if l.lin.wants_q256() {
+                l.lin.forward_q256(shared256.get_or_insert_with(|| quantize_all(xs, ActQ256::new)))
+            } else {
+                l.lin.forward_prequantized_q8(shared.get_or_insert_with(|| quantize_all(xs, quantize_act_q8)))
+            };
             if let Some(bias) = &l.bias {
                 for y in &mut ys {
                     for (v, b) in y.iter_mut().zip(bias) {
@@ -1230,7 +1232,7 @@ fn attend_span(
 }
 
 pub(crate) fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let ms = dot8(x, x) / x.len() as f32;
     let inv = 1.0 / (ms + eps).sqrt();
     x.iter().zip(w).map(|(v, g)| v * inv * g).collect()
 }
@@ -1298,6 +1300,30 @@ pub(crate) fn act(name: &str, x: f32) -> f32 {
         "gelu_pytorch_tanh" => 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh()),
         _ => x / (1.0 + (-x).exp()),
     }
+}
+
+/// g = act(g) · u. Для GELU (tanh) і SiLU це g · u / (1 + e^z), тож цикл векторизується.
+fn gate(name: &str, g: &mut [f32], u: &[f32]) {
+    match name {
+        "relu" | "relu2" | "gelu" => g.iter_mut().zip(u).for_each(|(g, u)| *g = act(name, *g) * u),
+        "gelu_pytorch_tanh" => g.iter_mut().zip(u).for_each(|(g, u)| {
+            let x = *g;
+            *g = x * u / (1.0 + fast_exp(-1.595_769_2 * (x + 0.044_715 * x * x * x)));
+        }),
+        _ => g.iter_mut().zip(u).for_each(|(g, u)| *g = *g * u / (1.0 + fast_exp(-*g))),
+    }
+}
+
+/// e^x без викликів libm і розгалужень (відносна похибка до 1e-6): 2^n · e^r, |r| ≤ ln 2 / 2.
+#[inline(always)]
+fn fast_exp(x: f32) -> f32 {
+    let x = x.clamp(-87.0, 88.0);
+    // Додавання 1.5 · 2^23 округлює до цілого й лишає його в молодших бітах мантиси.
+    let shifted = x * std::f32::consts::LOG2_E + 12_582_912.0;
+    let n = shifted - 12_582_912.0;
+    let r = x - n * 0.693_359_4 + n * 2.121_944_4e-4;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r / 720.0)))));
+    p * f32::from_bits((shifted.to_bits() << 23).wrapping_add(127 << 23))
 }
 
 /// Похідна функції активації.
@@ -1975,11 +2001,12 @@ impl HfModel {
                 .collect();
             let mut gu = HfLinear::forward_many(&[&l.gate, &l.up], &hs).into_iter();
             let (g, u) = (gu.next().unwrap(), gu.next().unwrap());
-            let mut mid: Vec<Vec<f32>> = g
-                .iter()
-                .zip(&u)
-                .map(|(g, u)| g.iter().zip(u).map(|(a, b)| act(&c.act, *a) * b).collect())
-                .collect();
+            let mut mid = g;
+            if t_n > 1 {
+                mid.par_iter_mut().zip(&u).for_each(|(g, u)| gate(&c.act, g, u));
+            } else {
+                gate(&c.act, &mut mid[0], &u[0]);
+            }
             if let Some(w) = &l.ffn_sub_norm {
                 mid = mid.iter().map(|m| rms_norm(m, w, c.eps)).collect();
             }
@@ -2461,6 +2488,20 @@ pub fn sample(logits: &mut [f32], recent: &[u32], s: &Sampling, rng: &mut Rng) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vectorized_gate_matches_scalar_activation() {
+        for name in ["gelu_pytorch_tanh", "silu", "gelu", "relu", "relu2"] {
+            let x: Vec<f32> = (-3000..=3000).map(|i| i as f32 * 0.01).collect();
+            let u: Vec<f32> = x.iter().map(|v| 1.0 - v * 0.1).collect();
+            let mut got = x.clone();
+            gate(name, &mut got, &u);
+            for ((x, u), got) in x.iter().zip(&u).zip(got) {
+                let want = act(name, *x) * u;
+                assert!((got - want).abs() <= 1e-5 * (1.0 + want.abs()), "{name}({x}): {got} замість {want}");
+            }
+        }
+    }
 
     #[test]
     fn rope_half_preserves_norm() {
