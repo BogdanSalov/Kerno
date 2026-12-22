@@ -68,6 +68,9 @@ pub fn choose(task: &str, at: &Situation) -> Option<AgentProfile> {
     if !at.agent {
         return None;
     }
+    if super::save::target(task).is_some() {
+        return Some(AgentProfile::General);
+    }
     let text = Text::new(task);
     let mut found = Vec::new();
     if organizing(&text) {
@@ -211,6 +214,7 @@ mod tests {
             ("Порівняй ціни з витрати.xlsx з тими, що в інтернеті", General),
             ("Напиши список покупок і збережи у файл", General),
             ("Агенте, розберися з цим", General),
+            ("збережи цей код у sort.cpp", General),
         ] {
             assert_eq!(choose(task, &home()), Some(helper), "{task}");
         }
