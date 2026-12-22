@@ -14,6 +14,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod index;
@@ -37,6 +38,9 @@ const MAX_READ_LINES: usize = 80;
 const MAX_MATCHES: usize = 40;
 const MAX_SEARCH_FILE: u64 = 1024 * 1024;
 const MAX_EDIT_FILE: usize = 1024 * 1024;
+
+/// Найдовша тривалість однієї команди за замовчуванням.
+pub const DEFAULT_MAX_COMMAND: Duration = Duration::from_secs(4 * 3600);
 
 /// Команди, дозволені за замовчуванням (префікси argv).
 pub const DEFAULT_ALLOW: &[&str] = &[
@@ -68,8 +72,12 @@ pub struct CodeConfig {
     pub root: PathBuf,
     /// Дозволені команди: argv має починатися з одного з цих префіксів.
     pub allow: Vec<String>,
+    /// Скільки команда може не подавати ознак роботи (вивід або час процесора).
     #[serde(skip)]
     pub timeout: Duration,
+    /// Найдовша тривалість команди, навіть якщо вона працює: захист від нескінченного циклу.
+    #[serde(skip)]
+    pub max_time: Duration,
     #[serde(skip)]
     index: Arc<Mutex<index::SymbolIndex>>,
     #[serde(skip)]
@@ -227,6 +235,7 @@ impl CodeConfig {
             root,
             allow,
             timeout,
+            max_time: DEFAULT_MAX_COMMAND,
             index: Arc::default(),
             analyzer: Arc::default(),
         })
@@ -662,19 +671,43 @@ impl CodeConfig {
             .env("NO_COLOR", "1")
             .spawn()
             .with_context(|| format!("не вдалося запустити {}", args[0]))?;
+        let received = Arc::new(AtomicU64::new(0));
         let out = std::thread::spawn({
-            let reader = child.stdout.take().unwrap();
-            move || capture(reader)
+            let (reader, received) = (child.stdout.take().unwrap(), received.clone());
+            move || capture(reader, &received)
         });
         let err = std::thread::spawn({
-            let reader = child.stderr.take().unwrap();
-            move || capture(reader)
+            let (reader, received) = (child.stderr.take().unwrap(), received.clone());
+            move || capture(reader, &received)
         });
+        let mut activity = (0, None);
+        let (mut active_at, mut probed_at) = (started, started);
+        let mut stopped = String::new();
         let status = loop {
             if let Some(s) = child.try_wait()? {
                 break Some(s);
             }
-            if started.elapsed() > self.timeout || crate::progress::check().is_err() {
+            let probe = self.timeout.min(Duration::from_secs(2)) / 2;
+            if probed_at.elapsed() >= probe {
+                probed_at = Instant::now();
+                let now = (received.load(Ordering::Relaxed), group_cpu_time(child.id()));
+                if now != activity {
+                    activity = now;
+                    active_at = probed_at;
+                }
+                let seconds = started.elapsed().as_secs();
+                if seconds >= 5 {
+                    crate::progress::stage(|| format!("Виконується команда · {} хв {} с", seconds / 60, seconds % 60));
+                }
+            }
+            if let Err(error) = crate::progress::check() {
+                stopped = error.to_string();
+            } else if active_at.elapsed() > self.timeout {
+                stopped = format!("тайм-аут: команда {} с не подавала ознак роботи", self.timeout.as_secs());
+            } else if started.elapsed() > self.max_time {
+                stopped = format!("тайм-аут: команда працювала довше за {} с", self.max_time.as_secs());
+            }
+            if !stopped.is_empty() {
                 kill_tree(&mut child);
                 break None;
             }
@@ -700,11 +733,7 @@ impl CodeConfig {
                 s.code().map(|c| c.to_string()).unwrap_or_else(|| "сигнал".into()),
                 started.elapsed().as_secs_f32()
             ),
-            None => {
-                let reason = crate::progress::check().err()
-                    .map_or_else(|| format!("тайм-аут {} с", self.timeout.as_secs()), |e| e.to_string());
-                format!("$ {cmd}\nперервано: {reason}")
-            }
+            None => format!("$ {cmd}\nперервано: {stopped}"),
         };
         let important = if stdout_summary && !stdout.trim().is_empty() {
             stdout.clone()
@@ -731,6 +760,34 @@ fn own_process_group(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Час процесора, який витратила група процесів команди. Якщо він змінюється, команда працює,
+/// навіть коли нічого не друкує (довга компіляція). None — система не дає цих даних.
+fn group_cpu_time(group: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut total = 0;
+        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+            if !entry.file_name().as_encoded_bytes().first().is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+            // Ім'я процесу в дужках може містити пробіли, тож поля рахуються після останньої «)».
+            let Some((_, fields)) = stat.rsplit_once(')') else { continue };
+            let fields: Vec<&str> = fields.split_whitespace().collect();
+            if fields.get(2).and_then(|v| v.parse().ok()) == Some(group) {
+                // utime, stime і час уже завершених нащадків.
+                total += fields.iter().skip(11).take(4).filter_map(|v| v.parse::<u64>().ok()).sum::<u64>();
+            }
+        }
+        Some(total)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = group;
+        None
+    }
+}
+
 /// Зупиняє команду й процеси, які вона запустила (cargo → rustc і самі тести).
 fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
@@ -749,7 +806,7 @@ pub struct CommandResult {
     pub ok: bool,
 }
 
-fn capture(mut reader: impl Read) -> String {
+fn capture(mut reader: impl Read, received: &AtomicU64) -> String {
     const HALF: usize = 32 * 1024;
     let mut head = Vec::new();
     let mut tail = std::collections::VecDeque::new();
@@ -759,6 +816,7 @@ fn capture(mut reader: impl Read) -> String {
         if n == 0 {
             break;
         }
+        received.fetch_add(n as u64, Ordering::Relaxed);
         let keep = (HALF - head.len()).min(n);
         head.extend_from_slice(&buf[..keep]);
         let drop = (tail.len() + n - keep).saturating_sub(HALF);
@@ -980,5 +1038,20 @@ mod tests {
         assert!(out.contains("тайм-аут") && !out.contains("потік залишився"), "{out}");
         std::thread::sleep(Duration::from_millis(2500));
         assert!(!dir.path().join("survived").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_command_outlives_the_idle_timeout_but_not_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Makefile"),
+            "test:\n\t@end=$$(($$(date +%s) + 4)); while [ $$(date +%s) -lt $$end ]; do :; done; echo finished\n").unwrap();
+        let mut code = CodeConfig::new(dir.path(), &[], Duration::from_millis(1500)).unwrap();
+        // Мовчить довше за тайм-аут, але рахує.
+        let out = code.run("make test", 500).unwrap();
+        assert!(out.contains("код виходу 0") && out.contains("finished"), "{out}");
+        code.max_time = Duration::from_millis(1000);
+        let out = code.run("make test", 500).unwrap();
+        assert!(out.contains("довше за"), "{out}");
     }
 }
