@@ -38,6 +38,7 @@ pub mod searxng;
 pub mod sessions;
 pub mod speculative;
 pub mod ssm;
+mod storage;
 pub mod tensor;
 pub mod tokenizer;
 #[cfg(feature = "train")]

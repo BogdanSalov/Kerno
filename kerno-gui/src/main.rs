@@ -72,6 +72,12 @@ struct Bot {
     confirm: Option<(String, String)>,
     #[serde(skip)]
     confirm_busy: bool,
+    /// Ключ завдання агента, доки воно виконується: за ним програма знайде його після перезапуску.
+    request_id: Option<String>,
+    /// Завдання зупинилося, але його можна продовжити (run_id).
+    resume: Option<String>,
+    #[serde(skip)]
+    stopping: bool,
 }
 
 /// Окремий чат: своя історія, свій стан діалогу на сервері (`user~id`), свій workspace.
@@ -204,9 +210,13 @@ impl App {
             .unwrap_or_default();
         for c in &mut chats {
             // Відповідь, яку чекали під час минулого закриття програми, вже не прийде.
+            // Завдання агента триває на сервері: до нього приєднаємося нижче.
             for m in &mut c.log {
                 if let Msg::Bot(b) = m {
-                    if b.pending {
+                    if b.request_id.is_some() {
+                        b.confirm_busy = true;
+                        c.busy = true;
+                    } else if b.pending {
                         b.pending = false;
                         b.error = true;
                         b.text = "Відповідь не отримано: програму закрили раніше.".into();
@@ -248,6 +258,7 @@ impl App {
             msg_model: "auto".into(),
             search_web: false,
         };
+        app.rejoin_agents(&cc.egui_ctx);
         app.refresh_all(&cc.egui_ctx);
         app
     }
@@ -369,13 +380,38 @@ impl App {
         let model = if agent && self.msg_model == "(вбудована)" { "auto" } else { &self.msg_model };
         let (c, key, m) = (self.client.clone(), self.chat_key(&id), model.to_owned());
         if agent {
-            api::spawn_reply(&self.tx, ctx, c, id, idx, "/api/agent", serde_json::json!({
+            let body = serde_json::json!({
                 "user_id":key, "message":text, "workspace":ws, "model":m, "max_ctx":max_ctx, "profile":profile, "web_search":web_search
-            }));
+            });
+            self.run_agent(ctx, id, idx, "/api/agent", body);
         } else {
             api::spawn_reply(&self.tx, ctx, c, id, idx, "/api/chat", serde_json::json!({
                 "user_id":key, "message":text, "model":m, "max_ctx":max_ctx, "web_search":web_search
             }));
+        }
+    }
+
+    /// Запускає завдання агента й запам'ятовує його ключ, щоб не загубити після закриття програми.
+    fn run_agent(&mut self, ctx: &egui::Context, chat_id: String, idx: usize, path: &'static str, body: Value) {
+        let request_id = format!("{}-{idx}", new_chat_id());
+        let key = self.chat_key(&chat_id);
+        let Some(chat) = self.chat_by_id(&chat_id) else { return };
+        chat.busy = true;
+        if let Some(Msg::Bot(b)) = chat.log.get_mut(idx) {
+            b.request_id = Some(request_id.clone());
+            b.live_status.clear();
+            b.stopping = false;
+        }
+        api::spawn_agent(&self.tx, ctx, self.client.clone(), key, chat_id, idx, request_id, Some((path, body)));
+    }
+
+    /// Після запуску програми повертається до завдань, які сервер виконував без неї.
+    fn rejoin_agents(&self, ctx: &egui::Context) {
+        for chat in &self.chats {
+            for (idx, message) in chat.log.iter().enumerate() {
+                let Msg::Bot(Bot { request_id: Some(request_id), .. }) = message else { continue };
+                api::spawn_agent(&self.tx, ctx, self.client.clone(), self.chat_key(&chat.id), chat.id.clone(), idx, request_id.clone(), None);
+            }
         }
     }
 
@@ -440,6 +476,8 @@ impl App {
                 if let Some(Msg::Bot(b)) = ch.log.get_mut(idx) {
                     b.pending = false;
                     b.confirm_busy = false;
+                    b.request_id = None;
+                    b.stopping = false;
                     match res {
                         Ok(r) => {
                             b.text = api::agent_answer(&r);
@@ -451,6 +489,7 @@ impl App {
                                 .filter_map(|s| Some((s["n"].as_u64()?, s["full_log"].as_str()?.to_owned())))
                                 .collect();
                             b.turn_id = r["turn_id"].as_str().map(str::to_string);
+                            b.resume = (r["resumable"] == true).then(|| r["run_id"].as_str().unwrap_or_default().to_string());
                             b.confirm = r["pending"].as_object().map(|p| {
                                 (
                                     p.get("run_id").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -462,10 +501,18 @@ impl App {
                             b.text = format!("Помилка: {e}");
                             b.error = true;
                             b.confirm = None;
+                            b.resume = None;
                         }
                     }
                 }
                 self.refresh_user(ctx);
+            }
+            Event::AgentStop { chat, idx, res } => {
+                let Some(ch) = self.chat_by_id(&chat) else { return };
+                if let (Some(Msg::Bot(b)), Err(e)) = (ch.log.get_mut(idx), res) {
+                    b.stopping = false;
+                    b.live_status = format!("Не вдалося зупинити: {e}");
+                }
             }
             Event::Tasks(r) => {
                 if let (Ok(t), false) = (&r, self.reminded) {
@@ -1074,6 +1121,8 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<(usize, String, Feedback)> = Vec::new();
         let mut confirms: Vec<(usize, String, bool)> = Vec::new();
+        let mut resumes: Vec<(usize, String)> = Vec::new();
+        let mut stop = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             let width = ui.available_width();
             let chat = &mut self.chats[self.current];
@@ -1112,6 +1161,15 @@ impl App {
                                     let label = if b.live_status.is_empty() { "Готується відповідь…" } else { &b.live_status };
                                     ui.add(egui::Label::new(label).wrap().selectable(true));
                                 });
+                                if b.request_id.is_some() {
+                                    let label = if b.stopping { "Зупиняється…" } else { "Стоп" };
+                                    if ui.add_enabled(!b.stopping, egui::Button::new(label))
+                                        .on_hover_text("Зупинити завдання. Виконані кроки збережуться").clicked()
+                                    {
+                                        b.stopping = true;
+                                        stop = Some(idx);
+                                    }
+                                }
                             }
                             if b.error {
                                 ui.add(egui::Label::new(RichText::new(b.text.as_str()).color(Color32::from_rgb(230, 90, 80))).wrap().selectable(true));
@@ -1163,6 +1221,13 @@ impl App {
                                         }
                                     });
                                 });
+                            }
+                            if let Some(run_id) = &b.resume {
+                                if ui.add_enabled(!chat.busy, egui::Button::new(RichText::new("Продовжити").strong()))
+                                    .on_hover_text("Продовжити з останнього кроку з новим лімітом часу й кроків").clicked()
+                                {
+                                    resumes.push((idx, run_id.clone()));
+                                }
                             }
                             let Some(turn) = b.turn_id.clone() else { return };
                             ui.horizontal_wrapped(|ui| {
@@ -1222,14 +1287,25 @@ impl App {
             let chat = self.cur();
             if let Some(Msg::Bot(b)) = chat.log.get_mut(idx) {
                 b.confirm_busy = true;
-                b.live_status.clear();
             }
-            chat.busy = true;
             let id = chat.id.clone();
+            let body = serde_json::json!({"user_id":self.chat_key(&id), "run_id":run_id, "approve":approve});
+            self.run_agent(&ctx, id, idx, "/api/agent/confirm", body);
+        }
+        for (idx, run_id) in resumes {
+            let chat = self.cur();
+            if let Some(Msg::Bot(b)) = chat.log.get_mut(idx) {
+                b.confirm_busy = true;
+                b.text.clear();
+            }
+            let id = chat.id.clone();
+            let body = serde_json::json!({"user_id":self.chat_key(&id), "run_id":run_id});
+            self.run_agent(&ctx, id, idx, "/api/agent/resume", body);
+        }
+        if let Some(idx) = stop {
+            let id = self.cur().id.clone();
             let (c, key) = (self.client.clone(), self.chat_key(&id));
-            api::spawn_reply(&self.tx, &ctx, c, id, idx, "/api/agent/confirm", serde_json::json!({
-                "user_id":key, "run_id":run_id, "approve":approve
-            }));
+            api::spawn(&self.tx, &ctx, move || Event::AgentStop { chat: id, idx, res: c.stop_agent(&key) });
         }
     }
 

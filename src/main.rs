@@ -16,6 +16,9 @@
 //!   POST   /api/adapters/train     {"user_id"} — донавчити адаптер зараз (збірка з --features train)
 //!   POST   /api/agent              {"user_id", "message"} → кроки агента й відповідь (потрібна --hf-model)
 //!   POST   /api/agent/confirm      {"user_id", "run_id", "approve": true|false} — рішення щодо небезпечної дії
+//!   POST   /api/agent/resume       {"user_id", "run_id"} — продовжити зупинене завдання
+//!   POST   /api/agent/stop         {"user_id"} — зупинити завдання чату
+//!   GET    /api/agent/job?user_id= завдання чату: активне, завершене або збережене на диску
 //!   POST   /api/agent/tool         {"user_id", "tool", "args": {...}} — викликати інструмент напряму
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
 //!   GET    /api/models             моделі з теки models_dir (kerno.toml), активна модель, ролі chat/code
@@ -31,6 +34,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 
 mod github;
+mod jobs;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -273,6 +277,8 @@ struct AppState {
     lora: Arc<Mutex<Option<LoraSettings>>>,
     models: Arc<ModelsState>,
     workspaces: Arc<WorkspacePolicy>,
+    /// Фонові завдання агента.
+    jobs: Arc<jobs::Jobs>,
 }
 
 /// Хто й де може вибирати workspace для агента з чату.
@@ -359,6 +365,9 @@ struct ChatReq {
     web_search: bool,
     #[serde(default)]
     profile: kerno::agent::AgentProfile,
+    /// Ключ завдання агента, за яким клієнт знайде його після обриву зв'язку.
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -378,14 +387,16 @@ async fn blocking<T: Send + 'static>(
     Ok(tokio::task::spawn_blocking(move || f(&mut guard)).await??)
 }
 
-const STREAM_TYPE: &str = "application/x-ndjson";
+fn wants_stream(headers: &HeaderMap) -> bool {
+    headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()) == Some(jobs::STREAM_TYPE)
+}
 
 async fn reply_with_progress<T: Send + serde::Serialize + 'static>(
     headers: &HeaderMap,
     engine: Shared,
     f: impl FnOnce(&mut Engine) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<Response, AppError> {
-    if headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()) != Some(STREAM_TYPE) {
+    if !wants_stream(headers) {
         return Ok(Json(blocking(engine, f).await?).into_response());
     }
     let (tx, rx) = tokio::sync::mpsc::channel(32);
@@ -420,12 +431,7 @@ async fn reply_with_progress<T: Send + serde::Serialize + 'static>(
         };
         Some((Ok::<_, std::convert::Infallible>(line), (rx, heartbeat)))
     });
-    let headers = [
-        (axum::http::header::CONTENT_TYPE, STREAM_TYPE),
-        (axum::http::header::CACHE_CONTROL, "no-cache, no-transform"),
-        (axum::http::HeaderName::from_static("x-accel-buffering"), "no"),
-    ];
-    Ok((headers, axum::body::Body::from_stream(stream)).into_response())
+    Ok(jobs::stream_response(axum::body::Body::from_stream(stream)))
 }
 
 async fn chat(
@@ -445,6 +451,7 @@ async fn end_session(
     Json(req): Json<UserReq>,
 ) -> Result<impl IntoResponse, AppError> {
     let user = req.user_id.clone();
+    st.jobs.discard(&user).await;
     let rep = blocking(st.engine.clone(), move |e| e.end_session(&req.user_id)).await?;
     let current = st.lora.lock().ok().and_then(|l| l.clone());
     let lora = match &current {
@@ -618,15 +625,16 @@ async fn get_memory(
 }
 
 async fn clear_memory(
-    State(AppState { engine: e, .. }): State<AppState>,
+    State(AppState { engine: e, jobs, .. }): State<AppState>,
     Query(q): Query<UserReq>,
 ) -> Result<impl IntoResponse, AppError> {
+    jobs.discard_user(&q.user_id).await;
     blocking(e, move |e| e.clear_memory(&q.user_id)).await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn agent(
-    State(AppState { engine: e, workspaces, github_issues, .. }): State<AppState>,
+    State(AppState { engine: e, workspaces, github_issues, jobs, .. }): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<ChatReq>,
 ) -> Result<Response, AppError> {
@@ -656,12 +664,13 @@ async fn agent(
     } else {
         None
     };
-    reply_with_progress(&headers, e, move |e| {
-            if let Some(ws) = ws {
-                e.set_workspace(&req.user_id, ws);
-            }
-            e.agent_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), req.profile, req.web_search)
-    }).await
+    let job = jobs.start(e, &req.user_id.clone(), msg.clone(), req.request_id.clone(), move |e| {
+        if let Some(ws) = ws {
+            e.set_workspace(&req.user_id, ws);
+        }
+        e.agent_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), req.profile, req.web_search)
+    })?;
+    Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?)
 }
 
 #[derive(Deserialize)]
@@ -695,14 +704,73 @@ struct ConfirmReq {
     user_id: String,
     run_id: String,
     approve: bool,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResumeReq {
+    #[serde(default)]
+    user_id: String,
+    run_id: String,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+/// Після перезапуску сервера повертає чату workspace, з яким почалося незавершене завдання.
+fn restore_workspace(engine: &mut Engine, policy: &WorkspacePolicy, user: &str) -> anyhow::Result<()> {
+    if let Some(root) = engine.unfinished_workspace(user) {
+        let code = policy.resolve(root.to_str())?;
+        engine.set_workspace(user, code);
+    }
+    Ok(())
 }
 
 async fn agent_confirm(
-    State(AppState { engine: e, .. }): State<AppState>,
+    State(AppState { engine: e, workspaces, jobs, .. }): State<AppState>,
     headers: HeaderMap,
     Json(r): Json<ConfirmReq>,
 ) -> Result<Response, AppError> {
-    reply_with_progress(&headers, e, move |e| e.agent_confirm(&r.user_id, &r.run_id, r.approve)).await
+    let task = jobs.get(&r.user_id).map(|job| job.task.clone()).unwrap_or_default();
+    let job = jobs.start(e, &r.user_id.clone(), task, r.request_id, move |e| {
+        restore_workspace(e, &workspaces, &r.user_id)?;
+        e.agent_confirm(&r.user_id, &r.run_id, r.approve)
+    })?;
+    Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?)
+}
+
+async fn agent_resume(
+    State(AppState { engine: e, workspaces, jobs, .. }): State<AppState>,
+    headers: HeaderMap,
+    Json(r): Json<ResumeReq>,
+) -> Result<Response, AppError> {
+    let task = jobs.get(&r.user_id).map(|job| job.task.clone()).unwrap_or_default();
+    let job = jobs.start(e, &r.user_id.clone(), task, r.request_id, move |e| {
+        restore_workspace(e, &workspaces, &r.user_id)?;
+        e.agent_resume(&r.user_id, &r.run_id)
+    })?;
+    Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?)
+}
+
+async fn agent_stop(State(st): State<AppState>, Json(r): Json<UserReq>) -> impl IntoResponse {
+    Json(serde_json::json!({ "stopped": st.jobs.stop(&r.user_id) }))
+}
+
+/// Завдання агента в цьому чаті: активне, щойно завершене або збережене до перезапуску.
+async fn agent_job(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UserReq>,
+) -> Result<Response, AppError> {
+    if let Some(job) = st.jobs.get(&q.user_id) {
+        return Ok(if wants_stream(&headers) { job.follow() } else { Json(job.snapshot()).into_response() });
+    }
+    let dir = st.models.base.agent.dir.clone();
+    let saved = tokio::task::spawn_blocking(move || Engine::unfinished_in(&dir, &q.user_id)).await?;
+    Ok(Json(match saved {
+        Some((task, reply)) => serde_json::json!({ "state": "saved", "task": task, "result": reply }),
+        None => serde_json::json!({ "state": "none" }),
+    }).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1086,6 +1154,7 @@ async fn main() -> anyhow::Result<()> {
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     anyhow::ensure!(!args.github_issues || addr.ip().is_loopback(), "--github-issues потребує локальної адреси --host");
+    let jobs = Arc::new(jobs::Jobs::default());
     let app = Router::new()
         .route(
             "/",
@@ -1102,6 +1171,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/adapters/train", post(train_now))
         .route("/api/agent", post(agent))
         .route("/api/agent/confirm", post(agent_confirm))
+        .route("/api/agent/resume", post(agent_resume))
+        .route("/api/agent/stop", post(agent_stop))
+        .route("/api/agent/job", get(agent_job))
         .route("/api/agent/tool", post(agent_tool))
         .route("/api/tasks", get(tasks))
         .route("/api/models", get(list_models))
@@ -1110,6 +1182,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(AppState {
+            jobs: jobs.clone(),
             github_issues: args.github_issues,
             hf_lora: HfLoraSettings {
                 sessions_dir: args.sessions_dir.clone(),
@@ -1144,7 +1217,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("сервер слухає http://{addr}  (чат: відкрийте цю адресу в браузері)");
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            jobs.stop_all();
+        })
         .await?;
     if let Some(h) = searxng.as_mut() {
         tracing::info!("зупиняю SearXNG…");

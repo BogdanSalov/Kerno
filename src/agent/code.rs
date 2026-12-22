@@ -85,14 +85,14 @@ pub(super) struct FileEdit {
     new: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PreparedEdit {
     path: PathBuf,
     original: Option<String>,
     updated: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PreparedBatch {
     root: PathBuf,
     edits: Vec<PreparedEdit>,
@@ -650,7 +650,9 @@ impl CodeConfig {
     ) -> Result<(CommandResult, String)> {
         crate::progress::check()?;
         let started = Instant::now();
-        let mut child = Command::new(&args[0])
+        let mut command = Command::new(&args[0]);
+        own_process_group(&mut command);
+        let mut child = command
             .args(&args[1..])
             .current_dir(&self.root)
             .stdin(Stdio::null())
@@ -673,8 +675,7 @@ impl CodeConfig {
                 break Some(s);
             }
             if started.elapsed() > self.timeout || crate::progress::check().is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(&mut child);
                 break None;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -717,6 +718,28 @@ impl CodeConfig {
         }, stdout))
     }
 
+}
+
+/// Команда стає лідером своєї групи процесів, щоб її можна було зупинити разом із нащадками.
+fn own_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// Зупиняє команду й процеси, які вона запустила (cargo → rustc і самі тести).
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    // Нащадок ще не зібраний через wait, тож його pid і група не можуть належати чужому процесу.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[derive(Debug)]
@@ -945,5 +968,17 @@ mod tests {
         assert!(summary.contains("src/lib.rs:4:2"));
         assert!(summary.contains("test result: FAILED"));
         assert!(!summary.contains("noise"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_stops_descendants_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Makefile"), "test:\n\t@(sleep 2; touch survived) & sleep 20\n").unwrap();
+        let code = CodeConfig::new(dir.path(), &[], Duration::from_millis(500)).unwrap();
+        let out = code.run("make test", 500).unwrap();
+        assert!(out.contains("тайм-аут") && !out.contains("потік залишився"), "{out}");
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!dir.path().join("survived").exists());
     }
 }

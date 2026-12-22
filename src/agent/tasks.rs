@@ -64,9 +64,7 @@ const MAX_TASKS: usize = 500;
 
 impl TaskStore {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+        crate::storage::load_json(path)
             .unwrap_or(TaskStore {
                 next_id: 1,
                 tasks: vec![],
@@ -74,13 +72,7 @@ impl TaskStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut file, self)?;
-        file.persist(path)?;
-        Ok(())
+        crate::storage::save_json(path, self)
     }
 
     pub fn add(&mut self, title: &str, due: Option<&str>, now: DateTime<Local>) -> Result<Task> {

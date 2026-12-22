@@ -1770,7 +1770,7 @@ impl HfModel {
         ids: &[u32],
         lora: Option<&HfLora>,
     ) -> (Vec<f32>, usize) {
-        self.prefill_checked(st, ids, lora, || Ok(())).expect("infallible prefill")
+        self.prefill_checked(st, ids, lora, |_, _| Ok(())).expect("infallible prefill")
     }
 
     pub(crate) fn prefill_checked(
@@ -1778,9 +1778,9 @@ impl HfModel {
         st: &mut HfState,
         ids: &[u32],
         lora: Option<&HfLora>,
-        check: impl Fn() -> Result<()>,
+        // Скільки токенів контексту вже прочитано і скільки їх усього.
+        check: impl Fn(usize, usize) -> Result<()>,
     ) -> Result<(Vec<f32>, usize)> {
-        check()?;
         assert!(!ids.is_empty());
         let mut lcp = common_prefix(&st.tokens, ids).min(ids.len() - 1);
         let fresh = lcp == 0;
@@ -1796,13 +1796,13 @@ impl HfModel {
         st.truncate(lcp);
         let tail = &ids[lcp..];
         let final_start = ((tail.len() - 1) / 32) * 32;
-        for chunk in tail[..final_start].chunks(32) {
-            check()?;
+        for (i, chunk) in tail[..final_start].chunks(32).enumerate() {
+            check(lcp + i * 32, ids.len())?;
             self.forward_chunk(st, chunk, lora, 0);
         }
-        check()?;
+        check(lcp + final_start, ids.len())?;
         let logits = self.forward_chunk(st, &tail[final_start..], lora, 1).pop().unwrap();
-        check()?;
+        check(ids.len(), ids.len())?;
         if lora.is_none() && fresh {
             self.prefix_cache.learn(st, ids);
         }

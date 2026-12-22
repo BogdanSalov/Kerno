@@ -69,13 +69,13 @@ pub(crate) fn expired() -> bool {
     remaining().is_some_and(|duration| duration.is_zero())
 }
 
-pub(crate) fn cancelled() -> bool {
+pub fn cancelled() -> bool {
     PROGRESS.with_borrow(|slot| slot.as_ref().is_some_and(|p| (p.cancelled)()))
 }
 
 pub(crate) fn check() -> anyhow::Result<()> {
     anyhow::ensure!(!expired(), "Вичерпано ліміт часу на завдання");
-    anyhow::ensure!(!cancelled(), "Клієнт закрив з’єднання");
+    anyhow::ensure!(!cancelled(), "Запит скасовано");
     Ok(())
 }
 
@@ -88,7 +88,7 @@ pub(crate) fn decoder(make: impl FnOnce() -> Decoder) {
     });
 }
 
-pub(crate) fn emit(event: impl FnOnce() -> Value) {
+pub fn emit(event: impl FnOnce() -> Value) {
     PROGRESS.with_borrow_mut(|slot| {
         if let Some(p) = slot {
             (p.sink)(event());
@@ -115,7 +115,13 @@ pub(crate) fn tokens(ids: &[u32]) {
     tick(|p| Some(json!({"kind":"text", "text":p.decoder.as_ref()?(ids)})));
 }
 
-pub(crate) fn thought(raw: &[u8]) {
+/// Стан тривалої дії (читання контексту, генерація виклику); частоту обмежує `tick`.
+pub(crate) fn stage(text: impl FnOnce() -> String) {
+    tick(|_| Some(json!({"kind":"stage", "text":text()})));
+}
+
+/// Показує думку, доки модель її пише; далі — скільки токенів виклику вже готово.
+pub(crate) fn thought(raw: &[u8], tokens: usize) {
     tick(|_| {
         let raw = raw.strip_prefix(crate::agent::STEP_PREFIX.as_bytes())?;
         let mut escaped = false;
@@ -124,6 +130,9 @@ pub(crate) fn thought(raw: &[u8]) {
             escaped = b == b'\\' && !escaped;
             close
         }).unwrap_or(raw.len());
+        if end < raw.len() {
+            return Some(json!({"kind":"stage", "text":format!("Агент готує дію або відповідь · {tokens} токенів")}));
+        }
         // An unfinished JSON escape or UTF-8 character may span several tokens.
         for len in ((end.saturating_sub(12))..=end).rev() {
             let mut quoted = Vec::with_capacity(len + 2);

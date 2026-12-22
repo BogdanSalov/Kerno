@@ -13,6 +13,8 @@ pub enum Event {
     Chat { chat: String, idx: usize, res: Result<Value, String> },
     /// Відповідь агента (нове завдання або продовження після підтвердження).
     Agent { chat: String, idx: usize, res: Result<Value, String> },
+    /// «Стоп» надіслано (помилка — лише якщо сервер недоступний).
+    AgentStop { chat: String, idx: usize, res: Result<Value, String> },
     Tasks(Result<Value, String>),
     /// Дія із задачами з бічної панелі (додати, виконати).
     TaskAction(Result<Value, String>),
@@ -37,6 +39,21 @@ pub enum Event {
 pub enum Feedback {
     Rating(i8),
     Correction(String),
+}
+
+enum StreamError {
+    /// Зв'язок обірвався; завдання агента на сервері від цього не зупиняється.
+    Lost(String),
+    /// Сервер відповів помилкою.
+    Server(String),
+}
+
+impl StreamError {
+    fn text(self) -> String {
+        match self {
+            Self::Lost(text) | Self::Server(text) => text,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -93,48 +110,121 @@ impl Client {
         if resp.status().is_success() { Ok(text.trim().to_string()) } else { Err(format!("{}: {}", resp.status(), text.trim())) }
     }
 
-    fn stream_reply(&self, path: &str, body: &Value, mut update: impl FnMut(Value)) -> Result<Value, String> {
-        let response = self.agent.post(&self.url(path))
-            .header("Accept", "application/x-ndjson")
-            .config()
-            // Progress streams can outlast ordinary requests. A live server sends heartbeats.
-            .timeout_global(None)
-            .timeout_resolve(Some(self.timeout))
-            .timeout_connect(Some(self.timeout))
-            .timeout_send_request(Some(self.timeout))
-            .timeout_send_body(Some(self.timeout))
-            .timeout_recv_response(Some(self.timeout))
-            .timeout_per_read(Some(self.timeout))
-            .build()
-            .send_json(body);
-        let mut response = response.map_err(|e| match e {
+    fn stream_reply(&self, path: &str, body: &Value, update: impl FnMut(Value)) -> Result<Value, String> {
+        self.stream(path, Some(body), update).map_err(StreamError::text)
+    }
+
+    /// Потік подій; без `body` — GET, щоб приєднатися до завдання, яке вже виконується.
+    fn stream(&self, path: &str, body: Option<&Value>, mut update: impl FnMut(Value)) -> Result<Value, StreamError> {
+        // Progress streams can outlast ordinary requests. A live server sends heartbeats.
+        macro_rules! patient {
+            ($request:expr) => {
+                $request.header("Accept", "application/x-ndjson")
+                    .config()
+                    .timeout_global(None)
+                    .timeout_resolve(Some(self.timeout))
+                    .timeout_connect(Some(self.timeout))
+                    .timeout_send_request(Some(self.timeout))
+                    .timeout_send_body(Some(self.timeout))
+                    .timeout_recv_response(Some(self.timeout))
+                    .timeout_per_read(Some(self.timeout))
+                    .build()
+            };
+        }
+        let url = self.url(path);
+        let response = match body {
+            Some(body) => patient!(self.agent.post(&url)).send_json(body),
+            None => patient!(self.agent.get(&url)).call(),
+        };
+        let mut response = response.map_err(|e| StreamError::Lost(match e {
             ureq::Error::Timeout(_) => format!("Сервер не почав відповідати за {} с.", self.timeout.as_secs()),
             _ => format!("немає з’єднання з сервером: {e}"),
-        })?;
+        }))?;
         if !response.status().is_success()
             || response.headers().get("content-type").and_then(|v| v.to_str().ok()) != Some("application/x-ndjson")
         {
-            return Self::handle(Ok(response));
+            return Self::handle(Ok(response)).map_err(StreamError::Server);
         }
         for line in BufReader::new(response.body_mut().as_reader()).lines() {
             let line = line.map_err(|e| {
                 let timed_out = e.kind() == std::io::ErrorKind::TimedOut
                     || matches!(e.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()), Some(ureq::Error::Timeout(_)));
-                if timed_out {
+                StreamError::Lost(if timed_out {
                     format!("Сервер не надсилав оновлень протягом {} с.", self.timeout.as_secs())
                 } else {
                     e.to_string()
-                }
+                })
             })?;
-            let event: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            let event: Value = serde_json::from_str(&line).map_err(|e| StreamError::Lost(e.to_string()))?;
             match event["kind"].as_str() {
                 Some("heartbeat") => {}
                 Some("result") => return Ok(event["result"].clone()),
-                Some("error") => return Err(event["text"].as_str().unwrap_or("Помилка сервера").to_string()),
+                Some("error") => return Err(StreamError::Server(event["text"].as_str().unwrap_or("Помилка сервера").to_string())),
                 _ => update(event),
             }
         }
-        Err("З’єднання завершилося до отримання відповіді.".into())
+        Err(StreamError::Lost("З’єднання завершилося до отримання відповіді.".into()))
+    }
+
+    /// Запускає завдання агента (`start`) або приєднується до нього після перезапуску програми.
+    /// Обрив зв'язку не є помилкою: завдання триває на сервері, тож клієнт підключається знову.
+    fn run_agent(
+        &self,
+        user: &str,
+        request_id: &str,
+        start: Option<(&str, &Value)>,
+        mut update: impl FnMut(Value),
+    ) -> Result<Value, String> {
+        let mut started = start.is_none();
+        let mut lost = None;
+        if let Some((path, body)) = start {
+            let mut body = body.clone();
+            body["request_id"] = request_id.into();
+            match self.stream(path, Some(&body), |event| {
+                started |= event["kind"] == "job";
+                update(event);
+            }) {
+                Err(StreamError::Lost(error)) => lost = Some(error),
+                other => return other.map_err(StreamError::text),
+            }
+        }
+        let path = format!("/api/agent/job?user_id={}", encode(user));
+        let mut delay = 1;
+        loop {
+            if lost.is_some() {
+                update(json!({"kind":"stage", "text":"Зв’язок втрачено, завдання триває на сервері. Підключаюся знову…"}));
+                std::thread::sleep(Duration::from_secs(delay));
+                delay = (delay * 2).min(15);
+            }
+            // Без з'єднання чекаємо далі; відповідь сервера з іншим завданням означає кінець.
+            let job = match self.agent.get(&self.url(&path)).call() {
+                Err(error) => {
+                    lost = Some(format!("немає з’єднання з сервером: {error}"));
+                    continue;
+                }
+                response => Self::handle(response)?,
+            };
+            if job["state"] == "saved" && started {
+                return Ok(job["result"].clone());
+            }
+            if job["request_id"].as_str() != Some(request_id) {
+                return Err(lost.unwrap_or_else(|| "завдання більше немає на сервері".into()));
+            }
+            match job["state"].as_str() {
+                Some("done") => return Ok(job["result"].clone()),
+                Some("error") => return Err(job["error"].as_str().unwrap_or("Помилка сервера").to_string()),
+                _ => {}
+            }
+            delay = 1;
+            match self.stream(&path, None, &mut update) {
+                Err(StreamError::Lost(error)) => lost = Some(error),
+                other => return other.map_err(StreamError::text),
+            }
+        }
+    }
+
+    pub fn stop_agent(&self, user: &str) -> Result<Value, String> {
+        self.post("/api/agent/stop", &json!({ "user_id": user }))
     }
 
     pub fn set_workspace(&self, user: &str, path: &str) -> Result<Value, String> {
@@ -208,11 +298,31 @@ pub fn spawn_reply(
             let _ = updates.send(Event::Progress { chat: chat.clone(), idx, event });
             repaint.request_repaint();
         });
-        if path == "/api/chat" {
-            Event::Chat { chat, idx, res }
-        } else {
-            Event::Agent { chat, idx, res }
-        }
+        Event::Chat { chat, idx, res }
+    });
+}
+
+/// Завдання агента у фоновому потоці: нове (`start` — шлях і тіло запиту) або те, що вже виконується.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_agent(
+    tx: &Sender<Event>,
+    ctx: &egui::Context,
+    client: Client,
+    user: String,
+    chat: String,
+    idx: usize,
+    request_id: String,
+    start: Option<(&'static str, Value)>,
+) {
+    let updates = tx.clone();
+    let repaint = ctx.clone();
+    spawn(tx, ctx, move || {
+        let start = start.as_ref().map(|(path, body)| (*path, body));
+        let res = client.run_agent(&user, &request_id, start, |event| {
+            let _ = updates.send(Event::Progress { chat: chat.clone(), idx, event });
+            repaint.request_repaint();
+        });
+        Event::Agent { chat, idx, res }
     });
 }
 
@@ -387,6 +497,7 @@ pub fn agent_answer(r: &Value) -> String {
         Some("StepLimit") => " [ліміт кроків]",
         Some("TimeLimit") => " [ліміт часу]",
         Some("Error") => " [помилка]",
+        Some("Stopped") => " [зупинено]",
         _ => "",
     };
     let a = if a.is_empty() { "(порожня відповідь)".to_string() } else { a };
@@ -454,6 +565,55 @@ mod tests {
             panic!("heartbeats should not update the UI");
         }).unwrap();
         assert_eq!(reply["reply"], "done");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn agent_task_is_followed_after_a_lost_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut key = String::new();
+            for turn in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let (mut first, mut length) = (String::new(), 0);
+                request.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    request.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                request.read_exact(&mut body).unwrap();
+                let (kind, body) = match turn {
+                    0 => {
+                        assert!(first.starts_with("POST /api/agent "), "{first}");
+                        let sent: Value = serde_json::from_slice(&body).unwrap();
+                        key = sent["request_id"].as_str().unwrap().to_owned();
+                        ("application/x-ndjson", format!("{}\n", json!({"kind":"job", "request_id":key})))
+                    }
+                    1 => {
+                        assert!(first.starts_with("GET /api/agent/job?user_id=u~c "), "{first}");
+                        ("application/json", json!({"state":"active", "request_id":key}).to_string())
+                    }
+                    _ => ("application/x-ndjson", "{\"kind\":\"result\",\"result\":{\"answer\":\"done\"}}\n".to_owned()),
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let client = Client::new(&format!("http://{address}"), 5);
+        let mut lost = false;
+        let reply = client.run_agent("u~c", "key-1", Some(("/api/agent", &json!({"message": "test"}))), |event| {
+            lost |= event["kind"] == "stage";
+        }).unwrap();
+        assert_eq!(reply["answer"], "done");
+        assert!(lost);
         server.join().unwrap();
     }
 }
