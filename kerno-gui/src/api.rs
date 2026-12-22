@@ -2,7 +2,9 @@
 //! результат повертається в UI через канал.
 
 use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -110,12 +112,20 @@ impl Client {
         if resp.status().is_success() { Ok(text.trim().to_string()) } else { Err(format!("{}: {}", resp.status(), text.trim())) }
     }
 
-    fn stream_reply(&self, path: &str, body: &Value, update: impl FnMut(Value)) -> Result<Value, String> {
-        self.stream(path, Some(body), update).map_err(StreamError::text)
+    fn stream_reply(&self, path: &str, body: &Value, cancel: &AtomicBool, update: impl FnMut(Value)) -> Result<Value, String> {
+        self.stream(path, Some(body), Some(cancel), update).map_err(StreamError::text)
     }
 
     /// Потік подій; без `body` — GET, щоб приєднатися до завдання, яке вже виконується.
-    fn stream(&self, path: &str, body: Option<&Value>, mut update: impl FnMut(Value)) -> Result<Value, StreamError> {
+    /// Після `cancel` потік закривається на найближчій події (сервер шле їх щонайменше раз на секунду),
+    /// і сервер припиняє генерацію звичайної відповіді.
+    fn stream(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        cancel: Option<&AtomicBool>,
+        mut update: impl FnMut(Value),
+    ) -> Result<Value, StreamError> {
         // Progress streams can outlast ordinary requests. A live server sends heartbeats.
         macro_rules! patient {
             ($request:expr) => {
@@ -155,6 +165,9 @@ impl Client {
                     e.to_string()
                 })
             })?;
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(StreamError::Server("Зупинено".into()));
+            }
             let event: Value = serde_json::from_str(&line).map_err(|e| StreamError::Lost(e.to_string()))?;
             match event["kind"].as_str() {
                 Some("heartbeat") => {}
@@ -180,7 +193,7 @@ impl Client {
         if let Some((path, body)) = start {
             let mut body = body.clone();
             body["request_id"] = request_id.into();
-            match self.stream(path, Some(&body), |event| {
+            match self.stream(path, Some(&body), None, |event| {
                 started |= event["kind"] == "job";
                 update(event);
             }) {
@@ -216,7 +229,7 @@ impl Client {
                 _ => {}
             }
             delay = 1;
-            match self.stream(&path, None, &mut update) {
+            match self.stream(&path, None, None, &mut update) {
                 Err(StreamError::Lost(error)) => lost = Some(error),
                 other => return other.map_err(StreamError::text),
             }
@@ -288,13 +301,13 @@ pub fn spawn_reply(
     client: Client,
     chat: String,
     idx: usize,
-    path: &'static str,
+    cancel: Arc<AtomicBool>,
     body: Value,
 ) {
     let updates = tx.clone();
     let repaint = ctx.clone();
     spawn(tx, ctx, move || {
-        let res = client.stream_reply(path, &body, |event| {
+        let res = client.stream_reply("/api/chat", &body, &cancel, |event| {
             let _ = updates.send(Event::Progress { chat: chat.clone(), idx, event });
             repaint.request_repaint();
         });
@@ -561,7 +574,7 @@ mod tests {
             stream.write_all(result.as_bytes()).unwrap();
         });
         let client = Client::new(&format!("http://{address}"), 1);
-        let reply = client.stream_reply("/api/agent", &json!({"message": "test"}), |_| {
+        let reply = client.stream_reply("/api/chat", &json!({"message": "test"}), &AtomicBool::new(false), |_| {
             panic!("heartbeats should not update the UI");
         }).unwrap();
         assert_eq!(reply["reply"], "done");
