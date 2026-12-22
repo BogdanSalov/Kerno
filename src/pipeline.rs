@@ -1199,6 +1199,7 @@ impl Engine {
             adapter: None,
             reply,
             warnings: vec![],
+            notes: vec![],
             route: route(message),
             reasoning_mode: false,
             recalled: vec![],
