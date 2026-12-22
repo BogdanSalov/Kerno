@@ -29,8 +29,10 @@
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
 //!   GET    /api/models             моделі з теки models_dir (kerno.toml), активна модель, ролі chat/code
 //!   POST   /api/models/select      {"name": "..."} — завантажити іншу модель на льоту
+//!   GET    /api/projects           проєкти на сервері: [{"name", "workspace"}]
+//!   POST   /api/projects           {"name": "Мій сайт"} — створити проєкт; теку для нього вибирає сервер
 //!   GET    /api/workspace?user_id= проєкт коду чату (user_id = "user~chat" — окремий чат)
-//!   POST   /api/workspace          {"user_id", "path": "/abs/dir" | null} — задати проєкт коду для чату
+//!   POST   /api/workspace          {"user_id", "path": "назва проєкту" | "/abs/dir" | null} — задати проєкт для чату
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -321,7 +323,7 @@ struct AppState {
 
 /// Хто й де може вибирати workspace для агента з чату.
 struct WorkspacePolicy {
-    roots: Vec<PathBuf>,
+    projects: kerno::projects::Projects,
     allow_cmd: Vec<String>,
     cmd_timeout: std::time::Duration,
     cmd_max_time: std::time::Duration,
@@ -329,12 +331,12 @@ struct WorkspacePolicy {
 
 impl WorkspacePolicy {
     /// None або "" — прибрати workspace чату (лишається глобальний --agent-workspace).
-    /// `trusted` — теку вибрано на комп'ютері із сервером: без workspace_roots дозволено будь-яку.
+    /// `trusted` — вибрано на комп'ютері із сервером: без workspace_roots дозволено й довільний шлях.
     fn resolve(&self, path: Option<&str>, trusted: bool) -> anyhow::Result<Option<kerno::agent::code::CodeConfig>> {
         match path.map(str::trim).filter(|p| !p.is_empty()) {
             None => Ok(None),
             Some(p) => {
-                let dir = kerno::models::check_workspace(p, &self.roots, trusted)?;
+                let dir = self.projects.resolve(p, trusted)?;
                 let mut code = kerno::agent::code::CodeConfig::new(&dir, &self.allow_cmd, self.cmd_timeout)?;
                 code.max_time = self.cmd_max_time;
                 Ok(Some(code))
@@ -838,7 +840,7 @@ async fn get_workspace(State(st): State<AppState>, Query(q): Query<UserReq>) -> 
     let ws = blocking(st.engine, move |e| Ok(e.workspace(&q.user_id))).await?;
     Ok(Json(serde_json::json!({
         "workspace": ws.map(|p| p.display().to_string()),
-        "roots": st.workspaces.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
+        "roots": st.workspaces.projects.extra.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
     })))
 }
 
@@ -854,6 +856,21 @@ async fn set_workspace(
     })
     .await?;
     Ok(Json(serde_json::json!({ "workspace": ws.map(|p| p.display().to_string()) })))
+}
+
+/// Проєкти для вибору в чаті. Де вони лежать, користувачеві знати не треба.
+async fn list_projects(State(st): State<AppState>) -> Result<impl IntoResponse, AppError> {
+    let list = tokio::task::spawn_blocking(move || st.workspaces.projects.list()).await?;
+    Ok(Json(serde_json::json!({ "projects": list })))
+}
+
+#[derive(Deserialize)]
+struct ProjectReq {
+    name: String,
+}
+
+async fn create_project(State(st): State<AppState>, Json(r): Json<ProjectReq>) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(tokio::task::spawn_blocking(move || st.workspaces.projects.create(&r.name)).await??))
 }
 
 #[derive(Deserialize)]
@@ -1129,6 +1146,8 @@ async fn main() -> anyhow::Result<()> {
     } else {
         kerno::models::Settings::default()
     };
+    let workspace_root = std::path::absolute(settings.workspace_root.as_deref().unwrap_or(std::path::Path::new(kerno::projects::DEFAULT_ROOT)))?;
+    tracing::info!("проєкти: {}", workspace_root.display());
     let host = args.host.as_deref().unwrap_or(if args.lan || settings.server.lan { "0.0.0.0" } else { "127.0.0.1" });
     let addr: SocketAddr = format!("{host}:{}", args.port).parse()?;
     anyhow::ensure!(!args.lan || !addr.ip().is_loopback(), "--lan несумісний з локальною адресою --host {host}");
@@ -1404,6 +1423,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tasks", get(tasks))
         .route("/api/models", get(list_models))
         .route("/api/models/select", post(select_model))
+        .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/workspace", get(get_workspace).post(set_workspace))
         .with_state(AppState {
             jobs: jobs.clone(),
@@ -1432,7 +1452,7 @@ async fn main() -> anyhow::Result<()> {
                 loading: std::sync::atomic::AtomicBool::new(false),
             }),
             workspaces: Arc::new(WorkspacePolicy {
-                roots: settings.workspace_roots.clone(),
+                projects: kerno::projects::Projects { root: workspace_root, extra: settings.workspace_roots.clone() },
                 allow_cmd: args.agent_allow_cmd.clone(),
                 cmd_timeout: std::time::Duration::from_secs(args.agent_cmd_timeout.max(1)),
                 cmd_max_time: seconds_or_unlimited(args.agent_cmd_max_time),

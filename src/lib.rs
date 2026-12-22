@@ -13,6 +13,7 @@
 //! - [`agent`]: агент ReAct з інструментами й constrained decoding;
 //! - [`checkpoint`]: завантаження навчених ваг;
 //! - [`models`]: каталог моделей з kerno.toml і перемикання на льоту;
+//! - [`projects`]: проєкти агента за назвою, теки для них створює сервер;
 //! - `train` (feature `train`): BPE, модель на candle, претрейн, дистиляція, SFT.
 
 pub mod adapters;
@@ -32,6 +33,7 @@ pub mod models;
 pub mod moe;
 pub mod pipeline;
 pub mod pool;
+pub mod projects;
 pub mod quant;
 pub mod router;
 pub mod searxng;

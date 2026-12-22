@@ -70,7 +70,7 @@ impl Library<'_> {
         let near: Vec<&String> = files.iter().map(|f| &f.0).filter(|f| !wanted.is_empty() && f.to_lowercase().contains(&wanted)).collect();
         match near[..] {
             [one] => self.path(one).map(|p| (one.clone(), p)).with_context(|| format!("{one} не знайдено")),
-            _ if files.is_empty() => bail!("документів немає: додайте файл кнопкою «Файл» або задайте теку проєкту"),
+            _ if files.is_empty() => bail!("документів немає: додайте файл кнопкою «Файл» або виберіть проєкт"),
             _ => bail!("документа «{name}» немає. Є: {}", names(&files, 20)),
         }
     }
@@ -169,7 +169,7 @@ fn search(library: Library, query: &str, path: Option<&str>) -> Result<String> {
         Some(name) => vec![library.resolve(name)?],
         None => library.list().into_iter().take(MAX_SEARCHED).filter_map(|(n, _)| Some((n.clone(), library.path(&n)?))).collect(),
     };
-    ensure!(!files.is_empty(), "документів немає: додайте файл кнопкою «Файл» або задайте теку проєкту");
+    ensure!(!files.is_empty(), "документів немає: додайте файл кнопкою «Файл» або виберіть проєкт");
     let mut failed = Vec::new();
     let mut docs = Vec::new();
     for (name, file) in &files {

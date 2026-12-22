@@ -30,6 +30,7 @@ object Demo {
 
     private val tasks = ConcurrentHashMap<String, Task>()
     private val asked = ConcurrentHashMap<String, Int>()
+    private val projects = java.util.concurrent.CopyOnWriteArrayList(listOf("Крамниця"))
 
     fun handles(url: URL) = url.host == HOST
 
@@ -141,7 +142,10 @@ object Demo {
             "/api/dispatch" -> listOf("виправ", "зроби", "додай", "тест", "знайди").any { it in body.optString("message").lowercase() }
                 .let { work -> obj("agent" to work, "helper" to if (work) "test_diagnosis" else null) }
             "/api/models" -> obj("models" to JSONArray())
-            "/api/workspace" -> obj("roots" to JSONArray(listOf("/home/demo/shop")))
+            "/api/projects" -> body.text("name")?.trim()?.let { name ->
+                projects += name
+                obj("name" to name, "workspace" to name)
+            } ?: obj("projects" to JSONArray(projects.map { obj("name" to it, "workspace" to it) }))
             "/api/feedback" -> obj("ok" to true)
             "/api/files" -> files(method, param(url, "name"), size)
             "/api/session/end" -> obj("consolidation" to obj("total" to 0))

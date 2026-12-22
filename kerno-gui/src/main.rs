@@ -149,7 +149,7 @@ struct Chat {
     /// Назву задав користувач (тоді вона не береться з першого повідомлення).
     titled: bool,
     log: Vec<Msg>,
-    /// Тека проєкту коду для агента (шлях на машині сервера); порожньо — без неї.
+    /// Проєкт для агента: назва або, для тек поза workspace_root, шлях на сервері. Порожньо — без проєкту.
     workspace: String,
     #[serde(default)]
     max_ctx: Option<usize>,
@@ -167,8 +167,6 @@ struct Chat {
     /// Результат перевірки workspace сервером: Ok(шлях) або Err(помилка).
     #[serde(skip)]
     ws_status: Option<Result<String, String>>,
-    #[serde(skip)]
-    ws_edit: Option<String>,
 }
 
 impl Default for Chat {
@@ -187,9 +185,23 @@ impl Default for Chat {
             input: String::new(),
             busy: false,
             ws_status: None,
-            ws_edit: None,
         }
     }
+}
+
+/// Незавершене введення в меню проєктів.
+#[derive(Default)]
+struct ProjectMenu {
+    name: String,
+    path: String,
+    error: Option<String>,
+    creating: bool,
+}
+
+/// Назва проєкту з його `workspace`: остання частина шляху.
+fn project_name(workspace: &str) -> &str {
+    let trimmed = workspace.trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
 }
 
 /// Стан чату для списку.
@@ -314,6 +326,10 @@ struct App {
     info: Option<Value>,
     /// Відповідь /api/models (None — сервер старий або недоступний).
     models: Option<Value>,
+    /// Проєкти з /api/projects: (назва, значення workspace).
+    projects: Vec<(String, String)>,
+    /// Поля й помилка меню проєктів, доки воно відкрите.
+    project_menu: Option<ProjectMenu>,
     /// Модель, яка зараз завантажується.
     model_loading: Option<String>,
     tasks: Option<Value>,
@@ -395,6 +411,8 @@ impl App {
             adapters: None,
             info: None,
             models: None,
+            projects: Vec::new(),
+            project_menu: None,
             model_loading: None,
             tasks: None,
             files: Default::default(),
@@ -483,7 +501,18 @@ impl App {
         api::spawn(&self.tx, ctx, move || Event::Info(c.info()));
         let c = self.client.clone();
         api::spawn(&self.tx, ctx, move || Event::Models(c.models()));
+        self.refresh_projects(ctx);
         self.refresh_user(ctx);
+    }
+
+    fn refresh_projects(&self, ctx: &egui::Context) {
+        let c = self.client.clone();
+        api::spawn(&self.tx, ctx, move || Event::Projects(c.projects()));
+    }
+
+    fn create_project(&mut self, ctx: &egui::Context, name: String) {
+        let (c, chat) = (self.client.clone(), self.cur().id.clone());
+        api::spawn(&self.tx, ctx, move || Event::ProjectCreated { chat, res: c.create_project(&name) });
     }
 
     fn refresh_user(&mut self, ctx: &egui::Context) {
@@ -688,10 +717,11 @@ impl App {
         }
     }
 
-    fn check_workspace(&mut self, ctx: &egui::Context) {
-        let chat = self.cur();
-        let (id, ws) = (chat.id.clone(), chat.workspace.clone());
+    fn choose_project(&mut self, ctx: &egui::Context, chat_id: &str, workspace: String) {
+        let Some(chat) = self.chat_by_id(chat_id) else { return };
+        chat.workspace = workspace;
         chat.ws_status = None;
+        let (id, ws) = (chat.id.clone(), chat.workspace.clone());
         let (c, key) = (self.client.clone(), self.chat_key(&id));
         api::spawn(&self.tx, ctx, move || Event::Workspace { chat: id, res: c.set_workspace(&key, &ws) });
     }
@@ -866,6 +896,33 @@ impl App {
                     });
                 }
             }
+            Event::Projects(res) => match res {
+                Ok(v) => {
+                    let text = |p: &Value, key: &str| p[key].as_str().unwrap_or_default().to_owned();
+                    self.projects = v["projects"].as_array().into_iter().flatten().map(|p| (text(p, "name"), text(p, "workspace"))).collect();
+                }
+                Err(e) => {
+                    self.projects.clear();
+                    if let Some(menu) = &mut self.project_menu {
+                        menu.error = Some(format!("Не вдалося отримати список проєктів: {e}"));
+                    }
+                }
+            },
+            Event::ProjectCreated { chat, res } => match res {
+                Ok(v) => {
+                    self.choose_project(ctx, &chat, v["workspace"].as_str().unwrap_or_default().into());
+                    self.notify(format!("Проєкт «{}» створено", v["name"].as_str().unwrap_or_default()));
+                    if self.project_menu.take().is_some() {
+                        egui::Popup::close_all(ctx);
+                    }
+                    self.focus_input = true;
+                    self.refresh_projects(ctx);
+                }
+                Err(e) => match &mut self.project_menu {
+                    Some(menu) => (menu.creating, menu.error) = (false, Some(e)),
+                    None => self.alert(format!("Проєкт не створено: {e}")),
+                },
+            },
             Event::MemoryCleared(res) => {
                 match res {
                     Ok(_) => self.notify("Пам'ять стерто для всіх чатів."),
@@ -1168,6 +1225,13 @@ mod tests {
     fn window_icon_decodes() {
         let icon = window_icon();
         assert_eq!((icon.width, icon.height), (256, 256));
+    }
+
+    #[test]
+    fn project_names() {
+        assert_eq!(project_name("Мій сайт"), "Мій сайт");
+        assert_eq!(project_name("/home/me/code/app/"), "app");
+        assert_eq!(project_name(""), "");
     }
 
     #[test]

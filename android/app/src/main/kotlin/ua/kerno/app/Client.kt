@@ -182,6 +182,17 @@ class Client(
         if (e.code == 404) null else throw e
     }
 
+    /** Проєкти на комп'ютері: значення `workspace` і назва. */
+    fun projects(): List<Pair<String, String>> = try {
+        val list = get("/api/projects").getJSONArray("projects")
+        (0 until list.length()).map { list.getJSONObject(it) }.map { it.getString("workspace") to it.getString("name") }
+    } catch (e: ServerError) {
+        throw if (e.code == 404) ServerError("Оновіть Kerno на комп'ютері, щоб вибирати проєкти", 404) else e
+    }
+
+    /** Створює проєкт і повертає його `workspace`. */
+    fun createProject(name: String): String = post("/api/projects", JSONObject().put("name", name)).getString("workspace")
+
     fun get(path: String, call: Call? = null): JSONObject = json(text("GET", path, call = call))
 
     fun post(path: String, body: JSONObject): JSONObject = json(text("POST", path, body))

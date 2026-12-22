@@ -140,7 +140,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
         val models = hub.modelNames()
         val model = models.firstOrNull { it.first == chat.model }?.second ?: chat.model
         pick("Модель: $model") { activity.choose("Модель", models, chat.model) { chat.model = it; optionsChanged() } }
-        pick("Тека: " + chat.workspace.trimEnd('/').substringAfterLast('/').ifEmpty { "не задано" }) { editWorkspace() }
+        pick("Проєкт: " + chat.project.ifEmpty { "немає" }) { chooseProject() }
         input.hint = "Запитання або завдання…"
     }
 
@@ -177,24 +177,42 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
         chips.put(chipView("$text ▾", false).apply { setOnClickListener { click() } }, WRAP, start = 8)
     }
 
-    private fun editWorkspace() {
-        val path = activity.field("/home/user/project", chat.workspace).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
-        val roots = activity.label("", 14, R.color.muted)
-        activity.dialog("Тека проєкту на комп'ютері", activity.column {
-            put(path)
-            put(roots, top = 10)
-        }, "Зберегти") {
-            chat.workspace = path.text.toString().trim()
-            optionsChanged()
-        }
+    /** Проєкт вибирають за назвою: де він лежить на комп'ютері, знає сервер. */
+    private fun chooseProject() {
         val client = hub.client(hub.server ?: return)
-        hub.background({ client.get("/api/workspace?user_id=" + Client.encode(hub.user)).optJSONArray("roots") }) { result ->
-            val dirs = result.getOrNull() ?: return@background
-            roots.text = if (dirs.length() == 0) "З мережі доступні лише теки з workspace_roots у kerno.toml, а там поки порожньо."
-            else "Дозволені теки:\n" + (0 until dirs.length()).joinToString("\n") { dirs.getString(it) }
+        hub.background({ client.projects() }) { result ->
+            result.onSuccess { found ->
+                val known = if (chat.workspace.isEmpty() || found.any { it.first == chat.workspace }) found else found + (chat.workspace to chat.project)
+                activity.choose("Проєкт", listOf("" to "Без проєкту") + known + (NEW_PROJECT to "+ Новий проєкт…"), chat.workspace) {
+                    if (it == NEW_PROJECT) newProject() else setProject(it)
+                }
+            }.onFailure { activity.toast(it.message.orEmpty()) }
         }
+    }
+
+    private fun newProject(typed: String = "") {
+        val name = activity.field("Назва, наприклад «Мій сайт»", typed).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        activity.dialog("Новий проєкт", name, "Створити") {
+            val text = name.text.toString()
+            val client = hub.client(hub.server ?: return@dialog)
+            hub.background({ client.createProject(text) }) { result ->
+                result.onSuccess {
+                    setProject(it)
+                    activity.toast("Проєкт створено")
+                }.onFailure {
+                    activity.toast(it.message.orEmpty())
+                    newProject(text)
+                }
+            }
+        }
+        name.requestFocus()
+    }
+
+    private fun setProject(workspace: String) {
+        chat.workspace = workspace
+        optionsChanged()
     }
 
     private fun menu(anchor: View) {
@@ -218,5 +236,6 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
 
     private companion object {
         const val PAGE = 40
+        const val NEW_PROJECT = "+"
     }
 }

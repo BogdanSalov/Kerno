@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::checkpoint;
 use crate::hf::{HfModel, HfQuant};
 use crate::pool::KeepLoaded;
+use crate::projects::DEFAULT_ROOT;
 use crate::pipeline::{EngineConfig, HfOptions};
 
 /// Ім'я вбудованої демо-моделі (невчена гібридна модель, без файлів).
@@ -35,8 +36,11 @@ pub struct Settings {
     pub hf_quant: Option<HfQuant>,
     /// Ролі моделей: `[models] chat = "...", code = "...", keep_loaded = "auto"`.
     pub models: RoleSettings,
-    /// Теки, всередині яких чат може вибрати свій workspace для агента.
-    /// Порожньо — будь-яка тека, але лише для чату на комп'ютері із сервером.
+    /// Тека, де сервер створює проєкти користувачів (без неї — перша з `workspace_roots`
+    /// або `projects` поруч із kerno.toml).
+    pub workspace_root: Option<PathBuf>,
+    /// Додаткові теки з проєктами, які можна вибрати в чаті.
+    /// Порожньо — на комп'ютері із сервером можна вказати будь-яку теку, з інших пристроїв — лише проєкти.
     pub workspace_roots: Vec<PathBuf>,
     /// Розділ `[web]`: інтернет-пошук і автозапуск SearXNG.
     pub web: WebSettings,
@@ -95,17 +99,16 @@ impl Settings {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| format!("не вдалося прочитати {}", path.display()))?;
         let mut s: Settings = toml::from_str(&raw).with_context(|| format!("помилка у {}", path.display()))?;
-        if let Some(d) = &s.models_dir {
-            if d.is_relative() {
-                let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                s.models_dir = Some(base.join(d));
-            }
-        }
-        let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
-        s.workspace_roots = s.workspace_roots.iter().map(|r| {
-            let r = expand_home(r);
-            if r.is_relative() { base.join(r) } else { r }
-        }).collect();
+        let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let place = |p: &Path| base.join(expand_home(p));
+        s.models_dir = s.models_dir.as_deref().map(place);
+        s.workspace_roots = s.workspace_roots.iter().map(|r| place(r)).collect();
+        // Хто вже задав workspace_roots, тримає проєкти там: нові мають з'являтися поруч.
+        s.workspace_root = match (&s.workspace_root, s.workspace_roots.first()) {
+            (Some(root), _) => Some(place(root)),
+            (None, Some(first)) => Some(first.clone()),
+            (None, None) => Some(place(Path::new(DEFAULT_ROOT))),
+        };
         Ok(s)
     }
 }
@@ -116,30 +119,6 @@ pub fn expand_home(p: &Path) -> PathBuf {
         (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
         _ => p.to_path_buf(),
     }
-}
-
-/// Перевіряє workspace, який чат хоче задати: тека існує і лежить усередині дозволених коренів.
-/// Без коренів дозволено будь-яку теку, але лише якщо її вибирають на комп'ютері із сервером (`local`).
-pub fn check_workspace(path: &str, roots: &[PathBuf], local: bool) -> Result<PathBuf> {
-    let p = expand_home(Path::new(path.trim()));
-    anyhow::ensure!(p.is_absolute(), "шлях до workspace має бути абсолютним: {}", p.display());
-    let canon = p.canonicalize().with_context(|| format!("тека {} не існує", p.display()))?;
-    anyhow::ensure!(canon.is_dir(), "{} — не тека", canon.display());
-    if roots.is_empty() {
-        anyhow::ensure!(
-            local,
-            "з іншого пристрою workspace можна вибирати лише в теках workspace_roots з kerno.toml"
-        );
-        return Ok(canon);
-    }
-    let ok = roots.iter().filter_map(|r| r.canonicalize().ok()).any(|r| canon.starts_with(&r));
-    anyhow::ensure!(
-        ok,
-        "{} поза дозволеними теками workspace_roots: {}",
-        canon.display(),
-        roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ")
-    );
-    Ok(canon)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -328,18 +307,15 @@ mod tests {
     }
 
     #[test]
-    fn workspace_policy() {
-        let dir = std::env::temp_dir().join(format!("kerno-ws-test-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("root/proj")).unwrap();
-        std::fs::create_dir_all(dir.join("other")).unwrap();
-        let roots = vec![dir.join("root")];
-        let proj = dir.join("root/proj");
-        assert!(check_workspace(proj.to_str().unwrap(), &roots, false).is_ok());
-        assert!(check_workspace(dir.join("other").to_str().unwrap(), &roots, true).is_err());
-        assert!(check_workspace(dir.join("root/proj/../../other").to_str().unwrap(), &roots, true).is_err());
-        assert!(check_workspace("relative/path", &[], true).is_err());
-        assert!(check_workspace(dir.join("other").to_str().unwrap(), &[], true).is_ok());
-        assert!(check_workspace(dir.join("other").to_str().unwrap(), &[], false).is_err());
-        std::fs::remove_dir_all(&dir).ok();
+    fn projects_live_next_to_existing_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kerno.toml");
+        let root = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            Settings::load(&file).unwrap().workspace_root.unwrap()
+        };
+        assert_eq!(root(""), dir.path().join("projects"));
+        assert_eq!(root("workspace_roots = [\"code\"]"), dir.path().join("code"));
+        assert_eq!(root("workspace_root = \"/srv/kerno\"\nworkspace_roots = [\"code\"]"), Path::new("/srv/kerno"));
     }
 }

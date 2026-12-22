@@ -1611,7 +1611,7 @@ impl Engine {
             let is_command = command.is_some();
             if let Some((tool, args)) = command.or(simple) {
                 if is_command {
-                    anyhow::ensure!(ws, "задайте workspace проєкту");
+                    anyhow::ensure!(ws, "виберіть проєкт у чаті");
                     anyhow::ensure!(dispatched || profile.allows(tool), "ця дія недоступна для вибраної ролі");
                 }
                 let outcome = self.invoke_agent_tool(&user, tool, &args, false)?;
@@ -1652,7 +1652,7 @@ impl Engine {
         let explicit = !dispatched && profile != AgentProfile::General;
         anyhow::ensure!(
             ws || (attachment.is_none() && (dispatched || !profile.is_code())),
-            "для цієї ролі або GitHub-вкладення задайте workspace проєкту"
+            "для цієї ролі або GitHub-вкладення виберіть проєкт у чаті"
         );
         // Документи, пошук і задачі — робота для розмовної моделі, навіть коли в чаті є проєкт коду.
         let coding = ws && (profile.is_code() || profile == AgentProfile::General);

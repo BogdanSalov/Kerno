@@ -25,4 +25,6 @@ rustc-ice-*.txt
 
 # Пам'ять користувачів, яку створює сервер
 /data/
+# Проєкти користувачів (workspace_root)
+/projects/
 models/

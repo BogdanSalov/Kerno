@@ -29,7 +29,7 @@ pub struct Files {
 fn upload(client: &Client, user: &str, path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.is_dir() {
-        return Err("це тека, а не файл. Для теки є «Тека проєкту» під полем вводу".into());
+        return Err("це тека, а не файл. Теку відкрийте через меню «Проєкт» під полем вводу".into());
     }
     if meta.len() > MAX_FILE {
         return Err(format!("файл більший за {}", human_size(MAX_FILE as f64)));

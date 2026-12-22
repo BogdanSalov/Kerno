@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::api::{self, Client, Event, Feedback};
 use crate::text::{diff, duration, fmt_num, human_size, rich_text, Step};
 use crate::theme::{dot, palette, quiet, working};
-use crate::{now, App, Bot, Chat, ChatState, Conn, Dialog, Drawer, Msg, SideTab};
+use crate::{now, project_name, App, Bot, Chat, ChatState, Conn, Dialog, Drawer, Msg, SideTab};
 
 /// Найбільша ширина розмови: довші рядки важко читати.
 const COLUMN: f32 = 820.0;
@@ -352,10 +352,10 @@ impl App {
         }
     }
 
-    /// Тека проєкту, модель і пошук для наступного повідомлення.
+    /// Проєкт, модель і пошук для наступного повідомлення.
     fn options(&mut self, ui: &mut egui::Ui) {
         self.attach_button(ui);
-        self.workspace_menu(ui);
+        self.project_menu(ui);
         self.model_menu(ui);
         if self.web_available() && ui.add(egui::Button::selectable(self.search_web, "Інтернет")).on_hover_text("Шукати джерела в інтернеті").clicked() {
             self.search_web = !self.search_web;
@@ -363,70 +363,92 @@ impl App {
         }
     }
 
-    fn workspace_menu(&mut self, ui: &mut egui::Ui) {
+    /// Проєкт вибирають або створюють за назвою, а теку на сервері знає сервер.
+    fn project_menu(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let mut recent: Vec<String> = self.chats.iter().map(|c| c.workspace.clone()).filter(|w| !w.is_empty()).collect();
-        recent.sort();
-        recent.dedup();
-        let chat = self.cur();
-        recent.retain(|w| *w != chat.workspace);
+        let local = api::is_local(&self.settings.server);
+        let (chat_id, current, status) = {
+            let chat = self.cur();
+            (chat.id.clone(), chat.workspace.clone(), chat.ws_status.clone())
+        };
+        // Теки поза списком, з якими чати вже працюють, теж лишаються під рукою.
+        let mut projects = self.projects.clone();
+        for ws in self.chats.iter().map(|c| &c.workspace) {
+            if !ws.is_empty() && !projects.iter().any(|p| p.1 == *ws) {
+                projects.push((project_name(ws).to_owned(), ws.clone()));
+            }
+        }
         let p = palette(ui);
-        let failed = matches!(chat.ws_status, Some(Err(_)));
-        let name = chat.workspace.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("Тека проєкту");
-        let label = RichText::new(format!("📁 {name} ⏷"));
-        let mut apply = None;
-        let tip = if chat.workspace.is_empty() { "Тека, з якою працює Kerno: код і документи".to_string() } else { chat.workspace.clone() };
-        let (button, popup) = menu(if failed { label.color(p.err) } else { label })
+        let error = status.and_then(Result::err);
+        let label = RichText::new(format!("📁 {} ⏷", if current.is_empty() { "Проєкт" } else { project_name(&current) }));
+        let (mut chosen, mut create) = (None, None);
+        let first = self.project_menu.is_none();
+        let (button, popup) = menu(if error.is_some() { label.color(p.err) } else { label })
             .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside))
             .ui(ui, |ui| {
-                ui.set_width((self.width - 60.0).min(340.0));
-                let chat = &mut self.chats[self.current];
-                ui.label("Тека проєкту на машині сервера");
-                let opened = chat.ws_edit.is_none();
-                let edit = chat.ws_edit.get_or_insert_with(|| chat.workspace.clone());
-                let field = ui.add(egui::TextEdit::singleline(edit).hint_text("/шлях/до/проєкту").desired_width(f32::INFINITY));
-                if opened {
-                    field.request_focus();
-                }
-                if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    apply = Some(edit.clone());
-                }
+                ui.set_width((self.width - 60.0).min(300.0));
+                let form = self.project_menu.get_or_insert_default();
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                        if ui.add(egui::Button::selectable(current.is_empty(), "Без проєкту")).clicked() {
+                            chosen = Some(String::new());
+                        }
+                        for (name, ws) in &projects {
+                            let row = ui.add(egui::Button::selectable(*ws == current, name.as_str()).truncate());
+                            if row.clicked() {
+                                chosen = Some(ws.clone());
+                            }
+                            if name != ws {
+                                row.on_hover_text(ws);
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                ui.label("Новий проєкт");
                 ui.horizontal(|ui| {
-                    if ui.button("Застосувати").clicked() {
-                        apply = Some(edit.clone());
+                    let field = ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Назва").desired_width(ui.available_width() - 90.0));
+                    if first {
+                        field.request_focus();
                     }
-                    if !chat.workspace.is_empty() && ui.button("Прибрати").clicked() {
-                        apply = Some(String::new());
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let ready = !form.name.trim().is_empty() && !form.creating;
+                    if (ui.add_enabled(ready, egui::Button::new("Створити")).clicked() || enter) && ready {
+                        form.creating = true;
+                        form.error = None;
+                        create = Some(form.name.trim().to_owned());
                     }
                 });
-                match &chat.ws_status {
-                    Some(Ok(path)) if !path.is_empty() => {
-                        ui.label(RichText::new(format!("Агент працює з {path}")).small().color(p.ok));
-                    }
-                    Some(Err(e)) => {
-                        ui.label(RichText::new(e).small().color(p.err));
-                    }
-                    _ => {}
+                if let Some(e) = form.error.as_ref().or(error.as_ref()) {
+                    ui.label(RichText::new(e).small().color(p.err));
                 }
-                if !recent.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("Недавні").small().weak());
-                    for w in &recent {
-                        if ui.add(egui::Button::new(w).frame_when_inactive(false).truncate()).clicked() {
-                            apply = Some(w.clone());
+                // Чужий комп'ютер приймає лише проєкти зі списку, тож шлях там не допоможе.
+                if local {
+                    ui.collapsing("Інша тека на цьому комп'ютері", |ui| {
+                        let field = ui.add(egui::TextEdit::singleline(&mut form.path).hint_text("/шлях/до/теки").desired_width(f32::INFINITY));
+                        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if (ui.button("Відкрити").clicked() || enter) && !form.path.trim().is_empty() {
+                            chosen = Some(form.path.trim().to_owned());
                         }
-                    }
+                    });
+                }
+                if chosen.is_some() {
+                    ui.close();
                 }
             });
-        button.on_hover_text(tip);
+        button.on_hover_text(if current.is_empty() { "Проєкт, з яким працює Kerno: код і документи" } else { &current });
         if popup.is_none() {
-            // Незастосований шлях не лишається до наступного відкриття.
-            self.cur().ws_edit = None;
+            // Незавершене введення не лишається до наступного відкриття.
+            self.project_menu = None;
+        } else if first {
+            self.refresh_projects(&ctx);
         }
-        if let Some(path) = apply {
-            let chat = self.cur();
-            chat.workspace = path.trim().to_string();
-            self.check_workspace(&ctx);
+        if let Some(name) = create {
+            self.create_project(&ctx, name);
+        }
+        if let Some(workspace) = chosen {
+            self.focus_input = true;
+            self.choose_project(&ctx, &chat_id, workspace);
         }
     }
 
@@ -457,7 +479,7 @@ impl App {
             ui.set_min_width(230.0);
             ui.label(RichText::new("Хто відповідає").small().weak());
             ui.selectable_value(&mut choice, "auto".into(), "Авто: за змістом запиту")
-                .on_hover_text("Код, diff і завдання з текою проєкту йдуть у модель для коду, решта — у розмовну");
+                .on_hover_text("Код, diff і завдання в проєкті йдуть у модель для коду, решта — у розмовну");
             ui.selectable_value(&mut choice, "chat".into(), format!("Розмова: {}", chat.unwrap_or("основна модель")));
             if let Some(code) = code {
                 ui.selectable_value(&mut choice, "code".into(), format!("Код: {code}"));
@@ -873,7 +895,7 @@ fn chat_row(ui: &mut egui::Ui, chat: &Chat, selected: bool) -> egui::Response {
         tip.push_str(&format!("\n{state}"));
     }
     if !chat.workspace.is_empty() {
-        tip.push_str(&format!("\n{}", chat.workspace));
+        tip.push_str(&format!("\nПроєкт: {}", project_name(&chat.workspace)));
     }
     let title = if mark.is_empty() { RichText::new(&chat.title) } else { RichText::new(&chat.title).strong() };
     ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
@@ -917,7 +939,7 @@ fn welcome(ui: &mut egui::Ui, chat: &Chat) -> Option<String> {
     ui.vertical_centered(|ui| {
         ui.label(RichText::new("Чим допомогти?").heading().strong());
         if chat.workspace.is_empty() {
-            ui.label(RichText::new("Щоб працювати з кодом або документами, виберіть теку або додайте файл під полем вводу").weak());
+            ui.label(RichText::new("Щоб працювати з кодом або документами, виберіть чи створіть проєкт або додайте файл під полем вводу").weak());
         }
         ui.add_space(8.0);
         for text in examples {

@@ -688,7 +688,7 @@ pub fn run_tool(
         | "review_diff" | "dependency_info" | "benchmark_compare" | "benchmark_run" => {
             let c = env
                 .code
-                .context("інструменти коду вимкнені: задайте workspace для чату або запустіть сервер з --agent-workspace DIR")?;
+                .context("інструменти коду вимкнені: виберіть проєкт у чаті або запустіть сервер з --agent-workspace DIR")?;
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
             let num = |k: &str| {
                 args.get(k).and_then(|v| {
