@@ -1,0 +1,210 @@
+package ua.kerno.app
+
+import android.text.InputType
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.View
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.ScrollView
+import android.widget.TextView
+
+class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
+    private val title = activity.label("", 17, bold = true).apply {
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val log: LinearLayout = activity.column { setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(12)) }
+    private val scroll = ScrollView(activity).apply { addView(log) }
+    private val chips = activity.row { setPadding(context.dp(12), context.dp(6), context.dp(12), context.dp(2)) }
+    private val input = activity.field("", chat.draft).apply {
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        maxLines = 6
+    }
+    private val action = activity.iconButton(R.drawable.ic_send, "Надіслати", R.color.on_accent, R.color.accent) { act() }
+    private var liveView: MessageView? = null
+    private var shownMessages = PAGE
+
+    override val back = { activity.show(ChatsScreen(activity)) }
+
+    override val view: View = activity.column {
+        put(context.topBar(title, back, context.iconButton(R.drawable.ic_more, "Меню чату", click = ::menu)))
+        put(scroll, height = 0, weight = 1f)
+        put(HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chips)
+        })
+        put(context.row {
+            gravity = Gravity.BOTTOM
+            setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(10))
+            put(input, 0, weight = 1f)
+            put(action, context.dp(48), context.dp(48), start = 8)
+        })
+    }
+
+    override fun shown() {
+        render(true)
+        options()
+    }
+
+    override fun hidden() { chat.draft = input.text.toString() }
+
+    override fun infoChanged() = options()
+
+    override fun chatChanged(chat: Chat) {
+        if (chat === this.chat) render(atEnd())
+    }
+
+    override fun progress(chat: Chat, message: Message) {
+        val live = liveView?.takeIf { chat === this.chat && it.message === message } ?: return
+        val follow = atEnd()
+        live.progress()
+        if (follow) toEnd()
+    }
+
+    private fun atEnd() = log.height - scroll.height - scroll.scrollY < activity.dp(80)
+
+    private fun toEnd() { scroll.post { scroll.scrollTo(0, log.height) } }
+
+    private fun render(follow: Boolean) {
+        title.text = chat.title
+        log.removeAllViews()
+        liveView = null
+        val hidden = (chat.messages.size - shownMessages).coerceAtLeast(0)
+        if (hidden > 0) log.put(activity.button("Показати раніші ($hidden)") {
+            shownMessages += PAGE
+            render(false)
+        }, top = 8)
+        if (chat.messages.isEmpty()) log.put(activity.label(empty(), 16, R.color.muted).apply {
+            setPadding(context.dp(8), context.dp(24), context.dp(8), 0)
+        })
+        for (message in chat.messages.drop(hidden)) {
+            val v = MessageView(activity, chat, message, message === chat.messages.last())
+            if (message.live) liveView = v
+            log.put(v.view, top = 12)
+        }
+        val busy = chat.busy
+        action.setImageResource(if (busy) R.drawable.ic_stop else R.drawable.ic_send)
+        action.contentDescription = if (busy) "Зупинити" else "Надіслати"
+        action.tooltipText = action.contentDescription
+        if (follow) toEnd()
+    }
+
+    private fun empty() = if (hub.agentAvailable) {
+        "Напишіть повідомлення. З увімкненим «Агентом» Kerno працює з файлами проєкту на комп'ютері й питає дозволу перед змінами."
+    } else {
+        "Напишіть повідомлення."
+    }
+
+    private fun act() {
+        val last = chat.messages.lastOrNull()
+        if (last?.live == true) {
+            hub.stop(chat, last, activity::toast)
+            return
+        }
+        val text = input.text.toString().trim()
+        if (text.isEmpty()) return
+        if (text.length > 4000) {
+            activity.toast("Сервер приймає до 4000 символів, а тут ${text.length}")
+            return
+        }
+        input.setText("")
+        hub.send(chat, text)
+        toEnd()
+    }
+
+    // ---------- Налаштування чату ----------
+
+    private fun options() {
+        chips.removeAllViews()
+        val agent = chat.agent && hub.agentAvailable
+        chip("Агент", agent, hub.agentAvailable, "Агент працює лише з готовою моделлю: виберіть її на комп'ютері") { chat.agent = !chat.agent }
+        chip("Інтернет", chat.web && hub.webAvailable, hub.webAvailable, "Пошук в інтернеті вимкнено на сервері: запустіть його з --web") { chat.web = !chat.web }
+        val models = hub.modelNames()
+        val model = models.firstOrNull { it.first == chat.model }?.second ?: chat.model
+        pick("Модель: $model") { activity.choose("Модель", models, chat.model) { chat.model = it; optionsChanged() } }
+        if (agent) {
+            val profiles = hub.profiles()
+            val role = profiles.firstOrNull { it.first == chat.profile }?.second ?: chat.profile
+            pick("Роль: $role") { activity.choose("Роль агента", profiles, chat.profile) { chat.profile = it; optionsChanged() } }
+            pick("Проєкт: " + chat.workspace.trimEnd('/').substringAfterLast('/').ifEmpty { "не задано" }) { editWorkspace() }
+        }
+        input.hint = if (agent) "Завдання для агента…" else "Повідомлення…"
+    }
+
+    private fun optionsChanged() {
+        hub.save()
+        options()
+    }
+
+    private fun chipView(text: String, on: Boolean): TextView = activity.label(text, 14, if (on) R.color.on_accent else R.color.text).apply {
+        gravity = Gravity.CENTER
+        minHeight = context.dp(40)
+        maxWidth = context.dp(240)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        setPadding(context.dp(14), context.dp(6), context.dp(14), context.dp(6))
+        background = context.pressable(if (on) context.shape(R.color.accent, 20) else context.shape(R.color.surface, 20, R.color.line), 20)
+        asButton()
+    }
+
+    private fun chip(text: String, on: Boolean, available: Boolean, why: String, toggle: () -> Unit) {
+        chips.put(chipView(text, on).apply {
+            alpha = if (available) 1f else 0.5f
+            isSelected = on
+            setOnClickListener {
+                if (available) {
+                    toggle()
+                    optionsChanged()
+                } else context.toast(why)
+            }
+        }, WRAP, start = if (chips.childCount == 0) 0 else 8)
+    }
+
+    private fun pick(text: String, click: () -> Unit) {
+        chips.put(chipView("$text ▾", false).apply { setOnClickListener { click() } }, WRAP, start = 8)
+    }
+
+    private fun editWorkspace() {
+        val path = activity.field("/home/user/project", chat.workspace).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val roots = activity.label("", 14, R.color.muted)
+        activity.dialog("Тека проєкту на комп'ютері", activity.column {
+            put(path)
+            put(roots, top = 10)
+        }, "Зберегти") {
+            chat.workspace = path.text.toString().trim()
+            optionsChanged()
+        }
+        val client = hub.client(hub.server ?: return)
+        hub.background({ client.get("/api/workspace?user_id=" + Client.encode(hub.user)).optJSONArray("roots") }) { result ->
+            val dirs = result.getOrNull() ?: return@background
+            roots.text = if (dirs.length() == 0) "З мережі доступні лише теки з workspace_roots у kerno.toml, а там поки порожньо."
+            else "Дозволені теки:\n" + (0 until dirs.length()).joinToString("\n") { dirs.getString(it) }
+        }
+    }
+
+    private fun menu(anchor: View) {
+        PopupMenu(activity, anchor).apply {
+            menu.add("Перейменувати").setOnMenuItemClickListener { renameChat(activity, chat) { title.text = chat.title }; true }
+            menu.add("Завершити сесію").setOnMenuItemClickListener { endSession(); true }
+            menu.add("Видалити").setOnMenuItemClickListener { deleteChat(activity, chat, back); true }
+        }.show()
+    }
+
+    private fun endSession() {
+        activity.dialog("Завершити сесію?", activity.label("Kerno перенесе важливе в довготривалу пам'ять і забуде хід цієї розмови. Текст чату лишиться на телефоні.", 15, R.color.muted), "Завершити") {
+            hub.endSession(chat) { result ->
+                result.onSuccess { r ->
+                    activity.toast("Сесію завершено. Фактів у пам'яті: ${r.optJSONObject("consolidation")?.optInt("total") ?: 0}")
+                }.onFailure { activity.toast(it.message.orEmpty()) }
+            }
+        }
+    }
+
+    private companion object {
+        const val PAGE = 40
+    }
+}

@@ -1,0 +1,16 @@
+<resources>
+    <color name="bg">#10131A</color>
+    <color name="surface">#191E28</color>
+    <color name="raised">#242B38</color>
+    <color name="line">#333C4C</color>
+    <color name="text">#E8EBF2</color>
+    <color name="muted">#9BA5B8</color>
+    <color name="accent">#7BA6FF</color>
+    <color name="on_accent">#0B1530</color>
+    <color name="user_bubble">#24365C</color>
+    <color name="warn">#F2BE5C</color>
+    <color name="warn_bg">#33290F</color>
+    <color name="error">#FF9A92</color>
+    <color name="ok">#74D29A</color>
+    <bool name="light">false</bool>
+</resources>
