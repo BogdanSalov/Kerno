@@ -14,12 +14,14 @@ cd "$(dirname "$(readlink -f "$0")")"
 fail() { echo "$*" >&2; exit 1; }
 
 show_address() {
-    local info urls code
+    local info urls code remote
     info=$(kerno_get /api/pairing || true)
     urls=$(grep -o '"http://[^"]*"' <<< "$info" | tr -d '"' || true)
     code=$(sed -n 's/.*"code":"\([^"]*\)".*/\1/p' <<< "$info")
     echo "На цьому комп'ютері: http://127.0.0.1:$PORT"
+    remote=$(sed -n 's/.*"remote":{[^}]*"url":"\([^"]*\)".*/\1/p' <<< "$info")
     if [ -n "$code" ]; then
+        [ -z "$remote" ] || echo "З інтернету: $remote"
         [ -z "$urls" ] || echo "З телефона: ${urls//$'\n'/, }"
         echo "Код доступу: $code (QR-код: у вебчаті кнопка «Телефон»)"
     else

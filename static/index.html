@@ -77,6 +77,7 @@
   .code { font-size:22px; font-weight:600; letter-spacing:.08em; text-align:center; }
   .device { margin:10px 0; }
   .device .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
+  .device button { padding:4px 8px; font-size:13px; }
   .device small { color:var(--muted); }
   dialog { max-height:90vh; overflow:auto; }
   .error { color:#d33; min-height:1.5em; margin:8px 0 0; }
@@ -247,7 +248,7 @@ async function loadPairing() {
 $("phone").onclick = async () => {
   const p = await loadPairing().catch(() => null);
   if (!p) return add("sys", "Немає з’єднання з сервером.");
-  $("phoneTitle").textContent = p.code ? "Підключити телефон" : p.open === false ? "Доступ з інших пристроїв" : "Пристрої з доступом";
+  $("phoneTitle").textContent = p.code ? "Підключити телефон" : p.open === false ? "Доступ з інших пристроїв" : "Підключені пристрої";
   const box = $("phoneBody");
   box.replaceChildren();
   if (p.open === false) {
@@ -287,7 +288,7 @@ async function showDevices(box) {
   const { devices, current, admin } = await api("/api/devices");
   box.replaceChildren();
   if (!devices.length) return;
-  box.append(el("h2", "", "Підключені пристрої"));
+  if ($("phoneTitle").textContent !== "Підключені пристрої") box.append(el("h2", "", "Підключені пристрої"));
   for (const d of devices.sort((a, b) => b.seen - a.seen)) {
     const row = el("div", "device");
     const seen = new Date(d.seen * 1000).toLocaleString("uk-UA", { dateStyle: "medium", timeStyle: "short" });
