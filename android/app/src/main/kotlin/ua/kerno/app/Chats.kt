@@ -24,6 +24,8 @@ class Message(val mine: Boolean, var text: String = "") {
     var rating = 0
     var model: String? = null
     var web: JSONArray? = null
+    /** Попередження сервера: відповідь обірвано або запит не вмістився в контекст. */
+    var warning: String? = null
     var tokens = 0
     var millis = 0L
 
@@ -73,6 +75,8 @@ class Message(val mine: Boolean, var text: String = "") {
     /** Відповідь `/api/chat`. */
     fun chatReply(r: JSONObject) {
         text = r.optString("reply")
+        val list = r.optJSONArray("warnings")
+        warning = (0 until (list?.length() ?: 0)).joinToString("\n") { list!!.getString(it) }.ifEmpty { null }
         common(r)
     }
 
@@ -86,7 +90,7 @@ class Message(val mine: Boolean, var text: String = "") {
     }
 
     fun toJson(): JSONObject = JSONObject()
-        .put("mine", mine).put("text", text).put("agent", agent).put("live", live).put("detached", detached)
+        .put("mine", mine).put("text", text).put("agent", agent).put("live", live).put("detached", detached).put("warning", warning)
         .put("error", error).put("request_id", requestId).put("run_id", runId).put("turn_id", turnId)
         .put("status", status).put("steps", steps).put("pending", pending).put("resumable", resumable)
         .put("rating", rating).put("model", model).put("web", web).put("tokens", tokens).put("millis", millis)
@@ -98,6 +102,7 @@ class Message(val mine: Boolean, var text: String = "") {
             live = j.optBoolean("live")
             detached = j.optBoolean("detached")
             error = j.text("error")
+            warning = j.text("warning")
             requestId = j.text("request_id")
             runId = j.text("run_id")
             turnId = j.text("turn_id")

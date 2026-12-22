@@ -613,12 +613,12 @@ bitnet.cpp, без AVX2 працює скалярне ядро). Упакова�
 | `--hf-model PATH` | | файл `.gguf` або тека з `config.json`, `*.safetensors`, `tokenizer.json` (також `KERNO_HF_MODEL` або `--checkpoint`) |
 | `--system "…"` | немає | системний промпт |
 | `--temperature`, `--top-p`, `--top-k` | 0.6, 0.9, 40 | семплінг (`--temperature 0` — жадібно) |
-| `--repetition-penalty` | 1.1 | штраф за повтори останніх 64 токенів |
-| `--hf-max-new` | 512 | максимум токенів у відповіді |
+| `--repetition-penalty` | 1.1 | штраф за повтори останніх 64 токенів, один раз на токен (1.0 — вимкнено) |
+| `--hf-max-new` | 2048 | максимум токенів у відповіді, але не більше половини контексту; про обірвану відповідь чат попереджає |
 | `--hf-quant auto\|none\|int8\|int4` | auto | квантизація дійсних ваг під час завантаження |
 | `--code-model NAME` | `[models] code` | модель для коду (ім'я з models_dir, файл GGUF або тека) |
 | `--keep-loaded auto\|all\|one` | auto | скільки моделей тримати в пам'яті |
-| `--ctx` | 2048 | контекст у режимі «Авто» (або `KERNO_CTX`; 0 — максимум чекпойнта) |
+| `--ctx` | 4096 | контекст у режимі «Авто» (або `KERNO_CTX`; 0 — максимум чекпойнта) |
 | `--kv-cache int8\|f16\|f32` | int8 | точність KV-кешу (або `KERNO_KV_CACHE`) |
 | `--hf-draft NAME\|DIR` | `[models] drafts` або підтека `draft/` | draft-модель для speculative decoding (або `KERNO_HF_DRAFT`) |
 | `--hf-scale auto\|multiply\|divide` | auto | як читати `weight_scale` (у `transformers` BitLinear ділить на нього, AutoBitLinear множить) |
@@ -631,16 +631,37 @@ bitnet.cpp, без AVX2 працює скалярне ядро). Упакова�
 cargo run --release -- --hf-model models/model-Q4_K_M.gguf
 ```
 
-Kerno підтримує однофайлові GGUF v2/v3 (little-endian) для щільних Llama, Mistral, Qwen2 і Qwen3.
+Kerno підтримує однофайлові GGUF v2/v3 (little-endian) для щільних Llama, Mistral, Qwen2, Qwen3
+і Gemma 3 (зокрема MamayLM і Lapa; лише текст, без картинок).
 Підтримувані типи тензорів: F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K. Сумісність
 змішаних варіантів, як-от Q4_K_M, залежить від типів окремих тензорів.
 Файл відкривається через `mmap` лише для читання. Матриці ваг лишаються у відображенні, а ядра
-розпаковують окремі блоки під час множення. Використовуйте `--hf-quant auto` або `none` для збереження
-точності з файлу. Змінювати файл моделі на місці під час роботи сервера не можна.
+розпаковують окремі блоки під час множення. З AVX2 і FMA множення цілочисельне: входи округлюються
+до int8 блоками по 32, як для int4/int8-ваг. Без них блоки розпаковуються у f32, і це в кілька разів повільніше.
+Використовуйте `--hf-quant auto` або `none` для збереження точності з файлу. Змінювати файл моделі на місці під час роботи сервера не можна.
 
-Kerno читає вбудований BPE-токенізатор і шаблон чату. Для іншого токенізатора покладіть сумісний
-`tokenizer.json` або `<назва-моделі>.tokenizer.json` поруч із GGUF. Файли `.gguf` у `models_dir`
-з’являються у списку моделей і працюють як основні моделі, моделі для коду або draft-моделі.
+Для української підходить [MamayLM 12B v2.0](https://huggingface.co/INSAIT-Institute/MamayLM-Gemma-3-12B-IT-v2.0-GGUF):
+
+```bash
+hf download INSAIT-Institute/MamayLM-Gemma-3-12B-IT-v2.0-GGUF MamayLM-Gemma-3-12B-IT-v2.0-Q4_K_M.gguf --local-dir models   # 7,3 ГБ
+cargo run --release -- --hf-model models/MamayLM-Gemma-3-12B-IT-v2.0-Q4_K_M.gguf --ctx 8192
+```
+
+На 4 ядрах Xeon 2,1 ГГц вона генерує ~1,6 токена/с. Крім 7,3 ГБ ваг, KV-кеш int8 займає ~0,2 МБ на токен
+контексту, тобто до ~1,7 ГБ для 8192. Логіти звірено з llama.cpp на тому самому файлі: найімовірніший
+токен збігається в 97% позицій.
+
+Kerno читає вбудований токенізатор (BPE або SentencePiece) і шаблон чату. Файл
+`<назва-моделі>.tokenizer.json` поруч із GGUF має перевагу над вбудованим словником, а звичайний
+`tokenizer.json` береться, коли вбудований не підтримується. Окремий файл потрібен для Lapa 12B: її словник
+змінено, а GGUF не зберігає порядок злиття BPE, тож без файлу частина українських слів ділиться інакше, ніж під час навчання:
+
+```bash
+hf download lapa-llm/lapa-v0.1.2-instruct-GGUF lapa-v0.1.2-instruct-Q4_K_M.gguf --local-dir models
+curl -L -o models/lapa-v0.1.2-instruct-Q4_K_M.tokenizer.json https://huggingface.co/lapa-llm/lapa-v0.1.2-instruct/resolve/main/tokenizer.json
+```
+
+Файли `.gguf` у `models_dir` з’являються у списку моделей і працюють як основні моделі, моделі для коду або draft-моделі.
 
 **Пам'ять діалогу.** Кожен токен контексту лишає в KV-кеші K і V для всіх шарів. Для bitnet-b1.58-2B
 (30 шарів, 5 голів K/V по 128) це 154 КБ/токен у f32, 77 КБ у f16 і ~40 КБ в int8 (блоки по 32 значення

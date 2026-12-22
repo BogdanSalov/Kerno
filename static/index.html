@@ -42,6 +42,7 @@
   .fb button { padding:2px 8px; font-size:13px; }
   .fb button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
   .fb input { flex:1; min-width:160px; padding:3px 6px; border:1px solid var(--border); border-radius:6px; background:var(--card); }
+  .cut { margin-top:8px; padding:6px 10px; border:1px solid #d9a400; border-radius:8px; font-size:13px; }
   .steps ol { margin:4px 0; padding-left:20px; }
   .steps li { margin-bottom:6px; }
   .steps pre { margin:2px 0 0; padding:4px 6px; background:var(--bg); border-radius:6px; white-space:pre-wrap; max-height:160px; overflow:auto; font-size:12px; }
@@ -636,11 +637,17 @@ $("filePicker").onchange = () => { upload([...$("filePicker").files]); $("filePi
 document.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
 document.addEventListener("drop", (e) => { if (e.dataTransfer.files.length) { e.preventDefault(); upload([...e.dataTransfer.files]); } });
 
+const MAX_MESSAGE = 4000;
 $("f").addEventListener("submit", async (e) => {
   e.preventDefault();
   if ($("send").disabled) return;
   const text = $("text").value.trim();
   if (!text) return;
+  const length = [...text].length;
+  if (length > MAX_MESSAGE) {
+    add("sys", `Повідомлення задовге: ${length} символів, а сервер приймає до ${MAX_MESSAGE}. Скоротіть його або надішліть частинами.`);
+    return;
+  }
   $("text").value = "";
   add("user", text);
   $("send").disabled = true;
@@ -664,6 +671,7 @@ $("f").addEventListener("submit", async (e) => {
       }
     });
     pending.textContent = r.reply || "(порожня відповідь)";
+    for (const warning of r.warnings || []) pending.appendChild(el("div", "cut", "⚠ " + warning));
     if (r.web) pending.appendChild(sources(r.web));
     pending.appendChild(feedbackBar(r.turn_id));
     pending.appendChild(details(r));
