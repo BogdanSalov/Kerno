@@ -85,6 +85,12 @@ class Call {
 
 data class Hello(val base: String, val name: String, val auth: Boolean)
 
+/** Проєкт на комп'ютері. `github` — завантажено з GitHub, тож його можна оновити. */
+data class Project(val workspace: String, val name: String, val github: Boolean = false)
+
+/** Кому сервер віддає повідомлення: помічникові агента, звичайній відповіді (усе null) або спершу відкрити репозиторій `repo`. */
+class Route(val helper: String?, val repo: String? = null, val task: String? = null)
+
 /** HTTP-клієнт Kerno. Усі виклики блокуючі. `open` обирає мережу, через яку видно сервер. */
 class Client(
     val base: String,
@@ -174,24 +180,49 @@ class Client(
         }
     }
 
-    /** Кому сервер віддає повідомлення: назва помічника або null, якщо вистачить звичайної відповіді. */
-    fun route(body: JSONObject): String? = try {
-        post("/api/dispatch", body).let { if (it.optBoolean("agent")) it.text("helper") else null }
+    fun route(body: JSONObject): Route = try {
+        post("/api/dispatch", body).let {
+            val repo = it.optJSONObject("repo")
+            Route(if (it.optBoolean("agent")) it.text("helper") else null, repo?.text("url"), repo?.text("task"))
+        }
     } catch (e: ServerError) {
         // Старіший Kerno на комп'ютері ще не вміє розподіляти повідомлення.
-        if (e.code == 404) null else throw e
+        if (e.code == 404) Route(null) else throw e
     }
 
-    /** Проєкти на комп'ютері: значення `workspace` і назва. */
-    fun projects(): List<Pair<String, String>> = try {
+    fun projects(): List<Project> = try {
         val list = get("/api/projects").getJSONArray("projects")
-        (0 until list.length()).map { list.getJSONObject(it) }.map { it.getString("workspace") to it.getString("name") }
+        (0 until list.length()).map { list.getJSONObject(it) }.map { Project(it.getString("workspace"), it.getString("name"), it.text("repo") != null) }
     } catch (e: ServerError) {
         throw if (e.code == 404) ServerError("Оновіть Kerno на комп'ютері, щоб вибирати проєкти", 404) else e
     }
 
-    /** Створює проєкт і повертає його `workspace`. */
-    fun createProject(name: String): String = post("/api/projects", JSONObject().put("name", name)).getString("workspace")
+    /** Створює проєкт за назвою або відкриває репозиторій GitHub за посиланням. Відповідь: `workspace` і, для репозиторію, `message`. */
+    fun createProject(name: String, call: Call = Call(), update: (String) -> Unit = {}): JSONObject =
+        followProject("/api/projects", JSONObject().put("name", name), call, update)
+
+    /** Завантажує нові коміти проєкту з GitHub і повертає, що змінилося. */
+    fun updateProject(workspace: String): String =
+        followProject("/api/projects/update", JSONObject().put("workspace", workspace), Call()) {}.optString("message")
+
+    /**
+     * Завантаження може тривати хвилини, тож сервер щосекунди повідомляє, скільки готово. Воно належить серверу:
+     * після обриву зв'язку той самий запит приєднується до нього.
+     */
+    private fun followProject(path: String, body: JSONObject, call: Call, update: (String) -> Unit): JSONObject {
+        var lost = 0
+        while (true) {
+            try {
+                val answer = json(text("POST", path, body.put("progress", true), call))
+                if (!answer.optBoolean("pending")) return answer
+                lost = 0
+                update(answer.optString("message"))
+            } catch (e: IOException) {
+                if (e !is ConnectionLost && e !is Unreachable || ++lost > 10) throw e
+                call.pause(2_000)
+            }
+        }
+    }
 
     fun get(path: String, call: Call? = null): JSONObject = json(text("GET", path, call = call))
 

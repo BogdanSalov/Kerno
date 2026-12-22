@@ -31,14 +31,14 @@ class DemoTest {
 
     @Test
     fun kernoDecidesWhoAnswers() {
-        assertEquals("test_diagnosis", client.route(JSONObject().put("message", "Виправ тест")))
-        assertEquals(null, client.route(JSONObject().put("message", "Привіт!")))
+        assertEquals("test_diagnosis", client.route(JSONObject().put("message", "Виправ тест")).helper)
+        assertEquals(null, client.route(JSONObject().put("message", "Привіт!")).helper)
     }
 
     @Test
     fun projectsAreChosenByName() {
-        val created = client.createProject("Мій сайт")
-        assertTrue(created to "Мій сайт" in client.projects())
+        val created = client.createProject("Мій сайт").getString("workspace")
+        assertTrue(Project(created, "Мій сайт") in client.projects())
         assertEquals("app", Chat("1", "s").apply { workspace = "/home/me/app/" }.project)
         assertEquals("", Chat("1", "s").project)
     }

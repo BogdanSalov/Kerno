@@ -68,6 +68,22 @@ class ClientTest {
     }
 
     @Test
+    fun repositoryIsFollowedUntilItIsReady() {
+        val client = serve(
+            reply("""{"agent":false,"helper":null,"repo":{"url":"https://github.com/acme/app","task":null}}"""),
+            reply("""{"pending":true,"message":"45%"}"""),
+            reply("""{"name":"app","workspace":"app","repo":"acme/app","message":"Завантажено"}"""),
+        )
+        val route = client.route(JSONObject().put("message", "https://github.com/acme/app"))
+        assertEquals(null, route.helper ?: route.task)
+        val seen = mutableListOf<String>()
+        val project = client.createProject(route.repo!!, update = { seen += it })
+        assertEquals("app", project.getString("workspace"))
+        assertEquals(listOf("45%"), seen)
+        assertTrue("\"progress\":true" in requests[2])
+    }
+
+    @Test
     fun savedAgentTaskIsNotMistakenForAChatReply() {
         val client = serve(reply("""{"state":"saved","result":{"answer":"інше"}}"""))
         assertThrows(ServerError::class.java) { client.runJob("u~c", "r1", false, null, null, Call()) {} }
