@@ -40,11 +40,16 @@ use tools::{clip, run_tool, ToolEnv, ToolOutcome, ToolSpec, MAX_OBSERVATION};
 /// Початок кожної відповіді агента: модель одразу пише думку, а не довільний текст.
 pub const STEP_PREFIX: &str = "{\"thought\": \"";
 
+/// Скільки разів крок, обірваний лімітом токенів, дописується автоматично.
+const MAX_EXTENSIONS: usize = 4;
+/// Скільки однакових викликів поспіль без жодної правки між ними означають, що модель зациклилась.
+const MAX_REPEATS: usize = 5;
+
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Максимум викликів моделі за один запуск.
     pub max_steps: usize,
-    /// Максимум часу на один запуск (без очікування підтвердження).
+    /// Максимум часу на один запуск (без очікування підтвердження); `Duration::MAX` — без ліміту.
     pub max_time: Duration,
     /// Максимум токенів у відповіді моделі на одному кроці.
     pub max_step_tokens: usize,
@@ -531,8 +536,8 @@ impl AgentRun {
         checkpoint: &mut dyn FnMut(&Self),
     ) -> AgentStatus {
         let _deadline = crate::progress::Deadline::start(Instant::now(), limits.max_time);
-        // Довгий крок (файл) один раз продовжується автоматично, далі рішення за користувачем.
-        let mut extended = false;
+        // Довгий крок (файл) продовжується автоматично кілька разів, далі рішення за користувачем.
+        let mut extensions = 0;
         loop {
             checkpoint(self);
             if crate::progress::cancelled() {
@@ -540,6 +545,10 @@ impl AgentRun {
             }
             if crate::progress::expired() {
                 return AgentStatus::TimeLimit;
+            }
+            if self.stuck() {
+                self.error = Some("модель повторює ту саму дію без результату. Уточніть завдання або продовжіть його.".into());
+                return AgentStatus::Error;
             }
             if self.steps.len().saturating_sub(self.step_base) >= limits.max_steps {
                 return AgentStatus::StepLimit;
@@ -566,8 +575,8 @@ impl AgentRun {
                 Ok(r) => r,
                 Err(e) => {
                     let truncated = e.downcast_ref::<Interrupted>().is_some_and(|part| part.progress);
-                    if truncated && !extended {
-                        extended = true;
+                    if truncated && extensions < MAX_EXTENSIONS {
+                        extensions += 1;
                         continue;
                     }
                     self.error = Some(format!("{e:#}"));
@@ -580,7 +589,7 @@ impl AgentRun {
                 }
             };
             self.partial = None;
-            extended = false;
+            extensions = 0;
             self.tokens += tokens;
             let (header, parsed) = text_blocks::parse(&raw);
             let public_header = match serde_json::from_str::<Value>(header) {
@@ -741,6 +750,21 @@ impl AgentRun {
                 },
             }
         }
+    }
+
+    /// Без ліміту часу зациклена модель працювала б до ліміту кроків. Правка файлу між
+    /// однаковими викликами (тест → правка → тест) скидає лічильник.
+    fn stuck(&self) -> bool {
+        let Some(last) = self.steps.last() else { return false };
+        let same = |step: &&AgentStep| {
+            step.tool == last.tool && step.file_args.as_ref().or(step.args.as_ref()) == last.file_args.as_ref().or(last.args.as_ref())
+        };
+        self.steps[self.step_base.min(self.steps.len())..].iter().rev()
+            .take_while(|step| {
+                !(step.ok && matches!(step.tool.as_deref(), Some("code_edit" | "code_edit_batch" | "write_file")))
+            })
+            .filter(same)
+            .count() >= MAX_REPEATS
     }
 
     fn needs_confirmation(&self) -> bool {
@@ -1057,6 +1081,10 @@ impl Llm for HfLlm<'_> {
                 break (ids, available.min(requested_tokens));
             }
 
+            anyhow::ensure!(
+                prefix.len() <= STEP_PREFIX.len(),
+                "модель не завершила JSON або текстовий блок: контекст ({max_ctx} токенів) заповнено. Жодного незавершеного виклику не виконано. Збільште контекст або розділіть завдання на менші."
+            );
             let user = msgs.get(1).map_or("", |(_, text)| text.as_str());
             let user_tokens = self.tok.encode(user)?.len();
             anyhow::bail!(
@@ -1654,7 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn long_step_extends_once_then_waits_for_resume() {
+    fn long_step_extends_then_waits_for_resume() {
         let dir = tempfile::tempdir().unwrap();
         let mut memory = MemoryStore::new(64);
         let mut env = env(dir.path(), &mut memory);
@@ -1665,7 +1693,7 @@ mod tests {
         assert_eq!(run.drive(&mut llm, &mut env, &Limits::default()), AgentStatus::Answered);
         assert_eq!(llm.calls, 2);
 
-        let mut llm = Slow { step, chunk: step.len() / 3 + 1, from: None, calls: 0 };
+        let mut llm = Slow { step, chunk: step.len() / (MAX_EXTENSIONS + 2) + 1, from: None, calls: 0 };
         let mut run = AgentRun::new("b".into(), "s".into(), "t");
         let status = run.drive(&mut llm, &mut env, &Limits::default());
         assert_eq!(status, AgentStatus::Error);
@@ -1719,5 +1747,28 @@ mod tests {
         assert!(a.contains("2026-12-22 11:30") && a.contains("one"));
         let compact = compact_system_prompt(&specs, "2026-12-22 11:30", "one");
         assert!(compact.contains(r#"{"thought":"...","answer":"..."}"#) && compact.contains("2026-12-22 11:30"));
+    }
+
+    #[test]
+    fn unlimited_task_runs_on_but_a_looping_model_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        let limits = Limits { max_time: Duration::MAX, max_steps: 50, ..Default::default() };
+        let look = r#"{"tool":"list_files","args":{}}"#;
+
+        let mut run = AgentRun::new("loop".into(), "s".into(), "t");
+        run.active_time = Duration::from_secs(30 * 24 * 3600);
+        let status = run.drive(&mut Script(vec![look; 20]), &mut env, &limits);
+        assert_eq!((status, run.steps.len()), (AgentStatus::Error, MAX_REPEATS));
+        assert!(run.answer(status).contains("повторює") && run.resumable(status));
+
+        // Та сама перевірка після кожної правки — звичайна робота.
+        let writes: Vec<String> = (0..8).map(|i| format!(r#"{{"tool":"write_file","args":{{"path":"{i}.md","content":"x"}}}}"#)).collect();
+        let mut script: Vec<&str> = writes.iter().flat_map(|write| [write.as_str(), look]).collect();
+        script.push(r#"{"answer":"ok"}"#);
+        let mut run = AgentRun::new("work".into(), "s".into(), "t");
+        assert_eq!(run.drive(&mut Script(script), &mut env, &limits), AgentStatus::Answered);
+        assert_eq!(run.steps.len(), 17);
     }
 }

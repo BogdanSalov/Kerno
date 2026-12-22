@@ -9,7 +9,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use url::Url;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+/// На повільному комп'ютері перше індексування проєкту триває хвилини.
+const TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
 pub(super) struct Analyzer {
@@ -109,8 +110,15 @@ impl Analyzer {
     }
 
     fn receive(&mut self, deadline: Instant) -> Result<Value> {
-        let message = self.receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("rust-analyzer не відповів: перевірте встановлення, Cargo-проєкт і локальні залежності")?;
+        let message = loop {
+            crate::progress::check()?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.receive.recv_timeout(left.min(Duration::from_millis(250))) {
+                Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                message => break message
+                    .context("rust-analyzer не відповів: перевірте встановлення, Cargo-проєкт і локальні залежності")?,
+            }
+        };
         if message["method"] == "experimental/serverStatus" {
             self.ready = message["params"]["quiescent"].as_bool().unwrap_or(false);
         }
