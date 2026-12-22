@@ -260,7 +260,7 @@ fn roles_routing_and_hf_lora_end_to_end() {
     {
         let r = e.chat("u", q).unwrap();
         assert_eq!(r.model.as_deref(), Some("chat-m"));
-        assert!(e.feedback("u", &r.turn_id, Some(-1), Some(format!("Hello friend, nice day number {i}"))).unwrap());
+        assert!(e.feedback("u", r.turn_id.as_deref().unwrap(), Some(-1), Some(format!("Hello friend, nice day number {i}"))).unwrap());
     }
     let (name, bundle, adapters) = e
         .loaded_hf()
@@ -546,4 +546,29 @@ fn stopping_a_chat_reply_stops_the_model() {
     // Поки модель читає запит, показувати ще нічого, тож відповіді немає зовсім.
     assert!(kerno::progress::with_stream(|_| {}, || true, || e.chat("w", "Привіт")).is_err());
     assert!(e.chat("v", "Ще раз").is_ok());
+}
+
+/// На прості питання про себе відповідає програма, а модель отримує довідку лише тоді, коли питають про Kerno.
+#[test]
+fn kerno_knows_itself_and_pays_for_it_only_when_asked() {
+    let work = std::env::temp_dir().join(format!("kerno-about-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let hf = model_dir("about");
+    let model = hf.file_name().unwrap().to_string_lossy().into_owned();
+    let mut e = engine(&work, Some(hf.clone()));
+
+    let r = e.chat("u~a", "Яка ти модель?").unwrap();
+    assert!(r.reply.contains("Kerno") && r.reply.contains(&model), "{}", r.reply);
+    assert_eq!((r.stats.generated_tokens, r.stats.prefill_tokens, r.turn_id), (0, 0, None));
+
+    let read = |e: &mut Engine, chat: &str, text: &str| e.chat(chat, text).unwrap().stats.prefill_tokens;
+    let plain = read(&mut e, "u~b", "Who is he??");
+    let about = read(&mut e, "u~c", "Who are you?");
+    assert!(plain < 40, "у звичайному запиті немає довідки: {plain}");
+    assert!(about > plain + 40, "{about} проти {plain}");
+    // Відповідь програми лишається в діалозі, тож модель розуміє уточнення.
+    assert!(read(&mut e, "u~a", "Who is he??") > plain);
+    for dir in [work, hf] {
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

@@ -9,7 +9,7 @@
 //!   GET    /api/hello              впізнати сервер у мережі (без коду доступу)
 //!   GET    /api/pairing            адреси, код доступу й QR (лише з цього комп'ютера)
 //!   GET    /api/info               параметри моделі, пам'ять, порівняння стану з Transformer
-//!   POST   /api/dispatch           {"user_id", "message", "workspace", "model"} → кому віддати повідомлення: {"agent": bool, "helper"}
+//!   POST   /api/dispatch           {"user_id", "message", "workspace", "model"} → кому віддати повідомлення: {"agent": bool, "helper"} або {"repo": {"url", "task"}}
 //!   POST   /api/chat               {"user_id": "...", "message": "...", "model": "auto|chat|code|<ім'я>"}
 //!   POST   /api/session/end        {"user_id": "..."}  → консолідація пам'яті («сон»)
 //!   GET    /api/memory?user_id=... факти з довготривалої пам'яті
@@ -30,7 +30,8 @@
 //!   GET    /api/models             моделі з теки models_dir (kerno.toml), активна модель, ролі chat/code
 //!   POST   /api/models/select      {"name": "..."} — завантажити іншу модель на льоту
 //!   GET    /api/projects           проєкти на сервері: [{"name", "workspace"}]
-//!   POST   /api/projects           {"name": "Мій сайт"} — створити проєкт; теку для нього вибирає сервер
+//!   POST   /api/projects           {"name": "Мій сайт" | "https://github.com/owner/repo"} — створити проєкт або відкрити репозиторій; теку вибирає сервер
+//!   POST   /api/projects/update    {"workspace"} — оновити проєкт, завантажений з GitHub
 //!   GET    /api/workspace?user_id= проєкт коду чату (user_id = "user~chat" — окремий чат)
 //!   POST   /api/workspace          {"user_id", "path": "назва проєкту" | "/abs/dir" | null} — задати проєкт для чату
 
@@ -42,6 +43,7 @@ use axum::extract::{Query, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 
 mod access;
+mod awake;
 mod files;
 mod github;
 mod jobs;
@@ -327,6 +329,7 @@ struct AppState {
 /// Хто й де може вибирати workspace для агента з чату.
 struct WorkspacePolicy {
     projects: kerno::projects::Projects,
+    repos: kerno::repos::Repos,
     allow_cmd: Vec<String>,
     cmd_timeout: std::time::Duration,
     cmd_max_time: std::time::Duration,
@@ -713,6 +716,10 @@ async fn choose_helper(
 ) -> anyhow::Result<Option<kerno::agent::AgentProfile>> {
     use github::AttachmentKind;
     use kerno::agent::{dispatch, docs, AgentProfile};
+    // На питання про себе чат відповідає без моделі, навіть посеред роботи помічника.
+    if kerno::about::topic(message).is_some() {
+        return Ok(None);
+    }
     let info = match st.engine.try_lock() {
         Ok(engine) => engine.info(),
         Err(_) => st.model_info.read().map_err(|_| anyhow::anyhow!("стан моделі недоступний"))?.clone(),
@@ -773,6 +780,10 @@ async fn dispatch(
     Extension(origin): Extension<access::Origin>,
     Json(r): Json<DispatchReq>,
 ) -> Result<impl IntoResponse, AppError> {
+    // Спершу клієнт відкриває репозиторій як проєкт, а потім окремо надсилає завдання, якщо воно є.
+    if let Some((repo, task)) = kerno::repos::Repo::from_message(&r.message) {
+        return Ok(Json(serde_json::json!({ "agent": false, "helper": null, "repo": { "url": repo.url(), "task": task } })));
+    }
     let helper = choose_helper(&st, &r.user_id, &r.message, r.workspace.as_deref(), r.model.as_deref(), origin.is_local()).await?;
     if let Ok(mut last) = st.last_helper.lock() {
         if last.len() > 1000 {
@@ -870,10 +881,60 @@ async fn list_projects(State(st): State<AppState>) -> Result<impl IntoResponse, 
 #[derive(Deserialize)]
 struct ProjectReq {
     name: String,
+    /// Не чекати завантаження репозиторію до кінця, а повертати `{"pending": true, "message"}`: клієнт повторює запит.
+    #[serde(default)]
+    progress: bool,
 }
 
-async fn create_project(State(st): State<AppState>, Json(r): Json<ProjectReq>) -> Result<impl IntoResponse, AppError> {
-    Ok(Json(tokio::task::spawn_blocking(move || st.workspaces.projects.create(&r.name)).await??))
+async fn create_project(
+    State(st): State<AppState>,
+    Extension(origin): Extension<access::Origin>,
+    headers: HeaderMap,
+    Json(r): Json<ProjectReq>,
+) -> Result<Response, AppError> {
+    use kerno::repos::{looks_like_link, Login, Repo};
+    if let Some(repo) = Repo::parse(&r.name) {
+        // Вхід власника у GitHub доступний лише програмам і вебчату на цьому комп'ютері.
+        let local = origin.is_local() && github::check_local_request(&headers).is_ok();
+        let login = if local { Login::Owner } else { Login::Anonymous };
+        return repo_response(st.workspaces.repos.open(repo, login, repo_wait(r.progress)).await);
+    }
+    if looks_like_link(&r.name) {
+        return Err(anyhow::anyhow!("потрібне посилання на сам репозиторій GitHub, наприклад https://github.com/owner/repo").into());
+    }
+    Ok(Json(tokio::task::spawn_blocking(move || st.workspaces.projects.create(&r.name)).await??).into_response())
+}
+
+#[derive(Deserialize)]
+struct ProjectUpdateReq {
+    workspace: String,
+    #[serde(default)]
+    progress: bool,
+}
+
+/// Оновлює проєкт із GitHub. Лише зі списку: довільну теку на комп'ютері так не змінити.
+async fn update_project(State(st): State<AppState>, Json(r): Json<ProjectUpdateReq>) -> Result<Response, AppError> {
+    let policy = st.workspaces.clone();
+    let (project, dir) = tokio::task::spawn_blocking(move || {
+        let project = policy.projects.list().into_iter().find(|p| p.workspace == r.workspace);
+        let project = project.ok_or_else(|| anyhow::anyhow!("такого проєкту немає у списку"))?;
+        let dir = policy.projects.resolve(&project.workspace, false)?;
+        anyhow::Ok((project, dir))
+    }).await??;
+    repo_response(st.workspaces.repos.update(project, dir, repo_wait(r.progress)).await)
+}
+
+fn repo_wait(progress: bool) -> Option<std::time::Duration> {
+    progress.then_some(std::time::Duration::from_secs(1))
+}
+
+fn repo_response(progress: kerno::repos::Progress) -> Result<Response, AppError> {
+    use kerno::repos::Progress;
+    match progress {
+        Progress::Running(message) => Ok(Json(serde_json::json!({ "pending": true, "message": message })).into_response()),
+        Progress::Done(Ok(opened), _) => Ok(Json(opened).into_response()),
+        Progress::Done(Err(error), _) => Err(anyhow::anyhow!(error).into()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -945,6 +1006,11 @@ async fn agent_resume(
         e.agent_resume(&r.user_id, &r.run_id)
     })?;
     Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?)
+}
+
+/// Чи можна зараз перезапустити сервер, не обірвавши відповіді: це питає update.sh.
+async fn activity(State(st): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({ "active": st.jobs.active() }))
 }
 
 async fn agent_stop(State(st): State<AppState>, Json(r): Json<UserReq>) -> impl IntoResponse {
@@ -1151,6 +1217,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let workspace_root = std::path::absolute(settings.workspace_root.as_deref().unwrap_or(std::path::Path::new(kerno::projects::DEFAULT_ROOT)))?;
     tracing::info!("проєкти: {}", workspace_root.display());
+    let projects = kerno::projects::Projects { root: workspace_root, extra: settings.workspace_roots.clone() };
     let host = args.host.as_deref().unwrap_or(if args.lan || settings.server.lan { "0.0.0.0" } else { "127.0.0.1" });
     let addr: SocketAddr = format!("{host}:{}", args.port).parse()?;
     anyhow::ensure!(!args.lan || !addr.ip().is_loopback(), "--lan несумісний з локальною адресою --host {host}");
@@ -1392,7 +1459,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let jobs = Arc::new(jobs::Jobs::default());
+    let jobs = Arc::new(jobs::Jobs::new(awake::Awake::system()));
     // Відкриті маршрути: сторінка чату без даних, перевірка й упізнавання сервера.
     let open = Router::new()
         .route(
@@ -1421,6 +1488,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/agent/stop", post(agent_stop))
         .route("/api/agent/undo", post(agent_undo))
         .route("/api/agent/job", get(agent_job))
+        .route("/api/activity", get(activity))
         .route("/api/agent/tool", post(agent_tool))
         .route("/api/files", get(files::list).delete(files::remove)
             .post(files::upload).layer(axum::extract::DefaultBodyLimit::max(kerno::agent::docs::MAX_FILE as usize)))
@@ -1428,6 +1496,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/models", get(list_models))
         .route("/api/models/select", post(select_model))
         .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/update", post(update_project))
         .route("/api/workspace", get(get_workspace).post(set_workspace))
         .with_state(AppState {
             jobs: jobs.clone(),
@@ -1456,7 +1525,8 @@ async fn main() -> anyhow::Result<()> {
                 loading: std::sync::atomic::AtomicBool::new(false),
             }),
             workspaces: Arc::new(WorkspacePolicy {
-                projects: kerno::projects::Projects { root: workspace_root, extra: settings.workspace_roots.clone() },
+                repos: kerno::repos::Repos::new(projects.clone()),
+                projects,
                 allow_cmd: args.agent_allow_cmd.clone(),
                 cmd_timeout: std::time::Duration::from_secs(args.agent_cmd_timeout.max(1)),
                 cmd_max_time: seconds_or_unlimited(args.agent_cmd_max_time),

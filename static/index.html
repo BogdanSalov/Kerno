@@ -99,6 +99,7 @@
       <option value="">Без проєкту</option>
       <option value="+">+ Новий проєкт…</option>
     </select></label>
+    <button id="projectUpdate" hidden title="Завантажити нові коміти з GitHub">Оновити з GitHub</button>
     <label id="webLabel" title="Пошук через SearXNG перед відповіддю"><input type="checkbox" id="webSearch" disabled> Пошук в інтернеті</label>
     <button id="phone" hidden title="Відкрити цей чат на телефоні чи іншому комп'ютері">📱 Телефон</button>
     <button id="end" title="Консолідація пам'яті та скидання стану діалогу">Завершити сесію</button>
@@ -135,7 +136,8 @@
 </dialog>
 <dialog id="projectDialog">
   <h2>Новий проєкт</h2>
-  <form id="projectForm"><input id="projectName" class="name" aria-label="Назва проєкту" placeholder="Назва, наприклад «Мій сайт»" maxlength="100" autocomplete="off"><button class="primary">Створити</button></form>
+  <form id="projectForm"><input id="projectName" class="name" aria-label="Назва проєкту" placeholder="Назва або посилання на GitHub" maxlength="300" autocomplete="off"><button class="primary" id="projectCreate">Створити</button></form>
+  <p id="projectStatus" role="status"></p>
   <p class="error" id="projectError" role="alert"></p>
   <button id="projectClose">Скасувати</button>
 </dialog>
@@ -378,8 +380,8 @@ function renderChat(box, r) {
   for (const warning of r.warnings || []) box.appendChild(el("div", "cut", "⚠ " + warning));
   box.appendChild(speedLine(r.stats));
   if (r.web) box.appendChild(sources(r.web));
-  box.appendChild(feedbackBar(r.turn_id));
-  box.appendChild(details(r));
+  // Без turn_id відповіла сама програма: оцінювати й пояснювати роботу моделі нічого.
+  if (r.turn_id) box.append(feedbackBar(r.turn_id), details(r));
   loadFacts();
 }
 
@@ -732,7 +734,7 @@ async function loadProjects() {
   const select = $("project");
   const r = await api("/api/projects").catch(() => null);
   if (!r) return;
-  const options = r.projects.map(p => { const o = el("option", "", p.name); o.value = p.workspace; return o; });
+  const options = r.projects.map(p => { const o = el("option", "", p.name); o.value = p.workspace; o.dataset.repo = p.repo || ""; return o; });
   select.replaceChildren(select.options[0], ...options, select.options[select.options.length - 1]);
   // Проєкт могли прибрати на сервері.
   if (savedProject() && !r.projects.some(p => p.workspace === savedProject())) {
@@ -740,9 +742,44 @@ async function loadProjects() {
     localStorage.setItem(projectKey(), "");
   }
   select.value = savedProject() ?? "";
+  showUpdate();
 }
+const showUpdate = () => { $("projectUpdate").hidden = !$("project").selectedOptions[0]?.dataset.repo; };
+// Завантаження може тривати хвилини, тож сервер щосекунди повідомляє, скільки готово. Воно належить серверу:
+// після обриву зв'язку той самий запит приєднується до нього.
+async function openProject(path, body, status) {
+  for (let lost = 0;;) {
+    let r;
+    try {
+      r = await api(path, { method: "POST", body: JSON.stringify({ ...body, progress: true }) });
+      lost = 0;
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+      if (++lost > 5) throw new Error("Немає з’єднання з сервером.");
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      continue;
+    }
+    if (!r.pending) return r;
+    status(r.message);
+  }
+}
+$("projectUpdate").onclick = async () => {
+  const workspace = $("project").value;
+  const note = add("sys", "Звертаюся до GitHub…");
+  $("projectUpdate").disabled = true;
+  try {
+    note.textContent = (await openProject("/api/projects/update", { workspace }, text => { note.textContent = text; })).message;
+  } catch (err) {
+    note.textContent = "Не вдалося оновити проєкт: " + err.message;
+  }
+  $("projectUpdate").disabled = false;
+};
 $("project").addEventListener("change", () => {
-  if ($("project").value !== "+") return localStorage.setItem(projectKey(), $("project").value);
+  if ($("project").value !== "+") {
+    localStorage.setItem(projectKey(), $("project").value);
+    showUpdate();
+    return;
+  }
   $("project").value = savedProject() ?? "";
   $("projectName").value = "";
   $("projectError").textContent = "";
@@ -750,13 +787,17 @@ $("project").addEventListener("change", () => {
 });
 $("projectForm").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const key = projectKey();
+  $("projectCreate").disabled = true;
   try {
-    const p = await api("/api/projects", { method: "POST", body: JSON.stringify({ name: $("projectName").value }) });
-    localStorage.setItem(projectKey(), p.workspace);
+    const p = await openProject("/api/projects", { name: $("projectName").value }, text => { $("projectStatus").textContent = text; });
+    localStorage.setItem(key, p.workspace);
     $("projectDialog").close();
     await loadProjects();
-    add("sys", `Проєкт «${p.name}» створено. Kerno працює з ним у цьому чаті.`);
+    add("sys", p.message || `Проєкт «${p.name}» створено. Kerno працює з ним у цьому чаті.`);
   } catch (err) { $("projectError").textContent = "Не вдалося створити: " + err.message; }
+  $("projectStatus").textContent = "";
+  $("projectCreate").disabled = false;
 });
 $("projectName").oninput = () => { $("projectError").textContent = ""; };
 $("projectClose").onclick = () => $("projectDialog").close();
@@ -766,21 +807,33 @@ $("f").addEventListener("submit", async (e) => {
   e.preventDefault();
   if ($("send").disabled) return;
   const text = $("text").value.trim();
-  if (!text) return;
+  if (text) await sendMessage(text);
+});
+async function sendMessage(text) {
   const length = [...text].length;
   if (length > MAX_MESSAGE) {
     add("sys", `Повідомлення задовге: ${length} символів, а сервер приймає до ${MAX_MESSAGE}. Скоротіть його або надішліть частинами.`);
     return;
   }
-  $("text").value = "";
+  if ($("text").value.trim() === text) $("text").value = "";
   add("user", text);
   $("send").disabled = true;
   const model = $("messageModel").value;
   const pending = add("bot", "…");
   const web_search = $("webSearch").checked && !$("webSearch").disabled;
+  const key = projectKey();
+  let next = null;
   try {
     // Звичайна відповідь чи робота з інструментами, вирішує сервер.
     const route = await api("/api/dispatch", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model, workspace: workspace() }) });
+    if (route.repo) {
+      const p = await openProject("/api/projects", { name: route.repo.url }, message => { pending.textContent = message; });
+      localStorage.setItem(key, p.workspace);
+      await loadProjects();
+      pending.textContent = p.message;
+      next = route.repo.task;
+      return;
+    }
     if (route.agent) {
       pending.replaceChildren();
       renderAgent(pending, await runAgent("/api/agent", {user_id: user(), message: text, model, web_search, helper: route.helper, workspace: workspace()}, pending));
@@ -792,8 +845,10 @@ $("f").addEventListener("submit", async (e) => {
   } finally {
     $("send").disabled = false;
     $("text").focus();
+    // Те, що просили зробити з репозиторієм, виконується вже в новому проєкті.
+    if (next) sendMessage(next);
   }
-});
+}
 $("text").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("f").requestSubmit(); }
 });

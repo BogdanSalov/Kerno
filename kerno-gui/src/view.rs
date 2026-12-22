@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::api::{self, Client, Event, Feedback};
 use crate::text::{diff, duration, fmt_num, human_size, rich_text, Step};
 use crate::theme::{dot, palette, quiet, working};
-use crate::{now, project_name, App, Bot, Chat, ChatState, Conn, Dialog, Drawer, Msg, SideTab};
+use crate::{now, project_name, App, Bot, Chat, ChatState, Conn, Dialog, Drawer, Msg, Project, SideTab};
 
 /// Найбільша ширина розмови: довші рядки важко читати.
 const COLUMN: f32 = 820.0;
@@ -374,14 +374,16 @@ impl App {
         // Теки поза списком, з якими чати вже працюють, теж лишаються під рукою.
         let mut projects = self.projects.clone();
         for ws in self.chats.iter().map(|c| &c.workspace) {
-            if !ws.is_empty() && !projects.iter().any(|p| p.1 == *ws) {
-                projects.push((project_name(ws).to_owned(), ws.clone()));
+            if !ws.is_empty() && !projects.iter().any(|p| p.workspace == *ws) {
+                projects.push(Project { name: project_name(ws).to_owned(), workspace: ws.clone(), github: false });
             }
         }
         let p = palette(ui);
         let error = status.and_then(Result::err);
         let label = RichText::new(format!("📁 {} ⏷", if current.is_empty() { "Проєкт" } else { project_name(&current) }));
-        let (mut chosen, mut create) = (None, None);
+        let (mut chosen, mut create, mut update) = (None, None, false);
+        let github = projects.iter().any(|p| p.github && p.workspace == current);
+        let updating = self.updating;
         let first = self.project_menu.is_none();
         let (button, popup) = menu(if error.is_some() { label.color(p.err) } else { label })
             .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside))
@@ -393,7 +395,7 @@ impl App {
                         if ui.add(egui::Button::selectable(current.is_empty(), "Без проєкту")).clicked() {
                             chosen = Some(String::new());
                         }
-                        for (name, ws) in &projects {
+                        for Project { name, workspace: ws, .. } in &projects {
                             let row = ui.add(egui::Button::selectable(*ws == current, name.as_str()).truncate());
                             if row.clicked() {
                                 chosen = Some(ws.clone());
@@ -404,10 +406,13 @@ impl App {
                         }
                     });
                 });
+                if github && ui.add_enabled(!updating, egui::Button::new(if updating { "Оновлюю…" } else { "Оновити з GitHub" })).clicked() {
+                    update = true;
+                }
                 ui.separator();
                 ui.label("Новий проєкт");
                 ui.horizontal(|ui| {
-                    let field = ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Назва").desired_width(ui.available_width() - 90.0));
+                    let field = ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Назва або посилання на GitHub").desired_width(ui.available_width() - 90.0));
                     if first {
                         field.request_focus();
                     }
@@ -419,6 +424,9 @@ impl App {
                         create = Some(form.name.trim().to_owned());
                     }
                 });
+                if form.creating && form.name.contains("github.com") {
+                    ui.label(RichText::new("Завантажую репозиторій…").small().weak());
+                }
                 if let Some(e) = form.error.as_ref().or(error.as_ref()) {
                     ui.label(RichText::new(e).small().color(p.err));
                 }
@@ -442,6 +450,9 @@ impl App {
             self.project_menu = None;
         } else if first {
             self.refresh_projects(&ctx);
+        }
+        if update {
+            self.update_project(&ctx, current.clone());
         }
         if let Some(name) = create {
             self.create_project(&ctx, name);

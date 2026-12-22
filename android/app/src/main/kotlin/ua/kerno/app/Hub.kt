@@ -47,7 +47,10 @@ class Hub(context: Context) {
     val uploads = mutableListOf<Upload>()
 
     /** Вибрані, поки додаток ще не підключився: система могла закрити його під вікном вибору. */
-    private val waiting = mutableListOf<Uri>()
+    private val waiting = mutableListOf<() -> Picked>()
+
+    /** Текст із «Поділитися», який ще не показано в чаті; порожній, якщо поділилися лише файлами. */
+    var shared: String? = null
 
     /** Відповіді, які просили зупинити, але сервер був недоступний. */
     private val unstopped = HashSet<Call>()
@@ -66,6 +69,11 @@ class Hub(context: Context) {
     var user: String
         get() = prefs.getString("user", null) ?: "default"
         set(value) = prefs.edit().putString("user", value.filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "-_" }.ifEmpty { "default" }).apply()
+
+    /** Згода надсилати звук службі розпізнавання мови, коли телефон не вміє розпізнавати сам. */
+    var speechOnline: Boolean
+        get() = prefs.getBoolean("speech_online", false)
+        set(value) = prefs.edit().putBoolean("speech_online", value).apply()
 
     /** Останній сервер: до нього підключаємося під час запуску. */
     val last: Server?
@@ -118,7 +126,7 @@ class Hub(context: Context) {
             info = data.first
             models = data.second
             resumeAll()
-            sendFiles(waiting.toList().also { waiting.clear() })
+            upload(waiting.toList().also { waiting.clear() })
         }
         done(result.map { it.first })
     }
@@ -222,12 +230,36 @@ class Hub(context: Context) {
         reply.stage = "Kerno думає…"
         calls[reply] = call
         changed(chat)
-        background({ client.route(body) }) { result ->
+        val update = { status: String ->
+            main.post {
+                if (calls[reply] === call) {
+                    reply.stage = status
+                    listener?.progress(chat, reply)
+                }
+            }
+            Unit
+        }
+        background({
+            val route = client.route(body)
+            route to route.repo?.let { client.createProject(it, call, update) }
+        }) { result ->
             // Поки сервер вирішував, повідомлення зупинили або чат видалили.
             if (calls[reply] !== call) return@background
             calls -= reply
             reply.live = false
-            result.onSuccess { helper ->
+            result.onSuccess { (route, project) ->
+                if (project != null) {
+                    chat.workspace = project.optString("workspace")
+                    chat.updated = System.currentTimeMillis()
+                    reply.stage = ""
+                    reply.text = project.optString("message")
+                    changed(chat)
+                    listener?.infoChanged()
+                    // Те, що просили зробити з репозиторієм, виконується вже в новому проєкті.
+                    route.task?.let { send(chat, it) }
+                    return@background
+                }
+                val helper = route.helper
                 reply.agent = helper != null
                 if (helper != null) body.put("helper", helper)
                 run(chat, reply, if (helper != null) "/api/agent" else "/api/chat", body)
@@ -354,6 +386,7 @@ class Hub(context: Context) {
             message.stage = ""
             message.error = "Зупинено"
             changed(chat)
+            network.execute(call::cancel)
             return
         }
         val client = current()
@@ -407,23 +440,36 @@ class Hub(context: Context) {
 
     // ---------- Файли: копії лежать на комп'ютері, спільні для всіх чатів ----------
 
-    fun sendFiles(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+    fun sendFiles(uris: List<Uri>) = upload(uris.map { uri -> { picked(resolver, uri) } })
+
+    /** Приймає те, чим поділилися. Задовгий для повідомлення текст стає файлом. */
+    fun receive(what: Shared) {
+        sendFiles(what.files)
+        val long = what.text.length > MAX_MESSAGE
+        if (long) {
+            val bytes = what.text.toByteArray()
+            upload(listOf { Picked(textFileName(what.text), bytes.size.toLong()) { bytes.inputStream() } })
+        }
+        shared = listOfNotNull(shared?.ifEmpty { null }, what.text.takeIf { it.isNotEmpty() && !long }).joinToString("\n\n")
+    }
+
+    private fun upload(files: List<() -> Picked>) {
+        if (files.isEmpty()) return
         val asked = server ?: run {
-            waiting += uris
+            waiting += files
             return
         }
         val client = client(asked)
         val user = user
-        for (uri in uris) {
+        for (file in files) {
             val upload = Upload()
             uploads += upload
-            uploader.execute { send(client, user, uri, upload) }
+            uploader.execute { send(client, user, file, upload) }
         }
         listener?.uploadsChanged()
     }
 
-    private fun send(client: Client, user: String, uri: Uri, upload: Upload) {
+    private fun send(client: Client, user: String, open: () -> Picked, upload: Upload) {
         fun show(change: Upload.() -> Unit) = main.post {
             if (upload in uploads) {
                 upload.change()
@@ -431,7 +477,7 @@ class Hub(context: Context) {
             }
         }
         if (upload.call.cancelled) return
-        val file = picked(resolver, uri)
+        val file = open()
         show { text = "Надсилаю «${file.name}»…" }
         val result = runCatching {
             if ((file.size ?: 0) > Client.MAX_FILE) throw ServerError(Client.TOO_BIG)
@@ -493,5 +539,8 @@ class Hub(context: Context) {
 
     companion object {
         const val BUILTIN = "(вбудована)"
+
+        /** Стільки символів сервер приймає в одному повідомленні. */
+        const val MAX_MESSAGE = 4000
     }
 }

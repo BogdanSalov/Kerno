@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 /// Відповіді фонових запитів.
 pub enum Event {
     /// Сервер вирішив, хто виконає повідомлення; `body` — готовий запит.
-    Routed { chat: String, idx: usize, body: Value, res: Result<Option<Value>, String> },
+    Routed { chat: String, idx: usize, body: Value, res: Result<Route, String> },
+    /// Репозиторій GitHub відкрито як проєкт; `task` — що зробити далі.
+    RepoOpened { chat: String, idx: usize, task: Option<String>, res: Result<Value, String> },
     Progress { chat: String, idx: usize, event: Value },
     Chat { chat: String, idx: usize, res: Result<Value, String> },
     /// Відповідь агента (нове завдання або продовження після підтвердження).
@@ -44,10 +46,19 @@ pub enum Event {
     /// Проєкти на сервері.
     Projects(Result<Value, String>),
     ProjectCreated { chat: String, res: Result<Value, String> },
+    ProjectUpdated(Result<Value, String>),
     /// Список моделей сервера.
     Models(Result<Value, String>),
     /// Результат перемикання моделі.
     ModelSelected { name: String, res: Result<Value, String> },
+}
+
+/// Що робити з повідомленням.
+pub enum Route {
+    Chat,
+    Agent(Value),
+    /// Відкрити репозиторій GitHub, а потім виконати `task`.
+    Repo { url: String, task: Option<String> },
 }
 
 #[derive(Clone)]
@@ -70,6 +81,8 @@ impl StreamError {
         }
     }
 }
+
+const NO_CONNECTION: &str = "немає з'єднання з сервером";
 
 #[derive(Clone)]
 pub struct Client {
@@ -99,7 +112,7 @@ impl Client {
     }
 
     fn handle(resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, String> {
-        let mut resp = resp.map_err(|e| format!("немає з'єднання з сервером: {e}"))?;
+        let mut resp = resp.map_err(|e| format!("{NO_CONNECTION}: {e}"))?;
         let status = resp.status();
         let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -265,12 +278,16 @@ impl Client {
         }
     }
 
-    /// Кому сервер віддає повідомлення: Some(помічник) — агентові, None — звичайній відповіді.
-    pub fn route(&self, body: &Value) -> Result<Option<Value>, String> {
+    /// Кому сервер віддає повідомлення.
+    pub fn route(&self, body: &Value) -> Result<Route, String> {
         match self.post("/api/dispatch", body) {
-            Ok(route) => Ok((route["agent"] == true).then(|| route["helper"].clone())),
+            Ok(route) => Ok(match route["repo"]["url"].as_str() {
+                Some(url) => Route::Repo { url: url.into(), task: route["repo"]["task"].as_str().map(str::to_owned) },
+                None if route["agent"] == true => Route::Agent(route["helper"].clone()),
+                None => Route::Chat,
+            }),
             // Старіший сервер ще не вміє розподіляти повідомлення.
-            Err(error) if error.starts_with("404") => Ok(None),
+            Err(error) if error.starts_with("404") => Ok(Route::Chat),
             Err(error) => Err(error),
         }
     }
@@ -292,9 +309,36 @@ impl Client {
         self.get("/api/projects")
     }
 
-    /// Теку для проєкту вибирає сервер.
-    pub fn create_project(&self, name: &str) -> Result<Value, String> {
-        self.post("/api/projects", &json!({ "name": name }))
+    /// Створює проєкт за назвою або відкриває репозиторій GitHub за посиланням. Теку вибирає сервер.
+    pub fn create_project(&self, name: &str, cancel: Option<&AtomicBool>, update: impl FnMut(&str)) -> Result<Value, String> {
+        self.follow_project("/api/projects", json!({ "name": name, "progress": true }), cancel, update)
+    }
+
+    /// Завантажує нові коміти проєкту з GitHub.
+    pub fn update_project(&self, workspace: &str) -> Result<Value, String> {
+        self.follow_project("/api/projects/update", json!({ "workspace": workspace, "progress": true }), None, |_| {})
+    }
+
+    /// Завантаження може тривати хвилини, тож сервер щосекунди повідомляє, скільки готово. Воно належить серверу:
+    /// після обриву зв'язку той самий запит приєднується до нього.
+    fn follow_project(&self, path: &str, body: Value, cancel: Option<&AtomicBool>, mut update: impl FnMut(&str)) -> Result<Value, String> {
+        let mut lost = 0;
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("Зупинено".into());
+            }
+            match self.post(path, &body) {
+                Ok(v) if v["pending"] == true => {
+                    lost = 0;
+                    update(v["message"].as_str().unwrap_or_default());
+                }
+                Err(e) if e.starts_with(NO_CONNECTION) && lost < 5 => {
+                    lost += 1;
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                other => return other,
+            }
+        }
     }
 
     pub fn tool(&self, user: &str, tool: &str, args: Value) -> Result<Value, String> {
@@ -653,6 +697,36 @@ mod tests {
         assert_eq!(speed_line(&json!({"generated_tokens":81, "tokens_per_second":3.04, "millis":27_300})), "3,0 ток/с · 81 токен · 27 с");
         assert_eq!(speed_line(&json!({"tokens":1, "tokens_per_second":null})), "");
         assert_eq!(speed_line(&json!({"generated_tokens":80, "millis":27_300})), "");
+    }
+
+    #[test]
+    fn a_repository_is_followed_until_it_is_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [json!({"pending":true, "message":"45%"}), json!({"name":"app", "workspace":"app", "message":"Завантажено"})] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    request.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                request.read_exact(&mut vec![0; length]).unwrap();
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut seen = Vec::new();
+        let project = Client::new(&address.to_string(), 5).create_project("https://github.com/acme/app", None, |text| seen.push(text.to_owned())).unwrap();
+        assert_eq!((project["workspace"].as_str(), seen), (Some("app"), vec!["45%".to_owned()]));
+        server.join().unwrap();
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //!   cargo xtask android           лише Android-додаток: target/dist/kerno-android.apk
 //!
 //! Образ містить release-бінарники kerno, kerno-tools і kerno-gui, kerno.toml (з kerno.toml.example),
-//! Android-додаток kerno-android.apk, configs/, порожні models/, data/ і projects/, скрипти запуску та README. Моделі не включаються:
+//! Android-додаток kerno-android.apk, configs/, порожні models/, data/ і projects/, скрипти запуску й оновлення та README. Моделі не включаються:
 //! їх кладуть у models/ (кожна модель — окрема підтека).
 
 mod android;
@@ -242,8 +242,10 @@ fn dist(o: &Opts) -> Result<(), String> {
     }
     write(&out.join("models").join("README.txt"), MODELS_NOTE)?;
     let pk = root.join("packaging");
-    for f in ["README.md", "start.sh", "server.sh"] {
+    for f in ["README.md", "common.sh", "start.sh", "server.sh", "autostart.sh", "update.sh"] {
         let dst = out.join(f);
+        // Новий файл, а не запис поверх: bash дочитує скрипт під час роботи, а start.sh може бути запущений.
+        let _ = fs::remove_file(&dst);
         fs::copy(pk.join(f), &dst).map_err(|e| format!("packaging/{f}: {e}"))?;
         if f.ends_with(".sh") {
             make_executable(&dst)?;
@@ -261,6 +263,7 @@ fn dist(o: &Opts) -> Result<(), String> {
         }
     }
     let _ = fs::copy(root.join("LICENSE"), out.join("LICENSE"));
+    write(&out.join(SOURCE), &source(&root, o))?;
 
     // 3. Архів без вмісту models/, data/ і projects/ (там можуть бути моделі, дані й проєкти користувача).
     if o.archive && o.out.is_none() {
@@ -268,6 +271,8 @@ fn dist(o: &Opts) -> Result<(), String> {
         let tgz = parent.join(format!("{name}.tar.gz"));
         let mut tar = Command::new("tar");
         tar.current_dir(parent).arg("czf").arg(&tgz).args(["data", "projects"].map(|d| format!("--exclude={name}/{d}/*")));
+        // Шлях до репозиторію потрібен лише на цьому комп'ютері.
+        tar.arg(format!("--exclude={name}/{SOURCE}"));
         // Підтеки models/ (самі моделі) не пакуємо, а підказку й порожню теку — так.
         for e in fs::read_dir(out.join("models")).into_iter().flatten().flatten() {
             if e.path().is_dir() {
@@ -278,7 +283,7 @@ fn dist(o: &Opts) -> Result<(), String> {
         eprintln!("архів: {}", tgz.display());
     }
     eprintln!(
-        "\nГотово: {}\n  1. Покладіть моделі в models/ (кожна — окрема підтека).\n  2. Запуск: ./start.sh (сервер + вікно чату) або ./server.sh (лише сервер, чат у браузері).",
+        "\nГотово: {}\n  1. Покладіть моделі в models/ (кожна — окрема підтека).\n  2. Запуск: ./start.sh (сервер + вікно чату) або ./server.sh (лише сервер, чат у браузері).\n     Вмикати разом із комп'ютером: ./autostart.sh. Оновити: ./update.sh.",
         out.display()
     );
     if apk.is_some() {
@@ -288,6 +293,43 @@ fn dist(o: &Opts) -> Result<(), String> {
         eprintln!("\nУвага: Android-додатка в образі немає. {e}");
     }
     Ok(())
+}
+
+/// Звідки зібрано образ: за цим файлом update.sh знаходить репозиторій і збирає з тими самими параметрами.
+const SOURCE: &str = ".source";
+
+/// Рядки: тека репозиторію, коміт, далі по одному параметру dist.
+fn source(root: &Path, o: &Opts) -> String {
+    let commit = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["describe", "--always", "--dirty", "--abbrev=40", "--exclude=*"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    let mut lines = vec![root.display().to_string(), commit];
+    lines.extend(dist_args(o));
+    lines.join("\n") + "\n"
+}
+
+/// Параметри, що визначають склад образу (без --out і --no-archive).
+fn dist_args(o: &Opts) -> Vec<String> {
+    let flags = [
+        (o.portable, "--portable"),
+        (!o.gui, "--no-gui"),
+        (o.train, "--train"),
+        (o.android == Android::Off, "--no-android"),
+        (o.android == Android::Required, "--android"),
+    ];
+    let mut args: Vec<String> = flags.iter().filter(|(on, _)| *on).map(|(_, flag)| flag.to_string()).collect();
+    for (flag, dir) in [("--android-studio", &o.android_paths.studio), ("--android-sdk", &o.android_paths.sdk)] {
+        if let Some(dir) = dir {
+            args.extend([flag.to_string(), dir.display().to_string()]);
+        }
+    }
+    args
 }
 
 const MODELS_NOTE: &str = "\
@@ -303,6 +345,18 @@ const MODELS_NOTE: &str = "\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_repeats_build_options() {
+        let given = ["--portable", "--no-gui", "--train", "--android", "--android-studio", "/opt/my studio"].map(String::from);
+        let mut all = given.to_vec();
+        all.extend(["--out", "/x", "--no-archive"].map(String::from));
+        assert_eq!(dist_args(&parse(&all).unwrap()), given);
+        // Додані до update.sh параметри стоять після збережених і мають перевагу.
+        let both = ["--no-android", "--android"].map(String::from);
+        assert_eq!(dist_args(&parse(&both).unwrap()), ["--android"]);
+        assert!(dist_args(&parse(&[]).unwrap()).is_empty());
+    }
 
     /// Значення всіх атрибутів `name="…"` у файлі.
     fn attrs(text: &str, name: &str) -> Vec<String> {
