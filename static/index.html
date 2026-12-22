@@ -27,7 +27,7 @@
   .msg.user { align-self:flex-end; background:var(--user); }
   .msg.sys { align-self:center; color:var(--muted); font-size:13px; background:transparent; border-style:dashed; }
   details { margin-top:8px; font-size:12.5px; color:var(--muted); }
-  details ul { margin:4px 0; padding-left:18px; }
+  details ul, details ol { margin:4px 0; padding-left:18px; }
   .tag { display:inline-block; padding:0 7px; border-radius:10px; font-size:12px; border:1px solid var(--border); margin-right:4px; }
   form { display:flex; gap:8px; padding:12px 18px; border-top:1px solid var(--border); }
   textarea { flex:1; resize:none; height:46px; padding:10px; border:1px solid var(--border); border-radius:8px; background:var(--card); }
@@ -93,7 +93,7 @@
       <option value="auto">Авто</option>
       <option value="(вбудована)">Гібрид Kerno</option>
     </select></label>
-    <label id="webLabel" title="Пошук через SearXNG перед відповіддю"><input type="checkbox" id="webSearch" disabled> Пошук в інтернеті</label>
+    <label id="webLabel" title="Дозволити пошук, коли він потрібен для відповіді"><input type="checkbox" id="webSearch" disabled> Пошук в інтернеті</label>
     <button id="phone" hidden title="Відкрити цей чат на телефоні чи іншому комп'ютері">📱 Телефон</button>
     <button id="end" title="Консолідація пам'яті та скидання стану діалогу">Завершити сесію</button>
     <button id="clear">Стерти пам'ять</button>
@@ -354,7 +354,8 @@ function sources(web) {
   const box = el("details");
   box.open = true;
   box.appendChild(el("summary", "", `Інтернет: ${web.hits.length} джерел`));
-  const ul = el("ul");
+  // Номер рядка — це номер [n] у відповіді.
+  const ul = el("ol");
   for (const h of web.hits) {
     const li = el("li");
     if (/^https?:\/\//.test(h.url)) {
@@ -364,8 +365,8 @@ function sources(web) {
     if (h.snippet) li.appendChild(el("div", "", h.snippet.slice(0, 200)));
     ul.appendChild(li);
   }
-  for (const e of web.errors) ul.appendChild(el("li", "", "⚠ " + e));
   box.appendChild(ul);
+  for (const e of web.errors) box.appendChild(el("div", "", "⚠ " + e));
   return box;
 }
 
@@ -788,7 +789,7 @@ $("messageModel").addEventListener("change", loadAdapters);
 async function loadInfo() {
   const i = await api("/api/info");
   $("webSearch").disabled = !i.web_available;
-  $("webLabel").title = i.web_available ? "Пошук через SearXNG перед відповіддю" : "Увімкніть вебпошук на сервері через --web або [web] enabled = true";
+  $("webLabel").title = i.web_available ? "Дозволити пошук: Kerno сам вирішує, чи він потрібен для відповіді" : "Увімкніть вебпошук на сервері через --web або [web] enabled = true";
   const box = $("info");
   box.replaceChildren();
   const p = (t) => box.appendChild(el("div", "", t));

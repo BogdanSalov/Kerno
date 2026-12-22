@@ -523,9 +523,9 @@ pub fn speed_line(s: &Value) -> String {
 pub fn web_diagnostics(web: &Value) -> Vec<String> {
     let Some(hits) = web["hits"].as_array() else { return Vec::new() };
     let mut result = vec![format!("Вебпошук · {} джерел", hits.len())];
-    for hit in hits {
+    for (i, hit) in hits.iter().enumerate() {
         if let Some(url) = hit["url"].as_str() {
-            result.push(format!("{} · {url}", hit["title"].as_str().unwrap_or("Джерело")));
+            result.push(format!("[{}] {} · {url}", i + 1, hit["title"].as_str().unwrap_or("Джерело")));
         }
     }
     if let Some(error) = web["errors"].as_array().and_then(|list| list.first()).and_then(Value::as_str) {

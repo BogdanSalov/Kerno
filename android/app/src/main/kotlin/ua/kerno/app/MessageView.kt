@@ -203,10 +203,11 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
 
     private fun sources(hits: List<JSONObject>) = activity.column {
         put(context.label("Джерела", 14, R.color.muted, bold = true))
-        for (hit in hits) {
+        // Номер джерела — це номер [n] у відповіді.
+        for ((i, hit) in hits.withIndex()) {
             val url = hit.optString("url")
             if (!url.startsWith("https://") && !url.startsWith("http://")) continue
-            put(link(hit.optString("title").ifEmpty { url }) {
+            put(link("${i + 1}. " + hit.optString("title").ifEmpty { url }) {
                 runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
                     .onFailure { activity.toast("Немає програми, яка відкриває посилання") }
             }.apply { setPadding(0, 0, 0, 0) })

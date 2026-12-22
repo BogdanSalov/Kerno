@@ -355,7 +355,7 @@ impl App {
     fn options(&mut self, ui: &mut egui::Ui) {
         self.workspace_menu(ui);
         self.model_menu(ui);
-        if self.web_available() && ui.add(egui::Button::selectable(self.search_web, "Інтернет")).on_hover_text("Шукати джерела в інтернеті").clicked() {
+        if self.web_available() && ui.add(egui::Button::selectable(self.search_web, "Інтернет")).on_hover_text("Дозволити пошук, коли він потрібен для відповіді").clicked() {
             self.search_web = !self.search_web;
             self.focus_input = true;
         }

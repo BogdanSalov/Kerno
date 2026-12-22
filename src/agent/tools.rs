@@ -15,9 +15,8 @@ use super::calc;
 use super::code::CodeConfig;
 use super::tasks::TaskStore;
 use super::undo::Journal;
-use crate::memory::{embed_text, MemoryStore};
-use crate::tensor::cosine;
-use crate::web::{chunk_text, WebClient};
+use crate::memory::MemoryStore;
+use crate::web::{SearchHit, WebClient};
 
 /// Максимум символів результату інструмента, які бачить модель.
 pub const MAX_OBSERVATION: usize = 2000;
@@ -59,14 +58,14 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "web_search",
         args: r#"{"query": "..."}"#,
-        description: "search the internet, returns titles, urls and snippets",
+        description: "search the internet, returns numbered sources with snippets",
         dangerous: false,
         web: true,
         code: false,
     },
     ToolSpec {
         name: "fetch",
-        args: r#"{"url": "https://...", "query": "what to look for (optional)"}"#,
+        args: r#"{"url": "source number or https://...", "query": "what to look for (optional)"}"#,
         description: "download a web page and return its text (the most relevant parts if query is given)",
         dangerous: false,
         web: true,
@@ -289,6 +288,8 @@ pub(super) fn sandbox_file_tool(name: &str) -> bool {
 #[derive(Debug)]
 pub enum ToolOutcome {
     Done(String),
+    /// Знайдені сторінки. Агент нумерує їх і не показує моделі адрес.
+    Found(Vec<SearchHit>),
     Report(super::code::CommandResult),
     /// Дія небезпечна: потрібне підтвердження користувача (опис дії).
     NeedsConfirm(String),
@@ -309,6 +310,11 @@ pub struct ToolEnv<'a> {
     pub code: Option<&'a CodeConfig>,
     /// Куди записувати зміни файлів для відкату (None — власна дія користувача).
     pub journal: Option<Journal>,
+}
+
+/// Результат пошуку для людини, з адресами.
+pub fn found_text(hits: &[SearchHit]) -> String {
+    hits.iter().enumerate().map(|(i, h)| format!("[{}] {}\n{}\n{}", i + 1, h.title, h.url, clip(&h.snippet, 300))).collect::<Vec<_>>().join("\n\n")
 }
 
 fn s_arg<'v>(args: &'v Value, k: &str) -> Result<&'v str> {
@@ -462,21 +468,7 @@ pub fn run_tool(
             if hits.is_empty() {
                 return done("нічого не знайдено".into());
             }
-            done(
-                hits.iter()
-                    .enumerate()
-                    .map(|(i, h)| {
-                        format!(
-                            "[{}] {}\n{}\n{}",
-                            i + 1,
-                            h.title,
-                            h.url,
-                            clip(&h.snippet, 300)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            )
+            Ok(ToolOutcome::Found(hits))
         }
         "fetch" => {
             let w = env
@@ -489,22 +481,7 @@ pub fn run_tool(
                 .and_then(Value::as_str)
                 .filter(|q| !q.trim().is_empty())
             {
-                Some(q) => {
-                    let qe = embed_text(q, 256);
-                    let mut chunks: Vec<(f32, usize, String)> = chunk_text(&text, 400)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, c)| (cosine(&qe, &embed_text(&c, 256)), i, c))
-                        .collect();
-                    chunks.sort_by(|a, b| b.0.total_cmp(&a.0));
-                    chunks.truncate(4);
-                    chunks.sort_by_key(|c| c.1);
-                    chunks
-                        .into_iter()
-                        .map(|c| c.2)
-                        .collect::<Vec<_>>()
-                        .join("\n…\n")
-                }
+                Some(q) => crate::sources::from_page(q, url, &text),
                 None => text,
             };
             done(format!("{title}\n{}", clip(&text, MAX_OBSERVATION - 100)))
@@ -524,9 +501,13 @@ pub fn run_tool(
         }
         "memory_save" => {
             let fact = s_arg(args, "fact")?;
-            let key = format!("agent:{}", fact.to_lowercase());
-            let o = env.memory.write(&key, &clip(fact, 300), true);
-            done(format!("збережено ({o:?})"))
+            // Ім'я, місто, вік мають свій ключ: нове значення замінює старе.
+            let saved: Vec<String> = crate::memory::facts_to_keep(fact).into_iter().map(|(kind, text)| {
+                let (key, multi) = kind.unwrap_or_else(|| (format!("agent:{}", text.to_lowercase()), true));
+                let o = env.memory.write(&key, &clip(&text, 300), multi);
+                format!("збережено ({o:?})")
+            }).collect();
+            done(saved.join("\n"))
         }
         "task_add" | "task_list" | "task_done" | "task_delete" => {
             let mut store = TaskStore::load(&env.tasks_path);

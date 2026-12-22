@@ -7,6 +7,10 @@ use kerno::pipeline::{base_user, sanitize_user, AgentConfig, Engine, EngineConfi
 use kerno::quant::Precision;
 
 fn engine(dir: &Path) -> Engine {
+    engine_web(dir, None)
+}
+
+fn engine_web(dir: &Path, web: Option<kerno::web::WebConfig>) -> Engine {
     Engine::new(EngineConfig {
         seed: 1,
         target_precision: Precision::Int8,
@@ -18,7 +22,7 @@ fn engine(dir: &Path) -> Engine {
         memory_dir: dir.join("memory"),
         checkpoint: None,
         draft_checkpoint: None,
-        web: None,
+        web,
         model_config: kerno::model::Config::preset("tiny", kerno::tokenizer::VOCAB, kerno::pipeline::MEM_DIM),
         sessions_dir: dir.join("sessions"),
         adapters_dir: dir.join("adapters"),
@@ -31,6 +35,41 @@ fn engine(dir: &Path) -> Engine {
         },
     })
     .unwrap()
+}
+
+/// Увімкнений пошук лише дозволяє шукати: чи він потрібен, спершу вирішує маршрутизація.
+#[test]
+fn enabled_search_runs_only_when_the_message_needs_it() {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let (seen, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in server.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = seen.send(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned());
+            let body = r#"{"results":[{"title":"Коронація","url":"http://example.invalid/a","content":"Вільгельма коронували 25 грудня 1066 року."}]}"#;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine_web(dir.path(), Some(kerno::web::WebConfig { searxng_url: url, fetch_pages: 0, ..Default::default() }));
+
+    let remember = "запам'ятай що я живу в Дніпрі мені 25 років і мене звати Богдан";
+    let reply = e.agent_dispatched("b~a", remember, None, None, None, kerno::agent::AgentProfile::Organizer, true, true).unwrap();
+    assert_eq!(reply.answer, "Запам'ятав: я живу в Дніпрі; мені 25 років; мене звати Богдан.");
+    assert_eq!((reply.generated_tokens, e.facts("b").len()), (0, 3));
+    for text in [remember, "Привіт!", "Як мене звати?"] {
+        assert!(e.chat_with_web("b~a", text, None, None, true).unwrap().web.is_none(), "{text}");
+    }
+    let question = "Коли коронували Вільгельма Завойовника?";
+    assert!(e.chat_with_web("b~a", question, None, None, false).unwrap().web.is_none(), "без дозволу не шукаємо");
+    assert!(requests.try_recv().is_err());
+
+    let web = e.chat_with_web("b~a", question, None, None, true).unwrap().web.unwrap();
+    assert!(web.passages[0].text.contains("25 грудня 1066"));
+    assert!(requests.try_recv().unwrap().starts_with("GET /search"));
 }
 
 #[test]

@@ -31,7 +31,7 @@ pub(super) const UNCLEAR: &[&str] = &[
     "кожну", "кожні", "наступного", "наступної", "наступний", "наступну", "every", "daily", "weekly", "next",
 ];
 
-pub(super) fn normalize(word: &str) -> String {
+pub(crate) fn normalize(word: &str) -> String {
     word.to_lowercase()
         .replace(['’', 'ʼ', '`'], "'")
         .trim_matches(|c: char| !c.is_alphanumeric() && c != '#')

@@ -23,7 +23,7 @@ static DONE: LazyLock<Regex> = LazyLock::new(|| {
 static REMIND: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)^(?:(нагадай|нагадати|remind me)|(?:додай|постав|створи|запиши)\s+(?:мені\s+)?(?:нову\s+)?(?:задачу|нагадування|справу))[:,]?\s+")
 });
-static REMEMBER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^запам['’ʼ]ятай[:,]?\s+(?:собі[:,]?\s+)?(?:що\s+)?"));
+static REMEMBER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^запам['’ʼ`]?ятай[:,]?\s+(?:собі[:,]?\s+)?(?:що\s+)?"));
 
 /// Інструмент і аргументи, якщо повідомлення повністю зрозуміле без моделі.
 pub fn parse(task: &str, now: DateTime<Local>) -> Option<(&'static str, Value)> {
@@ -136,8 +136,7 @@ fn remind(task: &str, now: DateTime<Local>) -> Option<(&'static str, Value)> {
 fn remember(task: &str) -> Option<(&'static str, Value)> {
     let m = REMEMBER.find(task)?;
     let fact = task[m.end()..].trim();
-    // Імена, місто тощо чат розбирає сам і зберігає так, щоб нове значення замінило старе.
-    if fact.split_whitespace().count() < 3 || fact.contains('?') || !crate::memory::extract_facts(fact).is_empty() {
+    if fact.split_whitespace().count() < 3 || fact.contains('?') {
         return None;
     }
     Some(("memory_save", json!({"fact": fact.trim_end_matches('.')})))
@@ -156,7 +155,10 @@ pub fn reply(tool: &str, args: &Value, output: String) -> String {
             Some((file, result)) => format!("{result}\n\nПораховано у файлі «{file}»."),
             None => output,
         },
-        "memory_save" => "Запам'ятав.".into(),
+        "memory_save" => {
+            let facts = crate::memory::facts_to_keep(args["fact"].as_str().unwrap_or_default());
+            format!("Запам'ятав: {}.", facts.into_iter().map(|(_, fact)| fact).collect::<Vec<_>>().join("; "))
+        }
         _ => {
             let mut chars = output.chars();
             chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
@@ -189,6 +191,7 @@ mod tests {
             ("нагадай про зустріч у п'ятницю о 15:00", "task_add", json!({"title": "Зустріч", "due": "2026-12-25 15:00"})),
             ("Додай задачу купити хліб і молоко", "task_add", json!({"title": "Купити хліб і молоко"})),
             ("Запам'ятай, що пароль від Wi-Fi висить на холодильнику", "memory_save", json!({"fact": "пароль від Wi-Fi висить на холодильнику"})),
+            ("запам'ятай що я живу в Дніпрі мені 25 років і мене звати Богдан", "memory_save", json!({"fact": "я живу в Дніпрі мені 25 років і мене звати Богдан"})),
         ] {
             assert_eq!(parse(task, at()), Some((tool, args)), "{task}");
         }
