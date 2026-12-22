@@ -222,10 +222,10 @@ struct Args {
     #[arg(long, default_value = "./data/agent")]
     agent_dir: PathBuf,
     /// Максимум кроків агента (викликів моделі) на одне завдання
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 50)]
     agent_max_steps: usize,
-    /// Ліміт часу на одне завдання агента, секунд
-    #[arg(long, default_value_t = 600)]
+    /// Ліміт часу на одне завдання агента, секунд (0 — без ліміту)
+    #[arg(long, default_value_t = 0)]
     agent_timeout: u64,
     /// Максимум токенів на один крок агента
     #[arg(long, default_value_t = 768)]
@@ -243,15 +243,23 @@ struct Args {
     /// Додатково дозволена команда для інструмента run (префікс, можна кілька разів), напр. "cargo run --example"
     #[arg(long)]
     agent_allow_cmd: Vec<String>,
-    /// Тайм-аут однієї команди run, секунд
+    /// Скільки команда run може не подавати ознак роботи, секунд
     #[arg(long, default_value_t = 300)]
     agent_cmd_timeout: u64,
+    /// Найдовша тривалість однієї команди, навіть якщо вона працює, секунд (0 — без ліміту)
+    #[arg(long, default_value_t = 14400)]
+    agent_cmd_max_time: u64,
     /// Імпортувати GitHub issue в локальному чаті через серверний профіль gh.
     #[arg(long)]
     github_issues: bool,
     /// Seed ініціалізації ваг (для невченої моделі)
     #[arg(long, default_value_t = 42)]
     seed: u64,
+}
+
+/// 0 — без ліміту.
+fn seconds_or_unlimited(seconds: u64) -> std::time::Duration {
+    if seconds == 0 { std::time::Duration::MAX } else { std::time::Duration::from_secs(seconds) }
 }
 
 /// Налаштування донавчання LoRA готових моделей.
@@ -287,6 +295,7 @@ struct WorkspacePolicy {
     loopback_only: bool,
     allow_cmd: Vec<String>,
     cmd_timeout: std::time::Duration,
+    cmd_max_time: std::time::Duration,
 }
 
 impl WorkspacePolicy {
@@ -296,7 +305,9 @@ impl WorkspacePolicy {
             None => Ok(None),
             Some(p) => {
                 let dir = kerno::models::check_workspace(p, &self.roots, self.loopback_only)?;
-                Ok(Some(kerno::agent::code::CodeConfig::new(&dir, &self.allow_cmd, self.cmd_timeout)?))
+                let mut code = kerno::agent::code::CodeConfig::new(&dir, &self.allow_cmd, self.cmd_timeout)?;
+                code.max_time = self.cmd_max_time;
+                Ok(Some(code))
             }
         }
     }
@@ -1056,7 +1067,7 @@ async fn main() -> anyhow::Result<()> {
             dir: args.agent_dir.clone(),
             limits: kerno::agent::Limits {
                 max_steps: args.agent_max_steps.max(1),
-                max_time: std::time::Duration::from_secs(args.agent_timeout.max(1)),
+                max_time: seconds_or_unlimited(args.agent_timeout),
                 max_step_tokens: args.agent_step_tokens.max(16),
                 auto_approve: args.agent_auto_approve,
             },
@@ -1073,6 +1084,10 @@ async fn main() -> anyhow::Result<()> {
                         &args.agent_allow_cmd,
                         std::time::Duration::from_secs(args.agent_cmd_timeout.max(1)),
                     )
+                    .map(|mut code| {
+                        code.max_time = seconds_or_unlimited(args.agent_cmd_max_time);
+                        code
+                    })
                 })
                 .transpose()?,
         },
@@ -1211,6 +1226,7 @@ async fn main() -> anyhow::Result<()> {
                 loopback_only: addr.ip().is_loopback(),
                 allow_cmd: args.agent_allow_cmd.clone(),
                 cmd_timeout: std::time::Duration::from_secs(args.agent_cmd_timeout.max(1)),
+                cmd_max_time: seconds_or_unlimited(args.agent_cmd_max_time),
             }),
         });
 
