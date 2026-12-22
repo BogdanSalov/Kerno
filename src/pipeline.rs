@@ -205,7 +205,7 @@ pub struct RolesInfo {
     pub keep_loaded: crate::pool::KeepLoaded,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct TurnStats {
     /// Чи працював speculative decoding у цій репліці (вимикається, якщо draft рідко вгадує).
     pub speculative: bool,
@@ -235,8 +235,8 @@ pub struct MemoryWrite {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ChatReply {
-    /// Id репліки в журналі (для 👍/👎 і виправлень).
-    pub turn_id: String,
+    /// Id репліки в журналі (для 👍/👎 і виправлень). None — відповіла програма, без моделі.
+    pub turn_id: Option<String>,
     /// Активна версія LoRA-адаптера користувача.
     pub adapter: Option<u32>,
     pub reply: String,
@@ -960,6 +960,9 @@ impl Engine {
         search_web: bool,
     ) -> anyhow::Result<ChatReply> {
         crate::progress::check()?;
+        if let Some(topic) = crate::about::topic(message) {
+            return Ok(self.answer_about(user_id, message, model, topic));
+        }
         let slot = self.pick_slot(model, message, None)?;
         let r = route(message);
         // Спершу маршрутизація: прапорець пошуку дозволяє шукати, але не змушує.
@@ -1144,7 +1147,7 @@ impl Engine {
             .map(|l| l.iter().filter(|&&c| c > 0).count())
             .collect();
         Ok(ChatReply {
-            turn_id,
+            turn_id: Some(turn_id),
             adapter,
             reply,
             warnings,
@@ -1174,6 +1177,34 @@ impl Engine {
         })
     }
 
+    /// Що Kerno каже про себе, коли відповідає ця модель.
+    fn about_facts(&self, model: Option<String>) -> crate::about::Facts {
+        crate::about::Facts { model: model.map(|m| m.trim_end_matches(".gguf").to_owned()), web: self.web.is_some() }
+    }
+
+    /// Відповідь на питання про самого Kerno: без моделі й навіть тоді, коли її ще не вибрано.
+    fn answer_about(&mut self, user_id: &str, message: &str, model: Option<&str>, topic: crate::about::Topic) -> ChatReply {
+        let started = Instant::now();
+        let slot = self.pick_slot(model, message, None).ok().flatten();
+        let name = slot.map(|(idx, _)| self.pool.slots[idx].name.clone());
+        let reply = crate::about::answer(topic, &self.about_facts(name));
+        self.remember_turn(&sanitize_user(user_id), message, &reply);
+        ChatReply {
+            turn_id: None,
+            adapter: None,
+            reply,
+            warnings: vec![],
+            route: route(message),
+            reasoning_mode: false,
+            recalled: vec![],
+            memory_writes: vec![],
+            web: None,
+            stats: TurnStats { millis: started.elapsed().as_millis(), ..Default::default() },
+            model: None,
+            role: None,
+        }
+    }
+
     /// Репліка готової HF-моделі. Пам'ять і результати пошуку йдуть у текст запиту
     /// (у Transformer немає cross-attention на memory tokens), а K/V спільного префікса
     /// діалогу беруться з кешу попередньої репліки.
@@ -1193,6 +1224,7 @@ impl Engine {
         let hf = &*hf_arc;
         let name = self.pool.slots[idx].name.clone();
         let lora = self.user_lora(&user, &name, hf);
+        let about = crate::about::concerns(message).then(|| crate::about::context(&self.about_facts(Some(name.clone()))));
         let cfg = self.cfg.clone();
         let path = self.memory_path(&user);
         let log = self.sessions.clone();
@@ -1202,7 +1234,7 @@ impl Engine {
         let complex = r.complexity == Complexity::Complex;
         let recalled = sess.memory.retrieve(message, cfg.recall_k);
         let mut mem_texts: Vec<String> = recalled.iter().map(|f| f.text.clone()).collect();
-        let mut context = String::new();
+        let mut context = about.unwrap_or_default();
         if !recalled.is_empty() {
             context.push_str("Що відомо про користувача:\n");
             for f in &recalled {
@@ -1361,7 +1393,7 @@ impl Engine {
             },
         )?;
         Ok(ChatReply {
-            turn_id,
+            turn_id: Some(turn_id),
             adapter: lora.map(|l| l.0),
             reply,
             warnings,
@@ -1706,6 +1738,7 @@ impl Engine {
         };
         let research = research.elapsed();
         let name = self.pool.slots[idx].name.clone();
+        let about = crate::about::context(&self.about_facts(Some(name.clone())));
         let now = chrono::Local::now();
         let tasks = TaskStore::load(&self.agent_dir(&user).join("tasks.json"));
         let due = tasks.due_soon(now.naive_local(), 24);
@@ -1740,6 +1773,9 @@ impl Engine {
         if !recent.is_empty() {
             context.push_str("Earlier in this chat (for references such as \"it\" or \"the second one\"):\n");
             context.push_str(&recent);
+        }
+        if !ws && crate::about::concerns(task) {
+            context.push_str(&about);
         }
         let research_first = profile == AgentProfile::Research && !plan;
         if let Some(result) = &web {

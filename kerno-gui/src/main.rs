@@ -773,7 +773,8 @@ impl App {
                             b.text = if t.is_empty() { "(порожня відповідь)".into() } else { t.to_string() };
                             b.turn_id = r["turn_id"].as_str().map(str::to_string);
                             b.speed = api::speed_line(&r["stats"]);
-                            b.diag = api::diagnostics(&r);
+                            // Без turn_id відповіла сама програма, тож про роботу моделі розповідати нічого.
+                            b.diag = if b.turn_id.is_some() { api::diagnostics(&r) } else { Vec::new() };
                             b.warnings = api::warnings(&r);
                             success = true;
                         }

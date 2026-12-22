@@ -710,6 +710,10 @@ async fn choose_helper(
 ) -> anyhow::Result<Option<kerno::agent::AgentProfile>> {
     use github::AttachmentKind;
     use kerno::agent::{dispatch, docs, AgentProfile};
+    // На питання про себе чат відповідає без моделі, навіть посеред роботи помічника.
+    if kerno::about::topic(message).is_some() {
+        return Ok(None);
+    }
     let info = match st.engine.try_lock() {
         Ok(engine) => engine.info(),
         Err(_) => st.model_info.read().map_err(|_| anyhow::anyhow!("стан моделі недоступний"))?.clone(),
