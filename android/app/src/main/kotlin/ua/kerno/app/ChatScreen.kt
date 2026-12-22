@@ -37,7 +37,11 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
             setBackgroundColor(context.getColor(R.color.warn_bg))
         })
         put(scroll, height = 0, weight = 1f)
-        put(uploads)
+        // Багато файлів прокручуються, а не витісняють поле вводу.
+        put(object : ScrollView(context) {
+            override fun onMeasure(width: Int, height: Int) =
+                super.onMeasure(width, MeasureSpec.makeMeasureSpec(context.dp(180), MeasureSpec.AT_MOST))
+        }.apply { addView(uploads) })
         put(HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             addView(chips)
