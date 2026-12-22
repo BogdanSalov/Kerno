@@ -94,6 +94,14 @@ struct Bot {
     request_id: Option<String>,
     /// Завдання зупинилося, але його можна продовжити (run_id).
     resume: Option<String>,
+    /// Правки, які можна скасувати: run_id і змінені файли.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undo: Option<(String, Vec<String>)>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    undone: bool,
+    /// План великого завдання: пункт і чи його виконано.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    plan: Vec<(String, bool)>,
     #[serde(skip)]
     stopping: bool,
     /// Коли почалася поточна робота (секунди Unix); None — нічого не виконується.
@@ -256,6 +264,7 @@ enum Dialog {
     Rename { id: String, name: String },
     DeleteChat(String),
     ClearMemory,
+    Undo { idx: usize, run_id: String, files: Vec<String> },
 }
 
 /// Панель, що виїхала поверх чату на вузькому вікні.
@@ -621,6 +630,12 @@ impl App {
         self.continue_agent(ctx, idx, "/api/agent/resume", serde_json::json!({ "run_id": run_id }));
     }
 
+    fn undo_agent(&mut self, ctx: &egui::Context, idx: usize, run_id: String) {
+        let chat = self.cur().id.clone();
+        let (c, key) = (self.client.clone(), self.chat_key(&chat));
+        api::spawn(&self.tx, ctx, move || Event::Undone { chat, idx, res: c.undo(&key, &run_id) });
+    }
+
     fn continue_agent(&mut self, ctx: &egui::Context, idx: usize, path: &'static str, mut body: Value) {
         let chat = self.cur();
         if let Some(Msg::Bot(b)) = chat.log.get_mut(idx) {
@@ -679,6 +694,11 @@ impl App {
                     Some("step") => {
                         let step = &event["step"];
                         let n = step["n"].as_u64().unwrap_or(0) as usize;
+                        if step["tool"] == "plan" {
+                            b.plan = api::agent_plan(&serde_json::json!({"steps":[step]}));
+                        } else if let (Some(done), true) = (step["args"]["done"].as_u64(), step["tool"] == "plan_step") {
+                            b.plan.iter_mut().take(done as usize).for_each(|item| item.1 = true);
+                        }
                         let view = serde_json::json!({"steps":[step]});
                         if let Some(line) = api::agent_steps(&view).pop() {
                             if n == b.steps.len() + 1 {
@@ -728,6 +748,11 @@ impl App {
                             b.diag = api::model_line(&r).into_iter().collect();
                             b.diag.extend(api::web_diagnostics(&r["web"]));
                             b.steps = api::agent_steps(&r);
+                            b.plan = api::agent_plan(&r);
+                            b.undone = r["undone"] == true;
+                            let files: Vec<String> = r["changed_files"].as_array().into_iter().flatten()
+                                .filter_map(|f| f.as_str().map(str::to_string)).collect();
+                            b.undo = (!files.is_empty()).then(|| (r["run_id"].as_str().unwrap_or_default().to_string(), files));
                             b.step_logs = r["steps"].as_array().into_iter().flatten()
                                 .filter_map(|s| Some((s["n"].as_u64()?, s["full_log"].as_str()?.to_owned())))
                                 .collect();
@@ -750,6 +775,21 @@ impl App {
                     }
                 }
                 self.finished(ctx, &chat, success);
+            }
+            Event::Undone { chat, idx, res } => {
+                let Some(ch) = self.chat_by_id(&chat) else { return };
+                match res {
+                    Ok(_) => {
+                        if let Some(Msg::Bot(b)) = ch.log.get_mut(idx) {
+                            b.undone = true;
+                            b.undo = None;
+                            b.confirm = None;
+                            b.resume = None;
+                        }
+                        self.notify("Зміни скасовано: файли такі, як були до завдання.");
+                    }
+                    Err(e) => self.alert(format!("Зміни не скасовано. {e}")),
+                }
             }
             Event::AgentStop { chat, idx, res } => {
                 let Some(ch) = self.chat_by_id(&chat) else { return };

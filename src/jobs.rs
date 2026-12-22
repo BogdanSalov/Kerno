@@ -201,6 +201,18 @@ impl Jobs {
         }
     }
 
+    /// Після відкату результат, який побачать нові клієнти, вже не пропонує ні скасувати, ні продовжити.
+    pub fn mark_undone(&self, user_id: &str, run_id: &str) {
+        let Some(job) = self.get(user_id) else { return };
+        let mut state = job.state();
+        if let Some(Ok(result)) = state.outcome.as_mut().filter(|o| o.as_ref().is_ok_and(|r| r["run_id"] == run_id)) {
+            result["changed_files"] = json!([]);
+            result["pending"] = Value::Null;
+            result["resumable"] = false.into();
+            result["undone"] = true.into();
+        }
+    }
+
     /// Зупиняє завдання чату, чекає на його кінець і забуває результат (кінець сесії, видалення чату).
     pub async fn discard(&self, user_id: &str) {
         let key = sanitize_user(user_id);

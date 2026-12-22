@@ -29,6 +29,7 @@ enum Action {
     Feedback(String, Feedback),
     Confirm(String, bool),
     Resume(String),
+    Undo(String, Vec<String>),
     Retry,
 }
 
@@ -239,6 +240,7 @@ impl App {
             Some((idx, Action::Feedback(turn, what))) => self.send_feedback(&ctx, idx, turn, what),
             Some((idx, Action::Confirm(run_id, approve))) => self.confirm_action(&ctx, idx, run_id, approve),
             Some((idx, Action::Resume(run_id))) => self.resume_agent(&ctx, idx, run_id),
+            Some((idx, Action::Undo(run_id, files))) => self.dialog = Some(Dialog::Undo { idx, run_id, files }),
             Some((idx, Action::Retry)) => self.retry(&ctx, idx),
             None => {}
         }
@@ -728,6 +730,17 @@ impl App {
                         None => {}
                     }
                 }
+                Dialog::Undo { idx, run_id, files } => {
+                    let text = format!("Файли стануть такими, як були до цього завдання:\n{}", files.join("\n"));
+                    match question(ui, "Скасувати зміни агента?", &text, "Повернути файли") {
+                        Some(true) => {
+                            self.undo_agent(ctx, *idx, std::mem::take(run_id));
+                            done = true;
+                        }
+                        Some(false) => done = true,
+                        None => {}
+                    }
+                }
                 Dialog::ClearMemory => match question(ui, "Стерти всю пам'ять?", "Kerno забуде все, що знає про вас, у всіх чатах. Повернути це не можна.", "Стерти") {
                     Some(true) => {
                         self.clear_memory(ctx);
@@ -980,6 +993,9 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
             ui.add(egui::Label::new(status).truncate()).on_hover_text(b.live_status.as_str());
         });
     }
+    if !b.plan.is_empty() {
+        plan(ui, &b.plan, running);
+    }
     if !b.steps.is_empty() {
         steps(ui, b, running);
     }
@@ -990,6 +1006,9 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
     }
     if running {
         return None;
+    }
+    if b.undone {
+        ui.label(RichText::new("Зміни скасовано: файли такі, як були до завдання").color(p.muted));
     }
     if let Some((run_id, what)) = &b.confirm {
         egui::Frame::new().fill(p.side).stroke(egui::Stroke::new(1.0, p.warn)).corner_radius(10.0).inner_margin(12).show(ui, |ui| {
@@ -1013,6 +1032,12 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
             let button = egui::Button::new(RichText::new("Продовжити").strong()).fill(p.user);
             if ui.add_enabled(!busy, button).on_hover_text("Продовжити з останнього кроку").clicked() {
                 action = Some(Action::Resume(run_id.clone()));
+            }
+        }
+        if let (Some((run_id, files)), None) = (&b.undo, &b.confirm) {
+            let button = ui.add_enabled(!busy, egui::Button::new("Скасувати зміни"));
+            if button.on_hover_text(format!("Повернути файли до стану перед завданням:\n{}", files.join("\n"))).clicked() {
+                action = Some(Action::Undo(run_id.clone(), files.clone()));
             }
         }
         if b.error && ui.add_enabled(!busy, egui::Button::new("Повторити")).on_hover_text("Надіслати той самий запит ще раз").clicked() {
@@ -1057,6 +1082,21 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
         }
     }
     action
+}
+
+fn plan(ui: &mut egui::Ui, items: &[(String, bool)], running: bool) {
+    let p = palette(ui);
+    let done = items.iter().filter(|(_, done)| *done).count();
+    ui.label(RichText::new(format!("План: виконано {done} з {}", items.len())).color(p.muted));
+    for (i, (text, finished)) in items.iter().enumerate() {
+        let line = RichText::new(format!("{}. {text}", i + 1)).small();
+        let line = match (finished, running && i == done) {
+            (true, _) => line.color(p.ok),
+            (false, true) => line.strong(),
+            (false, false) => line.color(p.muted),
+        };
+        ui.add(egui::Label::new(line).wrap());
+    }
 }
 
 /// Кроки агента: по одному рядку на крок, подробиці за кліком.

@@ -44,6 +44,13 @@
   .steps ol { margin:4px 0; padding-left:20px; }
   .steps li { margin-bottom:6px; }
   .steps pre { margin:2px 0 0; padding:4px 6px; background:var(--bg); border-radius:6px; white-space:pre-wrap; max-height:160px; overflow:auto; font-size:12px; }
+  .confirm .error:empty { display:none; }
+  .steps pre, .confirm .error, .undone { white-space:pre-wrap; }
+  .plan, .undone { margin-top:8px; font-size:13.5px; }
+  .plan ol { margin:4px 0; padding-left:22px; color:var(--muted); }
+  .plan .done { text-decoration:line-through; }
+  .plan .now { color:var(--text); font-weight:600; }
+  .fb .confirm { flex:1; margin-top:0; }
   .confirm { margin-top:8px; padding:8px 10px; border:1px solid #d9a400; border-radius:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:13.5px; }
   .confirm div { flex-basis:100%; }
   .confirm-preview { width:100%; max-height:18rem; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
@@ -289,7 +296,7 @@ function liveAgent(box, userId) {
       const i = observed.findIndex(step => step.n === event.step.n);
       if (i < 0) observed.push(event.step);
       else observed[i] = event.step;
-      steps.replaceChildren(stepsBox({steps: observed, live: true}));
+      steps.replaceChildren(...[planBox({steps: observed}), stepsBox({steps: observed, live: true})].filter(Boolean));
     }
     log.scrollTop = log.scrollHeight;
   };
@@ -358,7 +365,27 @@ function feedbackBar(turnId) {
 
 // ---------- Агент: кроки, підтвердження небезпечних дій, задачі ----------
 const tool = (name, args) => api("/api/agent/tool", { method: "POST", body: JSON.stringify({ user_id: user(), tool: name, args }) });
-const STATUS = { StepLimit: "ліміт кроків", TimeLimit: "ліміт часу", Error: "помилка", Stopped: "зупинено" };
+const STATUS = { StepLimit: "ліміт кроків", TimeLimit: "ліміт часу", Error: "помилка", Stopped: "зупинено", ChecksFailed: "тести не проходять" };
+
+// План великого завдання: його кроки агент виконує по черзі.
+function planBox(r) {
+  const plan = r.steps.find(s => s.tool === "plan")?.args?.steps || [];
+  if (plan.length < 2) return null;
+  const done = r.status === "Answered" ? plan.length : r.steps.filter(s => s.tool === "plan_step").length;
+  const box = el("div", "plan");
+  box.append(el("div", "", `План: виконано ${done} з ${plan.length}`));
+  const ol = el("ol");
+  plan.forEach((text, i) => ol.append(el("li", i < done ? "done" : i === done ? "now" : "", text)));
+  box.append(ol);
+  return box;
+}
+
+function stepTitle(s) {
+  if (s.tool === "plan") return "📋 план";
+  if (s.tool === "plan_step") return `☑ крок плану ${s.args.done} з ${s.args.of}`;
+  if (s.tool === "verify") return `${s.ok ? "🧪" : "⚠"} перевірка змін: ${s.args.command}`;
+  return `${s.ok ? "🔧" : "⚠"} ${s.tool} ${JSON.stringify(s.args || {})}`;
+}
 
 function stepsBox(r) {
   const d = el("details", "steps");
@@ -368,7 +395,7 @@ function stepsBox(r) {
   for (const s of r.steps) {
     const li = el("li");
     if (s.thought) li.appendChild(el("div", "", "💭 " + s.thought));
-    if (s.tool) li.appendChild(el("div", "", `${s.ok ? "🔧" : "⚠"} ${s.tool} ${JSON.stringify(s.args || {})}`));
+    if (s.tool) li.appendChild(el("div", "", stepTitle(s)));
     if (!s.tool && s.answer == null) li.appendChild(el("pre", "", "⚠ ні інструмента, ні відповіді: " + s.raw));
     else if (s.observation) li.appendChild(el("pre", "", s.observation));
     else if (s.tool) li.appendChild(el("div", "", "⏸ чекає підтвердження"));
@@ -407,6 +434,34 @@ function confirmBox(box, p) {
   no.onclick = () => go(false);
   c.append(yes, no);
   return c;
+}
+
+// Відкат стирає роботу агента, тож спершу показуємо, які файли він поверне.
+function undoBar(box, r) {
+  const bar = el("div", "fb");
+  const ask = el("button", "", "Скасувати зміни");
+  ask.title = "Повернути файли до стану перед цим завданням";
+  bar.append(ask);
+  ask.onclick = () => {
+    const c = el("div", "confirm");
+    c.append(el("div", "", "Повернути ці файли до стану перед завданням?"), el("pre", "confirm-preview", r.changed_files.join("\n")));
+    const yes = el("button", "primary", "Повернути"), no = el("button", "", "Залишити");
+    const error = el("div", "error");
+    yes.onclick = async () => {
+      yes.disabled = no.disabled = true;
+      try {
+        await api("/api/agent/undo", { method: "POST", body: JSON.stringify({ user_id: user(), run_id: r.run_id }) });
+        renderAgent(box, {...r, changed_files: [], pending: null, resumable: false, undone: true});
+      } catch (err) {
+        error.textContent = err.message;
+        yes.disabled = no.disabled = false;
+      }
+    };
+    no.onclick = () => bar.replaceChildren(ask);
+    c.append(yes, no, error);
+    bar.replaceChildren(c);
+  };
+  return bar;
 }
 
 function resumeBar(box, runId) {
@@ -497,10 +552,14 @@ async function restoreAgent() {
 function renderAgent(box, r) {
   box.replaceChildren(document.createTextNode(r.answer || "(порожня відповідь)"));
   if (STATUS[r.status]) { box.appendChild(document.createTextNode(" ")); box.appendChild(el("span", "tag", STATUS[r.status])); }
+  if (r.undone) box.appendChild(el("div", "undone", "↩ Зміни скасовано: файли такі, як були до завдання."));
+  const plan = planBox(r);
+  if (plan) box.appendChild(plan);
   box.appendChild(stepsBox(r));
   if (r.web) box.appendChild(sources(r.web));
   if (r.pending) box.appendChild(confirmBox(box, r.pending));
   if (r.resumable) box.appendChild(resumeBar(box, r.run_id));
+  if (!r.pending && r.changed_files?.length) box.appendChild(undoBar(box, r));
   if (r.turn_id) box.appendChild(feedbackBar(r.turn_id));
   log.scrollTop = log.scrollHeight;
   loadTasks();

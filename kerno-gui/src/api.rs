@@ -15,6 +15,8 @@ pub enum Event {
     Chat { chat: String, idx: usize, res: Result<Value, String> },
     /// Відповідь агента (нове завдання або продовження після підтвердження).
     Agent { chat: String, idx: usize, res: Result<Value, String> },
+    /// Правки агента скасовано (або причина, чому ні).
+    Undone { chat: String, idx: usize, res: Result<Value, String> },
     /// «Стоп» надіслано (помилка — лише якщо сервер недоступний).
     AgentStop { chat: String, idx: usize, res: Result<Value, String> },
     Tasks(Result<Value, String>),
@@ -248,6 +250,10 @@ impl Client {
 
     pub fn stop_agent(&self, user: &str) -> Result<Value, String> {
         self.post("/api/agent/stop", &json!({ "user_id": user }))
+    }
+
+    pub fn undo(&self, user: &str, run_id: &str) -> Result<Value, String> {
+        self.post("/api/agent/undo", &json!({ "user_id": user, "run_id": run_id }))
     }
 
     pub fn set_workspace(&self, user: &str, path: &str) -> Result<Value, String> {
@@ -501,7 +507,14 @@ pub fn agent_steps(r: &Value) -> Vec<String> {
         }
         if let Some(tool) = s["tool"].as_str() {
             let ok = s["ok"].as_bool().unwrap_or(false);
-            line.push_str(&format!("\n   {} {tool} {}", if ok { "🔧" } else { "⚠" }, s["args"]));
+            let mark = if ok { "🔧" } else { "⚠" };
+            let args = &s["args"];
+            line.push_str(&match tool {
+                "plan" => format!("\n   {mark} план"),
+                "plan_step" => format!("\n   {mark} крок плану {} з {}", args["done"], args["of"]),
+                "verify" => format!("\n   {mark} перевірка змін: {}", args["command"].as_str().unwrap_or("")),
+                _ => format!("\n   {mark} {tool} {args}"),
+            });
             match s["observation"].as_str() {
                 Some(o) => line.push_str(&format!("\n   → {}", clip(o, 600).replace('\n', "\n     "))),
                 None => line.push_str("\n   ⏸ чекає підтвердження"),
@@ -516,6 +529,18 @@ pub fn agent_steps(r: &Value) -> Vec<String> {
     out
 }
 
+/// План великого завдання з кроків агента: (пункт, чи виконано).
+pub fn agent_plan(r: &Value) -> Vec<(String, bool)> {
+    let steps = || r["steps"].as_array().into_iter().flatten();
+    let plan: Vec<&str> = steps().find(|s| s["tool"] == "plan")
+        .and_then(|s| s["args"]["steps"].as_array()).into_iter().flatten().filter_map(Value::as_str).collect();
+    if plan.len() < 2 {
+        return Vec::new();
+    }
+    let done = if r["status"] == "Answered" { plan.len() } else { steps().filter(|s| s["tool"] == "plan_step").count() };
+    plan.into_iter().enumerate().map(|(i, text)| (text.to_string(), i < done)).collect()
+}
+
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
 }
@@ -528,6 +553,7 @@ pub fn agent_answer(r: &Value) -> String {
         Some("TimeLimit") => " [ліміт часу]",
         Some("Error") => " [помилка]",
         Some("Stopped") => " [зупинено]",
+        Some("ChecksFailed") => " [тести не проходять]",
         _ => "",
     };
     let a = if a.is_empty() { "(порожня відповідь)".to_string() } else { a };

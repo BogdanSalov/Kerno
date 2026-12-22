@@ -213,6 +213,18 @@ class Hub(context: Context) {
     fun resume(chat: Chat, message: Message) =
         run(chat, message, "/api/agent/resume", JSONObject().put("user_id", userId(chat)).put("run_id", message.runId))
 
+    /** Повертає файли до стану перед завданням. */
+    fun undo(chat: Chat, message: Message, failed: (String) -> Unit) {
+        val client = current()
+        val body = JSONObject().put("user_id", userId(chat)).put("run_id", message.runId)
+        background({ client.post("/api/agent/undo", body) }) { result ->
+            result.onSuccess {
+                message.undone()
+                changed(chat)
+            }.onFailure { failed(it.message.orEmpty()) }
+        }
+    }
+
     /** Надіслати останнє повідомлення ще раз, коли воно завершилося помилкою. */
     fun retry(chat: Chat) {
         val question = chat.messages.dropLast(1).lastOrNull()?.takeIf { it.mine && !chat.busy } ?: return
