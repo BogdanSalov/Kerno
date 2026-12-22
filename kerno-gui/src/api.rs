@@ -68,12 +68,17 @@ pub struct Client {
 impl Client {
     pub fn new(base: &str, timeout_secs: u64) -> Self {
         let timeout = Duration::from_secs(timeout_secs.max(1));
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let (base, code) = split_code(&normalize_base(base));
+        let mut config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        Self { base: normalize_base(base), agent, timeout }
+            .http_status_as_error(false);
+        if let Some(value) = code.and_then(|c| ureq::http::HeaderValue::try_from(format!("Bearer {c}")).ok()) {
+            config = config.middleware(move |mut request: ureq::http::Request<ureq::SendBody>, next: ureq::middleware::MiddlewareNext| {
+                request.headers_mut().insert("Authorization", value.clone());
+                next.handle(request)
+            });
+        }
+        Self { base, agent: config.build().into(), timeout }
     }
 
     fn url(&self, path: &str) -> String {
@@ -109,7 +114,12 @@ impl Client {
     pub fn health(&self) -> Result<String, String> {
         let mut resp = self.agent.get(&self.url("/health")).call().map_err(|e| format!("немає з'єднання: {e}"))?;
         let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-        if resp.status().is_success() { Ok(text.trim().to_string()) } else { Err(format!("{}: {}", resp.status(), text.trim())) }
+        if !resp.status().is_success() {
+            return Err(format!("{}: {}", resp.status(), text.trim()));
+        }
+        // /health відкритий для всіх, а сервер в іншому місці мережі може вимагати код доступу.
+        self.get("/api/info")?;
+        Ok(text.trim().to_string())
     }
 
     fn stream_reply(&self, path: &str, body: &Value, cancel: &AtomicBool, update: impl FnMut(Value)) -> Result<Value, String> {
@@ -354,6 +364,13 @@ pub fn normalize_base(s: &str) -> String {
     if s.starts_with("http://") || s.starts_with("https://") { s.to_string() } else { format!("http://{s}") }
 }
 
+/// `http://192.168.1.10:8080/?token=XXXX-XXXX` (посилання, яке показує сервер) → адреса й код доступу.
+fn split_code(base: &str) -> (String, Option<String>) {
+    let Some((address, query)) = base.split_once('?') else { return (base.to_string(), None) };
+    let code = query.split('&').find_map(|p| p.strip_prefix("token=")).filter(|c| !c.is_empty());
+    (address.trim_end_matches('/').to_string(), code.map(String::from))
+}
+
 fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -579,6 +596,31 @@ mod tests {
         }).unwrap();
         assert_eq!(reply["reply"], "done");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn access_code_from_the_address_is_sent_as_a_header() {
+        assert_eq!(split_code("http://h:1"), ("http://h:1".into(), None));
+        assert_eq!(split_code("http://h:1/?token="), ("http://h:1".into(), None));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = String::new();
+            for line in BufReader::new(&mut stream).lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                head += &format!("{}\n", line.to_ascii_lowercase());
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+            head
+        });
+        Client::new(&format!("{address}/?token=ABCD-2345"), 5).get("/api/info").unwrap();
+        let head = server.join().unwrap();
+        assert!(head.starts_with("get /api/info http"), "{head}");
+        assert!(head.contains("authorization: bearer abcd-2345\n"), "{head}");
     }
 
     #[test]

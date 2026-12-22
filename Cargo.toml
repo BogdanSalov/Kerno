@@ -67,6 +67,9 @@ regex = "1.13.2"
 libc = "0.2"
 tempfile = "3"
 ignore = "0.4"
+if-addrs = "0.16.0"
+gethostname = "1.1.0"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 
 [profile.release]
 opt-level = 3
