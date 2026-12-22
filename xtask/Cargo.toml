@@ -6,3 +6,6 @@ publish = false
 description = "Службові команди проєкту: cargo dist — зібрати готовий образ програми"
 
 [dependencies]
+
+[dev-dependencies]
+tempfile = "3"

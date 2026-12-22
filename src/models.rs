@@ -36,10 +36,20 @@ pub struct Settings {
     /// Ролі моделей: `[models] chat = "...", code = "...", keep_loaded = "auto"`.
     pub models: RoleSettings,
     /// Теки, всередині яких чат може вибрати свій workspace для агента.
-    /// Порожньо — будь-яка тека, але лише коли сервер слухає localhost.
+    /// Порожньо — будь-яка тека, але лише для чату на комп'ютері із сервером.
     pub workspace_roots: Vec<PathBuf>,
     /// Розділ `[web]`: інтернет-пошук і автозапуск SearXNG.
     pub web: WebSettings,
+    /// Розділ `[server]`: доступ з локальної мережі.
+    pub server: ServerSettings,
+}
+
+/// `[server]` у `kerno.toml`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ServerSettings {
+    /// Те саме, що `--lan`. Явний `--host` має пріоритет.
+    pub lan: bool,
 }
 
 /// `[web]` у `kerno.toml`. Параметри командного рядка мають пріоритет.
@@ -109,16 +119,16 @@ pub fn expand_home(p: &Path) -> PathBuf {
 }
 
 /// Перевіряє workspace, який чат хоче задати: тека існує і лежить усередині дозволених коренів.
-/// Без коренів дозволено будь-яку теку, але лише якщо сервер доступний тільки з цього комп'ютера.
-pub fn check_workspace(path: &str, roots: &[PathBuf], loopback_only: bool) -> Result<PathBuf> {
+/// Без коренів дозволено будь-яку теку, але лише якщо її вибирають на комп'ютері із сервером (`local`).
+pub fn check_workspace(path: &str, roots: &[PathBuf], local: bool) -> Result<PathBuf> {
     let p = expand_home(Path::new(path.trim()));
     anyhow::ensure!(p.is_absolute(), "шлях до workspace має бути абсолютним: {}", p.display());
     let canon = p.canonicalize().with_context(|| format!("тека {} не існує", p.display()))?;
     anyhow::ensure!(canon.is_dir(), "{} — не тека", canon.display());
     if roots.is_empty() {
         anyhow::ensure!(
-            loopback_only,
-            "сервер доступний з мережі, тож workspace можна вибирати лише в теках workspace_roots з kerno.toml"
+            local,
+            "з іншого пристрою workspace можна вибирати лише в теках workspace_roots з kerno.toml"
         );
         return Ok(canon);
     }

@@ -2,7 +2,9 @@
 //! результат повертається в UI через канал.
 
 use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -66,12 +68,17 @@ pub struct Client {
 impl Client {
     pub fn new(base: &str, timeout_secs: u64) -> Self {
         let timeout = Duration::from_secs(timeout_secs.max(1));
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let (base, code) = split_code(&normalize_base(base));
+        let mut config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        Self { base: normalize_base(base), agent, timeout }
+            .http_status_as_error(false);
+        if let Some(value) = code.and_then(|c| ureq::http::HeaderValue::try_from(format!("Bearer {c}")).ok()) {
+            config = config.middleware(move |mut request: ureq::http::Request<ureq::SendBody>, next: ureq::middleware::MiddlewareNext| {
+                request.headers_mut().insert("Authorization", value.clone());
+                next.handle(request)
+            });
+        }
+        Self { base, agent: config.build().into(), timeout }
     }
 
     fn url(&self, path: &str) -> String {
@@ -107,15 +114,28 @@ impl Client {
     pub fn health(&self) -> Result<String, String> {
         let mut resp = self.agent.get(&self.url("/health")).call().map_err(|e| format!("немає з'єднання: {e}"))?;
         let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-        if resp.status().is_success() { Ok(text.trim().to_string()) } else { Err(format!("{}: {}", resp.status(), text.trim())) }
+        if !resp.status().is_success() {
+            return Err(format!("{}: {}", resp.status(), text.trim()));
+        }
+        // /health відкритий для всіх, а сервер в іншому місці мережі може вимагати код доступу.
+        self.get("/api/info")?;
+        Ok(text.trim().to_string())
     }
 
-    fn stream_reply(&self, path: &str, body: &Value, update: impl FnMut(Value)) -> Result<Value, String> {
-        self.stream(path, Some(body), update).map_err(StreamError::text)
+    fn stream_reply(&self, path: &str, body: &Value, cancel: &AtomicBool, update: impl FnMut(Value)) -> Result<Value, String> {
+        self.stream(path, Some(body), Some(cancel), update).map_err(StreamError::text)
     }
 
     /// Потік подій; без `body` — GET, щоб приєднатися до завдання, яке вже виконується.
-    fn stream(&self, path: &str, body: Option<&Value>, mut update: impl FnMut(Value)) -> Result<Value, StreamError> {
+    /// Після `cancel` потік закривається на найближчій події (сервер шле їх щонайменше раз на секунду),
+    /// і сервер припиняє генерацію звичайної відповіді.
+    fn stream(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        cancel: Option<&AtomicBool>,
+        mut update: impl FnMut(Value),
+    ) -> Result<Value, StreamError> {
         // Progress streams can outlast ordinary requests. A live server sends heartbeats.
         macro_rules! patient {
             ($request:expr) => {
@@ -155,6 +175,9 @@ impl Client {
                     e.to_string()
                 })
             })?;
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(StreamError::Server("Зупинено".into()));
+            }
             let event: Value = serde_json::from_str(&line).map_err(|e| StreamError::Lost(e.to_string()))?;
             match event["kind"].as_str() {
                 Some("heartbeat") => {}
@@ -180,7 +203,7 @@ impl Client {
         if let Some((path, body)) = start {
             let mut body = body.clone();
             body["request_id"] = request_id.into();
-            match self.stream(path, Some(&body), |event| {
+            match self.stream(path, Some(&body), None, |event| {
                 started |= event["kind"] == "job";
                 update(event);
             }) {
@@ -216,7 +239,7 @@ impl Client {
                 _ => {}
             }
             delay = 1;
-            match self.stream(&path, None, &mut update) {
+            match self.stream(&path, None, None, &mut update) {
                 Err(StreamError::Lost(error)) => lost = Some(error),
                 other => return other.map_err(StreamError::text),
             }
@@ -288,13 +311,13 @@ pub fn spawn_reply(
     client: Client,
     chat: String,
     idx: usize,
-    path: &'static str,
+    cancel: Arc<AtomicBool>,
     body: Value,
 ) {
     let updates = tx.clone();
     let repaint = ctx.clone();
     spawn(tx, ctx, move || {
-        let res = client.stream_reply(path, &body, |event| {
+        let res = client.stream_reply("/api/chat", &body, &cancel, |event| {
             let _ = updates.send(Event::Progress { chat: chat.clone(), idx, event });
             repaint.request_repaint();
         });
@@ -339,6 +362,13 @@ pub fn spawn(tx: &Sender<Event>, ctx: &egui::Context, f: impl FnOnce() -> Event 
 pub fn normalize_base(s: &str) -> String {
     let s = s.trim().trim_end_matches('/');
     if s.starts_with("http://") || s.starts_with("https://") { s.to_string() } else { format!("http://{s}") }
+}
+
+/// `http://192.168.1.10:8080/?token=XXXX-XXXX` (посилання, яке показує сервер) → адреса й код доступу.
+fn split_code(base: &str) -> (String, Option<String>) {
+    let Some((address, query)) = base.split_once('?') else { return (base.to_string(), None) };
+    let code = query.split('&').find_map(|p| p.strip_prefix("token=")).filter(|c| !c.is_empty());
+    (address.trim_end_matches('/').to_string(), code.map(String::from))
 }
 
 fn encode(s: &str) -> String {
@@ -561,11 +591,36 @@ mod tests {
             stream.write_all(result.as_bytes()).unwrap();
         });
         let client = Client::new(&format!("http://{address}"), 1);
-        let reply = client.stream_reply("/api/agent", &json!({"message": "test"}), |_| {
+        let reply = client.stream_reply("/api/chat", &json!({"message": "test"}), &AtomicBool::new(false), |_| {
             panic!("heartbeats should not update the UI");
         }).unwrap();
         assert_eq!(reply["reply"], "done");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn access_code_from_the_address_is_sent_as_a_header() {
+        assert_eq!(split_code("http://h:1"), ("http://h:1".into(), None));
+        assert_eq!(split_code("http://h:1/?token="), ("http://h:1".into(), None));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = String::new();
+            for line in BufReader::new(&mut stream).lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                head += &format!("{}\n", line.to_ascii_lowercase());
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+            head
+        });
+        Client::new(&format!("{address}/?token=ABCD-2345"), 5).get("/api/info").unwrap();
+        let head = server.join().unwrap();
+        assert!(head.starts_with("get /api/info http"), "{head}");
+        assert!(head.contains("authorization: bearer abcd-2345\n"), "{head}");
     }
 
     #[test]
