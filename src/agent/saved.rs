@@ -73,6 +73,8 @@ impl SavedRun {
             resumable: run.resumable(self.status),
             reminders: vec![],
             generated_tokens: run.tokens,
+            generation_millis: run.generation_time.as_millis(),
+            tokens_per_second: crate::progress::speed(run.tokens, run.generation_time),
             millis: run.active_time.as_millis(),
             model: Some(self.model.clone()),
             web: run.web.clone(),

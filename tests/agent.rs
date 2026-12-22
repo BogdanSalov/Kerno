@@ -444,6 +444,8 @@ fn chat_warns_about_cut_reply_and_cut_request() {
     // Невчена модель не закінчує відповідь сама: її обриває ліміт.
     let r = e.chat("u", "Hi").unwrap();
     assert_eq!(r.stats.generated_tokens, 16);
+    assert!(r.stats.prefill_tokens > 0 && r.stats.tokens_per_second.unwrap() > 0.0);
+    assert!(r.stats.prefill_millis + r.stats.generation_millis <= r.stats.millis);
     assert!(r.warnings.len() == 1 && r.warnings[0].contains("16 токенів"), "{:?}", r.warnings);
     let r = e.chat("u2", &"x".repeat(200)).unwrap();
     assert!(r.warnings[0].contains("не вмістився"), "{:?}", r.warnings);

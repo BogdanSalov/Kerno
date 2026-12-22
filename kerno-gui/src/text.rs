@@ -212,6 +212,15 @@ impl<'a> Step<'a> {
 }
 
 /// «45 с», «12 хв 05 с», «3 год 07 хв».
+pub fn plural(n: u64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    match (n % 10, n % 100) {
+        (_, 11..=14) => many,
+        (1, _) => one,
+        (2..=4, _) => few,
+        _ => many,
+    }
+}
+
 pub fn duration(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs} с"),
@@ -287,6 +296,12 @@ mod tests {
         assert_eq!((second.title().as_str(), second.failed), ("2. run", true));
         assert!(Step::parse(&lines[2]).answer);
         assert_eq!(Step::parse(&lines[3]).title(), "4. перевірка змін: cargo test");
+    }
+
+    #[test]
+    fn plurals() {
+        let tokens = |n| plural(n, "токен", "токени", "токенів");
+        assert_eq!([1, 3, 5, 11, 13, 21, 80, 112].map(tokens), ["токен", "токени", "токенів", "токенів", "токенів", "токен", "токенів", "токенів"]);
     }
 
     #[test]

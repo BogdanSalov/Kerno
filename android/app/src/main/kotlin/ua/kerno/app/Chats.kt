@@ -2,6 +2,7 @@ package ua.kerno.app
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 /** Репліка чату. Поля агента повторюють відповідь сервера (`AgentReply`). */
 class Message(val mine: Boolean, var text: String = "") {
@@ -28,9 +29,26 @@ class Message(val mine: Boolean, var text: String = "") {
     var warning: String? = null
     var tokens = 0
     var millis = 0L
+    /** Токенів за секунду; 0 — модель ще не писала або сервер старіший і не повідомляє. */
+    var speed = 0.0
 
     /** Що відбувається просто зараз; не зберігається. */
     var stage = ""
+
+    /** Подія `text`, `stage` або `thought`. Швидкість є лише в тих, що надходять, поки модель пише. */
+    fun live(event: JSONObject) {
+        if (event.optString("kind") == "text") text = event.optString("text") else stage = event.optString("text")
+        tokens = event.optInt("tokens")
+        speed = event.optDouble("tokens_per_second", 0.0)
+        millis = 0
+    }
+
+    /** «3,0 ток/с · 80 токенів · 27 с»; час містить і читання запиту. */
+    fun speedLine(): String = listOfNotNull(
+        speed.takeIf { it > 0 }?.let { String.format(UK, if (it < 100) "%.1f ток/с" else "%.0f ток/с", it) },
+        tokens.takeIf { it > 0 }?.let { "$it ${plural(it, "токен", "токени", "токенів")}" },
+        millis.takeIf { it > 0 }?.let(::duration),
+    ).joinToString(" · ")
 
     fun step(step: JSONObject) {
         for (i in 0 until steps.length()) {
@@ -87,13 +105,14 @@ class Message(val mine: Boolean, var text: String = "") {
         val stats = r.optJSONObject("stats") ?: r
         tokens = stats.optInt("generated_tokens")
         millis = stats.optLong("millis")
+        speed = stats.optDouble("tokens_per_second", 0.0)
     }
 
     fun toJson(): JSONObject = JSONObject()
         .put("mine", mine).put("text", text).put("agent", agent).put("live", live).put("detached", detached).put("warning", warning)
         .put("error", error).put("request_id", requestId).put("run_id", runId).put("turn_id", turnId)
         .put("status", status).put("steps", steps).put("pending", pending).put("resumable", resumable)
-        .put("rating", rating).put("model", model).put("web", web).put("tokens", tokens).put("millis", millis)
+        .put("rating", rating).put("model", model).put("web", web).put("tokens", tokens).put("millis", millis).put("speed", speed)
         .put("changed", changed).put("undone", undone)
 
     companion object {
@@ -115,6 +134,7 @@ class Message(val mine: Boolean, var text: String = "") {
             web = j.optJSONArray("web")
             tokens = j.optInt("tokens")
             millis = j.optLong("millis")
+            speed = j.optDouble("speed", 0.0)
             changed = j.optJSONArray("changed") ?: JSONArray()
             undone = j.optBoolean("undone")
         }
@@ -157,6 +177,24 @@ class Chat(val id: String, val server: String) {
             updated = j.optLong("updated")
             j.optJSONArray("messages")?.objects()?.forEach { messages += Message.fromJson(it) }
         }
+    }
+}
+
+private val UK: Locale = Locale.forLanguageTag("uk")
+
+fun plural(n: Int, one: String, few: String, many: String) = when {
+    n % 100 in 11..14 -> many
+    n % 10 == 1 -> one
+    n % 10 in 2..4 -> few
+    else -> many
+}
+
+private fun duration(millis: Long): String {
+    val seconds = (millis + 500) / 1000
+    return when {
+        seconds < 10 -> String.format(UK, "%.1f с", millis / 1000.0)
+        seconds < 60 -> "$seconds с"
+        else -> "${seconds / 60} хв ${seconds % 60} с"
     }
 }
 

@@ -43,6 +43,8 @@
   .fb button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
   .fb input { flex:1; min-width:160px; padding:3px 6px; border:1px solid var(--border); border-radius:6px; background:var(--card); }
   .cut { margin-top:8px; padding:6px 10px; border:1px solid #d9a400; border-radius:8px; font-size:13px; }
+  .speed { margin-top:6px; font-size:12.5px; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .speed:empty { display:none; }
   .steps ol { margin:4px 0; padding-left:20px; }
   .steps li { margin-bottom:6px; }
   .steps pre { margin:2px 0 0; padding:4px 6px; background:var(--bg); border-radius:6px; white-space:pre-wrap; max-height:160px; overflow:auto; font-size:12px; }
@@ -269,8 +271,29 @@ async function streamReply(path, body, update) {
   }
 }
 
+// «3,0 ток/с · 80 токенів · 27 с»: швидкість самої генерації, а час — разом із читанням запиту.
+// Під час генерації часу ще немає; для дій без моделі рядок порожній.
+function speedText(s) {
+  if (!s.tokens_per_second) return "";
+  const uk = (n, digits) => n.toLocaleString("uk", {minimumFractionDigits: digits, maximumFractionDigits: digits});
+  const n = s.generated_tokens ?? s.tokens;
+  const word = {one: "токен", few: "токени"}[new Intl.PluralRules("uk").select(n)] || "токенів";
+  const parts = [`${uk(s.tokens_per_second, s.tokens_per_second < 100 ? 1 : 0)} ток/с`, `${uk(n, 0)} ${word}`];
+  if (s.millis != null) {
+    const seconds = Math.round(s.millis / 1000);
+    parts.push(seconds < 10 ? `${uk(s.millis / 1000, 1)} с` : seconds < 60 ? `${seconds} с` : `${Math.floor(seconds / 60)} хв ${seconds % 60} с`);
+  }
+  return parts.join(" · ");
+}
+function speedLine(s) {
+  const line = el("div", "speed", speedText(s));
+  line.title = "Швидкість, з якою модель писала. Загальний час містить і читання запиту";
+  return line;
+}
+
 function liveAgent(box, userId) {
   const status = el("div", "", "Агент працює…");
+  const speed = el("div", "speed");
   const steps = el("div");
   const stop = el("button", "", "Стоп");
   stop.title = "Зупинити завдання. Виконані кроки збережуться";
@@ -287,13 +310,16 @@ function liveAgent(box, userId) {
   const bar = el("div", "fb");
   bar.append(stop);
   const root = el("div");
-  root.append(status, steps, bar);
+  root.append(status, speed, steps, bar);
   box.append(root);
   const observed = [];
   const live = { started: false, close: () => root.remove() };
   live.update = event => {
     if (event.kind === "job") live.started = true;
-    if (event.kind === "stage" || event.kind === "thought") status.textContent = event.text;
+    if (event.kind === "stage" || event.kind === "thought") {
+      status.textContent = event.text;
+      speed.textContent = speedText(event);
+    }
     if (event.kind === "step") {
       const i = observed.findIndex(step => step.n === event.step.n);
       if (i < 0) observed.push(event.step);
@@ -317,6 +343,7 @@ function details(r) {
   li(!s.speculative ? `Speculative decoding вимкнено: draft вгадував надто рідко, генерація напряму (${s.generated_tokens} токенів)` : `Speculative decoding: ${s.generated_tokens} токенів за ${s.verify_passes} перевірок великою моделлю (${s.tokens_per_target_pass.toFixed(2)} ток/прохід, прийнято ${(s.draft_acceptance * 100).toFixed(0)}% пропозицій draft)`);
   li(`Early exit: ${s.early_exits} токенів вийшли на середньому шарі`);
   li(`MoE: задіяно експертів по шарах ${s.experts_used.join(" ")}`);
+  li(`Читання запиту: ${fmt(s.prefill_tokens)} ток. за ${(s.prefill_millis / 1000).toFixed(1)} с · генерація: ${(s.generation_millis / 1000).toFixed(1)} с`);
   li(`Стан (робоча пам'ять): ${kb(s.state_bytes)} на ${fmt(s.context_tokens)} токенах контексту · ${s.millis} мс`);
   d.appendChild(ul);
   return d;
@@ -392,7 +419,7 @@ function stepTitle(s) {
 function stepsBox(r) {
   const d = el("details", "steps");
   d.open = true;
-  d.appendChild(el("summary", "", r.live ? `Кроки агента (${r.steps.length})` : `${r.helper || "Агент"}: кроків ${r.steps.length} · ${r.generated_tokens} токенів · ${(r.millis / 1000).toFixed(1)} с`));
+  d.appendChild(el("summary", "", r.live ? `Кроки агента (${r.steps.length})` : `${r.helper || "Агент"}: кроків ${r.steps.length}`));
   const ol = el("ol");
   for (const s of r.steps) {
     const li = el("li");
@@ -558,6 +585,7 @@ function renderAgent(box, r) {
   const plan = planBox(r);
   if (plan) box.appendChild(plan);
   box.appendChild(stepsBox(r));
+  box.appendChild(speedLine(r));
   if (r.web) box.appendChild(sources(r.web));
   if (r.pending) box.appendChild(confirmBox(box, r.pending));
   if (r.resumable) box.appendChild(resumeBar(box, r.run_id));
@@ -664,7 +692,7 @@ $("f").addEventListener("submit", async (e) => {
     }
     const r = await streamReply("/api/chat", {user_id: user(), message: text, model, web_search}, event => {
       if (event.kind === "text") {
-        pending.textContent = event.text;
+        pending.replaceChildren(event.text, speedLine(event));
         log.scrollTop = log.scrollHeight;
       } else if (event.kind === "stage") {
         pending.textContent = event.text;
@@ -672,6 +700,7 @@ $("f").addEventListener("submit", async (e) => {
     });
     pending.textContent = r.reply || "(порожня відповідь)";
     for (const warning of r.warnings || []) pending.appendChild(el("div", "cut", "⚠ " + warning));
+    pending.appendChild(speedLine(r.stats));
     if (r.web) pending.appendChild(sources(r.web));
     pending.appendChild(feedbackBar(r.turn_id));
     pending.appendChild(details(r));

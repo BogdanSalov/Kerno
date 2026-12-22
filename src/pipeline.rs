@@ -199,6 +199,13 @@ pub struct TurnStats {
     pub experts_used: Vec<usize>,
     pub state_bytes: usize,
     pub context_tokens: usize,
+    /// Скільки токенів запиту модель прочитала (решту взято з кешу) і за який час.
+    pub prefill_tokens: usize,
+    pub prefill_millis: u128,
+    /// Скільки часу модель писала відповідь, без читання запиту.
+    pub generation_millis: u128,
+    pub tokens_per_second: Option<f32>,
+    /// Увесь час відповіді разом із читанням запиту.
     pub millis: u128,
 }
 
@@ -960,12 +967,14 @@ impl Engine {
         let mut dstats = draft.new_stats();
         let (ctx, last) = prompt.split_at(prompt.len() - 1);
         let spec_on = sess.spec_on;
+        let t_prefill = Instant::now();
         for &t in ctx {
             target.step(&mut sess.ts, t, false, &mut tstats);
             if spec_on {
                 draft.step(&mut sess.ds, t, false, &mut dstats);
             }
         }
+        let prefill_millis = t_prefill.elapsed().as_millis();
         let prefill_exits = tstats.early_exits;
 
         // 4. Генерація: speculative decoding; early exit лише для простих запитів.
@@ -978,6 +987,7 @@ impl Engine {
             let tok = Arc::clone(&tok);
             Box::new(move |ids| tok.decode(ids).trim_end_matches('\u{FFFD}').to_owned())
         });
+        let t_gen = Instant::now();
         let res = if spec_on {
             let r = speculative_generate(
                 target,
@@ -1015,6 +1025,7 @@ impl Engine {
                 ..Default::default()
             }
         };
+        let generation = t_gen.elapsed();
         // Останній токен (зокрема <eos>) ще не поданий у стан: подамо його на початку наступної репліки.
         sess.pending = res.tokens.last().copied();
         let end = res
@@ -1089,6 +1100,10 @@ impl Engine {
                 experts_used,
                 state_bytes: sess.ts.bytes(),
                 context_tokens: sess.ts.pos,
+                prefill_tokens: ctx.len(),
+                prefill_millis,
+                generation_millis: generation.as_millis(),
+                tokens_per_second: crate::progress::speed(res.tokens.len(), generation),
                 millis: started.elapsed().as_millis(),
             },
         })
@@ -1189,7 +1204,7 @@ impl Engine {
         sess.hybrid_history_len = sess.hybrid_history_len.saturating_sub(removed);
         let t_prefill = Instant::now();
         let (logits, lcp) = hf.model.prefill(state, &ids, lora_ref);
-        let prefill_ms = t_prefill.elapsed().as_millis();
+        let prefill_millis = t_prefill.elapsed().as_millis();
         let t_gen = Instant::now();
         // Speculative decoding, якщо є draft-модель (з LoRA — теж: перевіряє адаптована модель).
         // Коротша draft-модель не має обмежувати контекст основної.
@@ -1223,13 +1238,15 @@ impl Engine {
             },
             rng,
         );
-        let gen_s = t_gen.elapsed().as_secs_f32();
+        let generation = t_gen.elapsed();
+        let tokens_per_second = crate::progress::speed(out.len(), generation);
+        let prefill_tokens = ids.len() - lcp;
         tracing::info!(
-            "HF {name}: контекст {} (з кешу {lcp}), prefill {} ток. за {prefill_ms} мс, генерація {} ток. ({:.1} ток/с{})",
+            "HF {name}: контекст {} (з кешу {lcp}), prefill {} ток. за {prefill_millis} мс, генерація {} ток. ({:.1} ток/с{})",
             state.pos(),
-            ids.len() - lcp,
+            prefill_tokens,
             out.len(),
-            out.len() as f32 / gen_s.max(1e-3),
+            tokens_per_second.unwrap_or(0.0),
             if draft.is_some() {
                 format!(", draft: прийнято {:.0}%, {} проходів", spec.acceptance() * 100.0, spec.passes)
             } else {
@@ -1294,6 +1311,10 @@ impl Engine {
                 experts_used: vec![],
                 state_bytes,
                 context_tokens,
+                prefill_tokens,
+                prefill_millis,
+                generation_millis: generation.as_millis(),
+                tokens_per_second,
                 millis: started.elapsed().as_millis(),
             },
         })
@@ -1574,6 +1595,8 @@ impl Engine {
                     resumable: false,
                     reminders: self.tasks(&user).reminders,
                     generated_tokens: 0,
+                    generation_millis: 0,
+                    tokens_per_second: None,
                     millis,
                     model: None,
                     web: None,
@@ -1789,7 +1812,7 @@ impl Engine {
             }
         };
         let mem_path = self.memory_path(user);
-        let tokens_before = run.tokens;
+        let (tokens_before, generation_before) = (run.tokens, run.generation_time);
 
         // Рішення користувача виконується одразу: ані ліміт часу завдання, ані завантаження
         // моделі не можуть загубити дозволену дію.
@@ -1849,10 +1872,13 @@ impl Engine {
         sess.memory.save(&mem_path)?;
         let steps = run.steps.clone();
         let tokens = run.tokens - tokens_before;
+        let generation = run.generation_time.saturating_sub(generation_before);
+        let tokens_per_second = crate::progress::speed(tokens, generation);
         tracing::info!(
-            "агент {user}: {:?}, кроків {}, токенів {tokens}, {} мс",
+            "агент {user}: {:?}, кроків {}, токенів {tokens} ({:.1} ток/с), {} мс",
             status,
             steps.len(),
+            tokens_per_second.unwrap_or(0.0),
             started.elapsed().as_millis()
         );
         let mut turn_id = None;
@@ -1892,6 +1918,8 @@ impl Engine {
             resumable,
             reminders,
             generated_tokens: tokens,
+            generation_millis: generation.as_millis(),
+            tokens_per_second,
             millis: started.elapsed().as_millis(),
             model: Some(name.to_string()),
             web: run.web,
@@ -1958,6 +1986,7 @@ impl Engine {
             compact_system: run.compact_system.clone(),
             workspace_evidence,
             partial: None,
+            generation_time: std::time::Duration::ZERO,
             lora: lora.as_ref().map(|l| &*l.1),
         };
         let started = Instant::now();

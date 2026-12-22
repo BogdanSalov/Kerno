@@ -488,6 +488,13 @@ pub fn diagnostics(r: &Value) -> Vec<String> {
     out.push(format!("Early exit: {} токенів вийшли на середньому шарі", s["early_exits"].as_u64().unwrap_or(0)));
     let experts: Vec<String> = s["experts_used"].as_array().map(|a| a.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
     out.push(format!("MoE: задіяно експертів по шарах {}", experts.join(" ")));
+    if let Some(tokens) = s["prefill_tokens"].as_u64() {
+        out.push(format!(
+            "Читання запиту: {tokens} ток. за {:.1} с · генерація: {:.1} с",
+            f(s, "prefill_millis") / 1000.0,
+            f(s, "generation_millis") / 1000.0
+        ));
+    }
     out.push(format!(
         "Стан (робоча пам'ять): {} на {} токенах контексту · {} мс",
         kb(f(s, "state_bytes")),
@@ -498,6 +505,19 @@ pub fn diagnostics(r: &Value) -> Vec<String> {
         out.push(format!("LoRA-адаптер: v{a}"));
     }
     out
+}
+
+/// «3,0 ток/с · 80 токенів · 27 с» для відповіді сервера або події під час генерації (у ній часу ще немає).
+/// Порожньо, якщо модель нічого не писала або сервер старіший і швидкості не повідомляє.
+pub fn speed_line(s: &Value) -> String {
+    let Some(speed) = s["tokens_per_second"].as_f64() else { return String::new() };
+    let tokens = s["generated_tokens"].as_u64().or(s["tokens"].as_u64()).unwrap_or(0);
+    let speed = if speed < 100.0 { format!("{speed:.1}").replace('.', ",") } else { format!("{speed:.0}") };
+    let mut line = format!("{speed} ток/с · {tokens} {}", crate::text::plural(tokens, "токен", "токени", "токенів"));
+    if let Some(millis) = s["millis"].as_f64() {
+        line += &format!(" · {}", crate::text::duration((millis / 1000.0).round() as u64));
+    }
+    line
 }
 
 pub fn web_diagnostics(web: &Value) -> Vec<String> {
@@ -596,6 +616,14 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn speed_is_shown_while_writing_and_after() {
+        assert_eq!(speed_line(&json!({"kind":"text", "tokens":12, "tokens_per_second":2.96})), "3,0 ток/с · 12 токенів");
+        assert_eq!(speed_line(&json!({"generated_tokens":81, "tokens_per_second":3.04, "millis":27_300})), "3,0 ток/с · 81 токен · 27 с");
+        assert_eq!(speed_line(&json!({"tokens":1, "tokens_per_second":null})), "");
+        assert_eq!(speed_line(&json!({"generated_tokens":80, "millis":27_300})), "");
+    }
 
     #[test]
     fn heartbeats_keep_a_stream_open_past_the_request_timeout() {
