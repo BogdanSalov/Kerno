@@ -1,0 +1,387 @@
+//! Фонові завдання агента. Завдання належить серверу, а не HTTP-з'єднанню: клієнт може
+//! закрити чат, повернутися й побачити прогрес або результат. Зупиняє його лише «Стоп».
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::Result;
+use axum::body::Body;
+use axum::http::{header, HeaderName};
+use axum::response::{IntoResponse, Response};
+use kerno::agent::AgentReply;
+use kerno::pipeline::{sanitize_user, Engine};
+use serde_json::{json, Value};
+use tokio::sync::{watch, Notify};
+
+pub const STREAM_TYPE: &str = "application/x-ndjson";
+/// Скільки завершених завдань тримати в пам'яті для клієнтів, які повернуться пізніше.
+const KEEP_FINISHED: usize = 32;
+
+#[derive(Default)]
+struct State {
+    steps: Vec<Value>,
+    stage: Option<(u64, Value)>,
+    outcome: Option<std::result::Result<Value, String>>,
+}
+
+pub struct Job {
+    seq: u64,
+    pub task: String,
+    /// Ключ, який придумав клієнт: за ним він упізнає своє завдання після обриву зв'язку.
+    pub request_id: Option<String>,
+    cancel: AtomicBool,
+    stop: Notify,
+    state: Mutex<State>,
+    changed: watch::Sender<u64>,
+}
+
+impl Job {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn update(&self, change: impl FnOnce(&mut State, u64)) {
+        // Спершу стан, потім номер зміни: інакше читач міг би прокинутися зарано.
+        let next = *self.changed.borrow() + 1;
+        change(&mut self.state(), next);
+        self.changed.send_modify(|version| *version += 1);
+    }
+
+    fn push(&self, event: Value) {
+        self.update(|state, version| {
+            if event["kind"] == "step" {
+                state.steps.push(event);
+            } else {
+                state.stage = Some((version, event));
+            }
+        });
+    }
+
+    fn finish(&self, outcome: std::result::Result<Value, String>) {
+        self.update(|state, _| state.outcome = Some(outcome));
+    }
+
+    pub fn active(&self) -> bool {
+        self.state().outcome.is_none()
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.stop.notify_one();
+    }
+
+    fn header(&self) -> Value {
+        json!({"kind":"job", "request_id":self.request_id, "task":self.task})
+    }
+
+    /// Стан завдання для клієнта, який щойно відкрив чат.
+    pub fn snapshot(&self) -> Value {
+        let mut view = self.header();
+        view["state"] = match &self.state().outcome {
+            None => "active".into(),
+            Some(Ok(result)) => {
+                view["result"] = result.clone();
+                "done".into()
+            }
+            Some(Err(error)) => {
+                view["error"] = error.clone().into();
+                "error".into()
+            }
+        };
+        view
+    }
+
+    async fn wait(&self) -> std::result::Result<Value, String> {
+        let mut changed = self.changed.subscribe();
+        loop {
+            changed.borrow_and_update();
+            if let Some(outcome) = self.state().outcome.clone() {
+                return outcome;
+            }
+            // Відправник живе в самому завданні, тож канал не закриється.
+            let _ = changed.changed().await;
+        }
+    }
+
+    /// NDJSON: усі кроки від початку, поточний стан, потім нові події й результат.
+    pub fn follow(self: Arc<Self>) -> Response {
+        struct Follower {
+            job: Arc<Job>,
+            changed: watch::Receiver<u64>,
+            heartbeat: tokio::time::Interval,
+            queue: VecDeque<Value>,
+            steps: usize,
+            stage: u64,
+            done: bool,
+        }
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let follower = Follower {
+            changed: self.changed.subscribe(),
+            queue: VecDeque::from([self.header()]),
+            job: self,
+            heartbeat,
+            steps: 0,
+            stage: 0,
+            done: false,
+        };
+        let stream = futures_util::stream::unfold(follower, |mut f| async move {
+            loop {
+                if let Some(event) = f.queue.pop_front() {
+                    return Some((Ok::<_, std::convert::Infallible>(format!("{event}\n")), f));
+                }
+                if f.done {
+                    return None;
+                }
+                f.changed.borrow_and_update();
+                {
+                    let state = f.job.state();
+                    f.queue.extend(state.steps[f.steps..].iter().cloned());
+                    f.steps = state.steps.len();
+                    if let Some((version, event)) = state.stage.as_ref().filter(|(version, _)| *version > f.stage) {
+                        f.stage = *version;
+                        f.queue.push_back(event.clone());
+                    }
+                    if let Some(outcome) = &state.outcome {
+                        f.done = true;
+                        f.queue.push_back(match outcome {
+                            Ok(result) => json!({"kind":"result", "result":result}),
+                            Err(error) => json!({"kind":"error", "text":error}),
+                        });
+                    }
+                }
+                if f.queue.is_empty() {
+                    tokio::select! {
+                        biased;
+                        _ = f.changed.changed() => {}
+                        _ = f.heartbeat.tick() => f.queue.push_back(json!({"kind":"heartbeat"})),
+                    }
+                }
+            }
+        });
+        stream_response(Body::from_stream(stream))
+    }
+}
+
+pub fn stream_response(body: Body) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, STREAM_TYPE),
+        (header::CACHE_CONTROL, "no-cache, no-transform"),
+        (HeaderName::from_static("x-accel-buffering"), "no"),
+    ];
+    (headers, body).into_response()
+}
+
+/// Останнє завдання кожного чату (ключ `user~chat`).
+#[derive(Default)]
+pub struct Jobs {
+    seq: AtomicU64,
+    jobs: Mutex<HashMap<String, Arc<Job>>>,
+}
+
+impl Jobs {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<Job>>> {
+        self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn get(&self, user_id: &str) -> Option<Arc<Job>> {
+        self.lock().get(&sanitize_user(user_id)).cloned()
+    }
+
+    /// Просить завдання чату зупинитися; false — нічого не виконується.
+    pub fn stop(&self, user_id: &str) -> bool {
+        match self.get(user_id).filter(|job| job.active()) {
+            Some(job) => {
+                job.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Зупиняє завдання чату, чекає на його кінець і забуває результат (кінець сесії, видалення чату).
+    pub async fn discard(&self, user_id: &str) {
+        let key = sanitize_user(user_id);
+        let Some(job) = self.get(&key) else { return };
+        job.cancel();
+        let _ = job.wait().await;
+        let mut jobs = self.lock();
+        if jobs.get(&key).is_some_and(|current| current.seq == job.seq) {
+            jobs.remove(&key);
+        }
+    }
+
+    /// Те саме для всіх чатів користувача.
+    pub async fn discard_user(&self, user_id: &str) {
+        let key = sanitize_user(user_id);
+        let base = kerno::pipeline::base_user(&key);
+        let keys: Vec<String> = self.lock().keys().filter(|k| kerno::pipeline::base_user(k) == base).cloned().collect();
+        for key in keys {
+            self.discard(&key).await;
+        }
+    }
+
+    /// Вимкнення сервера: стан завдань уже на диску, їх можна буде продовжити.
+    pub fn stop_all(&self) {
+        for job in self.lock().values() {
+            job.cancel();
+        }
+    }
+
+    /// Ставить завдання в чергу до рушія. В одному чаті одночасно виконується одне.
+    pub fn start(
+        &self,
+        engine: Arc<tokio::sync::Mutex<Engine>>,
+        user_id: &str,
+        task: String,
+        request_id: Option<String>,
+        run: impl FnOnce(&mut Engine) -> Result<AgentReply> + Send + 'static,
+    ) -> Result<Arc<Job>> {
+        let key = sanitize_user(user_id);
+        let job = Arc::new(Job {
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            task,
+            request_id,
+            cancel: AtomicBool::new(false),
+            stop: Notify::new(),
+            state: Mutex::default(),
+            changed: watch::Sender::new(0),
+        });
+        {
+            let mut jobs = self.lock();
+            anyhow::ensure!(
+                !jobs.get(&key).is_some_and(|job| job.active()),
+                "агент уже виконує завдання в цьому чаті. Дочекайтеся результату або натисніть «Стоп»"
+            );
+            jobs.insert(key, job.clone());
+            let mut finished: Vec<_> = jobs.iter().filter(|(_, job)| !job.active()).map(|(k, job)| (job.seq, k.clone())).collect();
+            finished.sort_unstable();
+            for (_, key) in finished.iter().rev().skip(KEEP_FINISHED) {
+                jobs.remove(key);
+            }
+        }
+        let worker = job.clone();
+        tokio::spawn(async move {
+            if engine.try_lock().is_err() {
+                worker.push(json!({"kind":"stage", "text":"У черзі: модель зайнята іншим запитом…"}));
+            }
+            let mut guard = tokio::select! {
+                biased;
+                _ = worker.stop.notified() => {
+                    worker.finish(Err("Завдання зупинено до початку виконання.".into()));
+                    return;
+                }
+                guard = engine.lock_owned() => guard,
+            };
+            let (events, cancelled) = (worker.clone(), worker.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                kerno::progress::with_stream(
+                    move |event| events.push(event),
+                    move || cancelled.cancel.load(Ordering::SeqCst),
+                    || run(&mut guard),
+                )
+            }).await;
+            worker.finish(match result {
+                Ok(Ok(reply)) => serde_json::to_value(reply).map_err(|e| e.to_string()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(format!("завдання аварійно завершилося: {error}")),
+            });
+        });
+        Ok(job)
+    }
+
+    /// Відповідь на запит, що запустив завдання: потік подій або один JSON наприкінці.
+    pub async fn respond(job: Arc<Job>, stream: bool) -> Result<Response> {
+        if stream {
+            return Ok(job.follow());
+        }
+        match job.wait().await {
+            Ok(result) => Ok(axum::Json(result).into_response()),
+            Err(error) => Err(anyhow::anyhow!(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use kerno::model::Config;
+    use kerno::pipeline::{AgentConfig, EngineConfig, MEM_DIM};
+
+    fn engine(dir: &std::path::Path) -> Arc<tokio::sync::Mutex<Engine>> {
+        let engine = Engine::new(EngineConfig {
+            roles: Default::default(),
+            seed: 1,
+            target_precision: kerno::quant::Precision::Int8,
+            draft: kerno::pipeline::DraftKind::Int4,
+            spec_k: 4,
+            max_new_simple: 8,
+            max_new_complex: 8,
+            recall_k: 3,
+            memory_dir: dir.join("memory"),
+            checkpoint: None,
+            draft_checkpoint: None,
+            web: None,
+            model_config: Config::preset("tiny", kerno::tokenizer::VOCAB, MEM_DIM),
+            sessions_dir: dir.join("sessions"),
+            adapters_dir: dir.join("adapters"),
+            hf: None,
+            agent: AgentConfig { dir: dir.join("agent"), ..Default::default() },
+        })
+        .unwrap();
+        Arc::new(tokio::sync::Mutex::new(engine))
+    }
+
+    /// Завдання, що звітує про кроки й працює, доки його не зупинять.
+    fn endless(_: &mut Engine) -> Result<AgentReply> {
+        kerno::progress::emit(|| json!({"kind":"step", "step":{"n":1}}));
+        while !kerno::progress::cancelled() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        anyhow::bail!("stopped")
+    }
+
+    async fn next(body: &mut (impl StreamExt<Item = Result<axum::body::Bytes, axum::Error>> + Unpin)) -> Value {
+        loop {
+            let line = body.next().await.expect("потік триває").unwrap();
+            let event: Value = serde_json::from_slice(&line).unwrap();
+            if event["kind"] != "heartbeat" {
+                return event;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn job_outlives_its_client_and_stops_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, jobs) = (engine(dir.path()), Jobs::default());
+        let job = jobs.start(engine.clone(), "u~c", "task".into(), Some("key".into()), endless).unwrap();
+        let mut body = job.clone().follow().into_body().into_data_stream();
+        assert_eq!(next(&mut body).await["request_id"], "key");
+        assert_eq!(next(&mut body).await["step"]["n"], 1);
+        drop(body);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(job.active(), "обрив зв'язку не зупиняє завдання");
+        assert!(jobs.start(engine.clone(), "u~c", "again".into(), None, endless).is_err());
+
+        // Завдання іншого чату чекає в черзі, і його можна скасувати ще до початку.
+        let queued = jobs.start(engine.clone(), "u~d", "second".into(), None, endless).unwrap();
+        assert!(jobs.stop("u~d"));
+        assert!(queued.wait().await.unwrap_err().contains("до початку"));
+
+        // Новий клієнт бачить усе від першого кроку.
+        let mut body = jobs.get("u~c").unwrap().follow().into_body().into_data_stream();
+        next(&mut body).await;
+        assert_eq!(next(&mut body).await["step"]["n"], 1);
+        assert!(jobs.stop("u~c"));
+        assert_eq!(next(&mut body).await, json!({"kind":"error", "text":"stopped"}));
+        assert!(body.next().await.is_none());
+        assert_eq!(job.snapshot()["state"], "error");
+        assert!(!jobs.stop("u~c"));
+        jobs.discard_user("u").await;
+        assert!(jobs.get("u~c").is_none() && jobs.get("u~d").is_none());
+    }
+}

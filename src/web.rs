@@ -63,14 +63,14 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Passage {
     pub text: String,
     pub url: String,
     pub score: f32,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WebResult {
     pub query: String,
     pub hits: Vec<SearchHit>,

@@ -94,7 +94,7 @@ const $ = (id) => document.getElementById(id);
 const log = $("log");
 const user = () => $("user").value.trim() || "default";
 $("user").value = localStorage.getItem("kerno-user") || "default";
-$("user").addEventListener("change", () => { localStorage.setItem("kerno-user", user()); loadFacts(); loadAdapters(); loadTasks(); });
+$("user").addEventListener("change", () => { localStorage.setItem("kerno-user", user()); loadFacts(); loadAdapters(); loadTasks(); restoreAgent(); });
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function add(cls, text) { const m = el("div", "msg " + cls, text); log.appendChild(m); log.scrollTop = log.scrollHeight; return m; }
@@ -108,12 +108,20 @@ async function api(path, opts = {}) {
   return j;
 }
 
+// Обрив зв'язку (на відміну від помилки сервера): завдання агента тим часом триває.
+function connectionLost(message) {
+  const error = new Error(message);
+  error.lost = true;
+  return error;
+}
+
+// body === null — GET: приєднатися до завдання, яке вже виконується.
 async function streamReply(path, body, update) {
   const r = await fetch(path, {
-    method: "POST",
+    method: body ? "POST" : "GET",
     headers: {"Content-Type": "application/json", "Accept": "application/x-ndjson"},
-    body: JSON.stringify(body),
-  });
+    body: body ? JSON.stringify(body) : undefined,
+  }).catch(() => { throw connectionLost("Немає з’єднання з сервером."); });
   if (!r.ok || r.headers.get("content-type") !== "application/x-ndjson") {
     const value = await r.json();
     if (!r.ok) throw new Error(value.error || r.statusText);
@@ -123,8 +131,8 @@ async function streamReply(path, body, update) {
   let pending = "";
   try {
     for (;;) {
-      const {value, done} = await reader.read();
-      if (done) throw new Error("З’єднання завершилося до отримання відповіді.");
+      const {value, done} = await reader.read().catch(() => ({done: true}));
+      if (done) throw connectionLost("З’єднання завершилося до отримання відповіді.");
       pending += value;
       const lines = pending.split("\n");
       pending = lines.pop();
@@ -141,12 +149,30 @@ async function streamReply(path, body, update) {
   }
 }
 
-function liveAgent(box) {
+function liveAgent(box, userId) {
   const status = el("div", "", "Агент працює…");
   const steps = el("div");
-  box.append(status, steps);
+  const stop = el("button", "", "Стоп");
+  stop.title = "Зупинити завдання. Виконані кроки збережуться";
+  stop.onclick = async () => {
+    stop.disabled = true;
+    try {
+      await api("/api/agent/stop", { method: "POST", body: JSON.stringify({ user_id: userId }) });
+      stop.textContent = "Зупиняється…";
+    } catch (err) {
+      stop.disabled = false;
+      status.textContent = "Не вдалося зупинити: " + err.message;
+    }
+  };
+  const bar = el("div", "fb");
+  bar.append(stop);
+  const root = el("div");
+  root.append(status, steps, bar);
+  box.append(root);
   const observed = [];
-  return event => {
+  const live = { started: false, close: () => root.remove() };
+  live.update = event => {
+    if (event.kind === "job") live.started = true;
     if (event.kind === "stage" || event.kind === "thought") status.textContent = event.text;
     if (event.kind === "step") {
       const i = observed.findIndex(step => step.n === event.step.n);
@@ -156,6 +182,7 @@ function liveAgent(box) {
     }
     log.scrollTop = log.scrollHeight;
   };
+  return live;
 }
 
 function details(r) {
@@ -220,7 +247,7 @@ function feedbackBar(turnId) {
 
 // ---------- Агент: кроки, підтвердження небезпечних дій, задачі ----------
 const tool = (name, args) => api("/api/agent/tool", { method: "POST", body: JSON.stringify({ user_id: user(), tool: name, args }) });
-const STATUS = { StepLimit: "ліміт кроків", TimeLimit: "ліміт часу", Error: "помилка" };
+const STATUS = { StepLimit: "ліміт кроків", TimeLimit: "ліміт часу", Error: "помилка", Stopped: "зупинено" };
 
 function stepsBox(r) {
   const d = el("details", "steps");
@@ -257,7 +284,7 @@ function confirmBox(box, p) {
     yes.disabled = no.disabled = true;
     c.appendChild(el("span", "", "агент продовжує…"));
     try {
-      renderAgent(box, await streamReply("/api/agent/confirm", {user_id: user(), run_id: p.run_id, approve}, liveAgent(box)));
+      renderAgent(box, await runAgent("/api/agent/confirm", {user_id: user(), run_id: p.run_id, approve}, box));
     } catch (err) {
       c.appendChild(el("div", "", "Помилка: " + err.message));
       yes.disabled = no.disabled = false;
@@ -271,12 +298,98 @@ function confirmBox(box, p) {
   return c;
 }
 
+function resumeBar(box, runId) {
+  const bar = el("div", "fb");
+  const go = el("button", "primary", "Продовжити");
+  go.title = "Продовжити з останнього кроку з новим лімітом часу й кроків";
+  go.onclick = async () => {
+    if ($("send").disabled) return;
+    $("send").disabled = go.disabled = true;
+    const before = [...box.childNodes];
+    box.replaceChildren();
+    try {
+      renderAgent(box, await runAgent("/api/agent/resume", {user_id: user(), run_id: runId}, box));
+    } catch (err) {
+      box.replaceChildren(...before);
+      bar.appendChild(el("span", "", "Помилка: " + err.message));
+      go.disabled = false;
+    } finally {
+      $("send").disabled = false;
+    }
+  };
+  bar.append(go);
+  return bar;
+}
+
+// Запускає завдання й стежить за ним. Якщо зв'язок обірвався, приєднується знову.
+async function runAgent(path, body, box) {
+  const request_id = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  const live = liveAgent(box, body.user_id);
+  try {
+    return await streamReply(path, {...body, request_id}, live.update);
+  } catch (err) {
+    if (!err.lost) throw err;
+    return await followAgent(body.user_id, request_id, live, err);
+  } finally {
+    live.close();
+  }
+}
+
+async function followAgent(userId, requestId, live, lost) {
+  const path = "/api/agent/job?user_id=" + encodeURIComponent(userId);
+  for (let delay = 1000; ; delay = Math.min(delay * 2, 15000)) {
+    if (lost) {
+      live.update({kind: "stage", text: "Зв’язок втрачено, завдання триває на сервері. Підключаюся знову…"});
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+    try {
+      const r = await fetch(path).catch(() => { throw connectionLost("Немає з’єднання з сервером."); });
+      if (!r.ok) throw connectionLost(r.statusText);
+      const job = await r.json().catch(() => { throw connectionLost("З’єднання обірвалося."); });
+      if (job.state === "saved" && live.started) return job.result;
+      if (!job.request_id || job.request_id !== requestId) throw new Error(lost?.message || "Завдання більше немає на сервері.");
+      if (job.state === "done") return job.result;
+      if (job.state === "error") throw new Error(job.error);
+      delay = 1000;
+      return await streamReply(path, null, live.update);
+    } catch (err) {
+      if (!err.lost) throw err;
+      lost = err;
+    }
+  }
+}
+
+// Після відкриття сторінки показує завдання, яке виконується, щойно завершилося або чекає продовження.
+async function restoreAgent() {
+  if ($("send").disabled) return;
+  const userId = user();
+  const job = await api("/api/agent/job?user_id=" + encodeURIComponent(userId)).catch(() => null);
+  if (!job || job.state === "none" || userId !== user() || $("send").disabled) return;
+  if (job.task) add("user", job.task);
+  const box = add("bot", "");
+  if (job.result) return renderAgent(box, job.result);
+  if (job.error) { box.textContent = "Помилка: " + job.error; return; }
+  if (!job.request_id) { box.textContent = "Агент виконує завдання, запущене іншою програмою."; return; }
+  $("send").disabled = true;
+  const live = liveAgent(box, userId);
+  live.started = true;
+  try {
+    renderAgent(box, await followAgent(userId, job.request_id, live));
+  } catch (err) {
+    box.textContent = "Помилка: " + err.message;
+  } finally {
+    live.close();
+    $("send").disabled = false;
+  }
+}
+
 function renderAgent(box, r) {
   box.replaceChildren(document.createTextNode(r.answer || "(порожня відповідь)"));
   if (STATUS[r.status]) { box.appendChild(document.createTextNode(" ")); box.appendChild(el("span", "tag", STATUS[r.status])); }
   box.appendChild(stepsBox(r));
   if (r.web) box.appendChild(sources(r.web));
   if (r.pending) box.appendChild(confirmBox(box, r.pending));
+  if (r.resumable) box.appendChild(resumeBar(box, r.run_id));
   if (r.turn_id) box.appendChild(feedbackBar(r.turn_id));
   log.scrollTop = log.scrollHeight;
   loadTasks();
@@ -337,7 +450,7 @@ $("f").addEventListener("submit", async (e) => {
   const web_search = $("webSearch").checked && !$("webSearch").disabled;
   try {
     if (agentOn) {
-      renderAgent(pending, await streamReply("/api/agent", {user_id: user(), message: text, model, web_search, profile: $("agentProfile").value}, liveAgent(pending)));
+      renderAgent(pending, await runAgent("/api/agent", {user_id: user(), message: text, model, web_search, profile: $("agentProfile").value}, pending));
       return;
     }
     const r = await streamReply("/api/chat", {user_id: user(), message: text, model, web_search}, event => {
@@ -477,6 +590,7 @@ loadAdapters();
 loadTasks().then(t => {
   if (t && t.reminders.length) add("sys", "Нагадування: " + t.reminders.map(k => `${k.title} (${overdue(k) ? "прострочено, " : ""}до ${k.due})`).join("; "));
 });
+restoreAgent();
 loadInfo().catch(e => $("info").textContent = "Помилка: " + e.message);
 </script>
 </body>

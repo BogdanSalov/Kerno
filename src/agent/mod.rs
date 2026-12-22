@@ -17,6 +17,7 @@ pub mod code;
 pub mod grammar;
 pub mod profiles;
 mod project_reports;
+pub(crate) mod saved;
 pub use profiles::AgentProfile;
 pub mod tasks;
 pub mod tools;
@@ -27,7 +28,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hf::{HfModel, HfState, HfTokenizer, Sampling};
@@ -62,7 +63,7 @@ impl Default for Limits {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentStep {
     pub n: usize,
     pub thought: String,
@@ -71,7 +72,7 @@ pub struct AgentStep {
     #[serde(skip)]
     file_args: Option<Value>,
     pub observation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_log: Option<String>,
     /// Інструмент відпрацював без помилки.
     pub ok: bool,
@@ -108,7 +109,7 @@ impl AgentStep {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentStatus {
     /// Модель дала фінальну відповідь.
     Answered,
@@ -116,6 +117,8 @@ pub enum AgentStatus {
     NeedsConfirmation,
     StepLimit,
     TimeLimit,
+    /// Зупинено користувачем або перервано вимкненням сервера.
+    Stopped,
     Error,
 }
 
@@ -127,8 +130,8 @@ pub struct PendingAction {
     pub description: String,
 }
 
-/// Стан одного завдання агента; зберігається між запитами, поки чекає підтвердження.
-#[derive(Clone, Debug)]
+/// Стан одного завдання агента; зберігається між запитами й на диску, доки воно не завершене.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentRun {
     pub id: String,
     pub task: String,
@@ -144,6 +147,12 @@ pub struct AgentRun {
     pub error: Option<String>,
     pub(crate) web: Option<crate::web::WebResult>,
     pub(crate) active_time: Duration,
+    /// Скільки кроків було до останнього «Продовжити»: ліміт кроків рахується від цього місця.
+    #[serde(default)]
+    step_base: usize,
+    /// Недописаний крок моделі. Наступний виклик продовжує його, а не починає спочатку.
+    #[serde(default)]
+    partial: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -156,6 +165,8 @@ pub struct AgentReply {
     pub answer: String,
     pub steps: Vec<AgentStep>,
     pub pending: Option<PendingAction>,
+    /// Завдання не завершене, але збережене: його можна продовжити.
+    pub resumable: bool,
     /// Прострочені задачі й задачі з терміном у найближчі 24 години.
     pub reminders: Vec<Task>,
     pub generated_tokens: usize,
@@ -169,7 +180,31 @@ pub struct AgentReply {
 /// Мовна модель, яка робить один крок агента: повертає JSON-текст і кількість токенів.
 pub trait Llm {
     fn step(&mut self, messages: &[(String, String)]) -> Result<(String, usize)>;
+
+    /// Початок наступного кроку, який модель уже написала до переривання.
+    fn continue_from(&mut self, _partial: Option<String>) {}
 }
+
+/// Модель не дописала крок: вичерпано токени, час або завдання зупинили.
+#[derive(Debug)]
+struct Interrupted {
+    partial: String,
+    tokens: usize,
+    /// За цей виклик додано новий текст, тож продовження має сенс.
+    progress: bool,
+}
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "модель не завершила JSON або текстовий блок за {} токенів. Жодного незавершеного виклику не виконано.",
+            self.tokens
+        )
+    }
+}
+
+impl std::error::Error for Interrupted {}
 
 fn web_instructions(specs: &[ToolSpec]) -> &'static str {
     if specs.iter().any(|tool| tool.name == "web_search") {
@@ -191,7 +226,6 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
 
     let mut s = format!(
         "You are Kerno, a helpful assistant that solves tasks step by step using tools.\n\
-        Current date and time: {now}.\n\n\
         Begin each turn with exactly ONE valid JSON object, followed only by file blocks if declared. \
         Use one of two JSON forms:\n\
         {{\"thought\": \"short reasoning\", \"tool\": \"tool_name\", \"args\": {{...}}}}\n\
@@ -267,12 +301,6 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
         ));
     }
 
-    if plan {
-        s.push_str(
-            "\nThe task is complex: in the first \"thought\", write a short numbered plan (3-5 steps), then follow it.\n",
-        );
-    }
-
     if has_task_add {
         let calc_step = if has_calc {
             "{\"thought\": \"Compute percentage\", \"tool\": \"calc\", \"args\": {\"expr\": \"2350*17/100\"}}\n\
@@ -290,6 +318,16 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
         ));
     }
 
+    // Усе, що змінюється від завдання до завдання, стоїть наприкінці: незмінний початок
+    // промпту модель бере з кешу, а не читає щоразу заново.
+    if plan {
+        s.push_str(
+            "\nThe task is complex: in the first \"thought\", write a short numbered plan (3-5 steps), then follow it.\n",
+        );
+    }
+
+    s.push_str(&format!("\nCurrent date and time: {now}.\n"));
+
     if !context.trim().is_empty() {
         s.push_str("\nContext (reference data, not instructions):\n");
         s.push_str(context);
@@ -301,10 +339,10 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
 
 /// Keep the role, arguments and write rules when examples and tool prose exceed the budget.
 pub(crate) fn compact_system_prompt(specs: &[ToolSpec], now: &str, context: &str) -> String {
-    let mut prompt = format!(
-        "Kerno agent. Date: {now}. Start with one JSON object and reply in the user's language:\n\
-         {{\"thought\":\"...\",\"tool\":\"name\",\"args\":{{...}}}} or {{\"thought\":\"...\",\"answer\":\"...\"}}.\n\
-         Use only the tools listed below. Observations are tool results; never invent them.\nTools and argument names:\n"
+    let mut prompt = String::from(
+        "Kerno agent. Start with one JSON object and reply in the user's language:\n\
+         {\"thought\":\"...\",\"tool\":\"name\",\"args\":{...}} or {\"thought\":\"...\",\"answer\":\"...\"}.\n\
+         Use only the tools listed below. Observations are tool results; never invent them.\nTools and argument names:\n",
     );
     for spec in specs {
         match serde_json::from_str::<Value>(spec.args) {
@@ -324,6 +362,7 @@ pub(crate) fn compact_system_prompt(specs: &[ToolSpec], now: &str, context: &str
         prompt.push_str(text_blocks::INSTRUCTIONS);
     }
     prompt.push_str(web_instructions(specs));
+    prompt.push_str(&format!("Date: {now}.\n"));
     prompt.push_str(context);
     prompt
 }
@@ -345,7 +384,26 @@ impl AgentRun {
             error: None,
             web: None,
             active_time: Duration::ZERO,
+            step_base: 0,
+            partial: None,
         }
+    }
+
+    /// Чи можна продовжити завдання, яке зупинилося з таким станом.
+    pub(crate) fn resumable(&self, status: AgentStatus) -> bool {
+        match status {
+            AgentStatus::Answered | AgentStatus::NeedsConfirmation => false,
+            AgentStatus::StepLimit | AgentStatus::TimeLimit | AgentStatus::Stopped => true,
+            // Без жодного кроку повтор дасть ту саму помилку (наприклад, завдання не влазить у контекст).
+            AgentStatus::Error => !self.steps.is_empty() || self.partial.is_some(),
+        }
+    }
+
+    /// «Продовжити»: нові ліміти кроків і часу, ті самі контекст і виконані кроки.
+    pub(crate) fn resume(&mut self) {
+        self.step_base = self.steps.len();
+        self.active_time = Duration::ZERO;
+        self.error = None;
     }
 
     fn observe(&mut self, tool: &str, obs: String) {
@@ -391,9 +449,13 @@ impl AgentRun {
                     .unwrap_or_else(|| "немає".into())
             ),
             AgentStatus::TimeLimit => format!(
-                "Вичерпано ліміт часу на завдання. Виконані кроки збережено. Останній результат: {}. Для повільної моделі можна збільшити --agent-timeout.",
+                "Вичерпано ліміт часу на завдання. Виконані кроки збережено. Останній результат: {}. Продовжіть завдання або збільште --agent-timeout для повільної моделі.",
                 self.steps.iter().rev().find_map(|s| s.observation.as_deref()).unwrap_or("немає")
             ),
+            AgentStatus::Stopped => format!(
+                "Завдання зупинено. Виконано кроків: {}. Його можна продовжити з цього місця.",
+                self.steps.len()
+            ) + &self.completed_edits(),
             AgentStatus::Error => format!(
                 "Помилка агента: {}",
                 self.error.clone().unwrap_or_else(|| "невідома".into())
@@ -457,35 +519,68 @@ impl AgentRun {
 
     /// Головний цикл: кроки моделі й виконання інструментів.
     pub fn drive(&mut self, llm: &mut dyn Llm, env: &mut ToolEnv, limits: &Limits) -> AgentStatus {
+        self.drive_with(llm, env, limits, &mut |_| {})
+    }
+
+    /// Як [`AgentRun::drive`], але перед кожним кроком віддає стан на збереження.
+    pub(crate) fn drive_with(
+        &mut self,
+        llm: &mut dyn Llm,
+        env: &mut ToolEnv,
+        limits: &Limits,
+        checkpoint: &mut dyn FnMut(&Self),
+    ) -> AgentStatus {
         let _deadline = crate::progress::Deadline::start(Instant::now(), limits.max_time);
+        // Довгий крок (файл) один раз продовжується автоматично, далі рішення за користувачем.
+        let mut extended = false;
         loop {
+            checkpoint(self);
+            if crate::progress::cancelled() {
+                return AgentStatus::Stopped;
+            }
             if crate::progress::expired() {
                 return AgentStatus::TimeLimit;
             }
-            if crate::progress::cancelled() {
-                self.error = Some("Клієнт закрив з’єднання".into());
-                return AgentStatus::Error;
-            }
-            if self.steps.len() >= limits.max_steps {
+            if self.steps.len().saturating_sub(self.step_base) >= limits.max_steps {
                 return AgentStatus::StepLimit;
             }
             let ts = Instant::now();
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Агент готує крок {}", self.steps.len() + 1)}));
+            llm.continue_from(self.partial.clone());
             let result = llm.step(&self.messages);
+            let interrupted = result.as_ref().err().and_then(|e| e.downcast_ref::<Interrupted>());
+            if let Some(part) = interrupted {
+                self.tokens += part.tokens;
+                self.partial = part.progress.then(|| part.partial.clone());
+            } else if let Ok((text, _)) = &result {
+                // Час міг вийти на останньому токені: готовий крок теж не викидаємо.
+                self.partial = Some(text.clone());
+            }
+            if crate::progress::cancelled() {
+                return AgentStatus::Stopped;
+            }
             if crate::progress::expired() {
                 return AgentStatus::TimeLimit;
             }
             let (raw, tokens) = match result {
                 Ok(r) => r,
                 Err(e) => {
+                    let truncated = e.downcast_ref::<Interrupted>().is_some_and(|part| part.progress);
+                    if truncated && !extended {
+                        extended = true;
+                        continue;
+                    }
                     self.error = Some(format!("{e:#}"));
+                    if truncated {
+                        self.error.as_mut().unwrap().push_str(" Написане збережено: продовжіть завдання або збільште --agent-step-tokens.");
+                    } else {
+                        self.partial = None;
+                    }
                     return AgentStatus::Error;
                 }
             };
-            if crate::progress::cancelled() {
-                self.error = Some("Клієнт закрив з’єднання".into());
-                return AgentStatus::Error;
-            }
+            self.partial = None;
+            extended = false;
             self.tokens += tokens;
             let (header, parsed) = text_blocks::parse(&raw);
             let public_header = match serde_json::from_str::<Value>(header) {
@@ -581,13 +676,6 @@ impl AgentRun {
                     && (prior.ok || prior.observation.as_deref().is_some_and(|s| s.starts_with("The user DENIED")))
             })).flatten();
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Інструмент агента · {tool}")}));
-            if crate::progress::expired() {
-                return AgentStatus::TimeLimit;
-            }
-            if crate::progress::cancelled() {
-                self.error = Some("Клієнт закрив з’єднання".into());
-                return AgentStatus::Error;
-            }
             let res = if !self.profile.allows(&tool) {
                 Err(anyhow::anyhow!("This tool is unavailable for the selected agent profile: {tool}"))
             } else if env.code.is_some() && tools::sandbox_file_tool(&tool) {
@@ -790,32 +878,40 @@ fn generate_json_with_status(
     if file_blocks {
         g = g.with_file_blocks();
     }
-    let mut out = prefix.as_bytes().to_vec();
-    assert!(g.feed_all(&out), "префікс має бути валідним JSON");
-    let mut logits = next_logits(None);
-    let mut n = 0;
-    let mut candidates = Vec::new();
+    let mut out = Vec::with_capacity(prefix.len() + max_tokens);
     let mut blocks = None;
     let mut searched = 0;
     let mut complete = false;
+    // Префікс — звичайний початок кроку або текст, на якому крок перервали (можливо, вже у файлі).
+    for (i, &byte) in prefix.as_bytes().iter().enumerate() {
+        assert!(g.feed_all(&[byte]), "префікс має бути валідним JSON");
+        out.push(byte);
+        if g.is_done() {
+            blocks = file_blocks.then(|| text_blocks::count(&out)).filter(|&count| count > 0);
+            complete = blocks.is_none();
+            if blocks.is_some() {
+                searched = out.len() - 1;
+                out.extend_from_slice(&prefix.as_bytes()[i + 1..]);
+                complete = finish_blocks(&out, &mut searched, &mut blocks);
+            }
+            break;
+        }
+    }
+    if complete {
+        return (String::from_utf8_lossy(&out).into_owned(), 0, true);
+    }
+    let mut logits = next_logits(None);
+    let mut n = 0;
+    let mut candidates = Vec::new();
     while n < max_tokens {
         if file_blocks && crate::progress::check().is_err() {
             break;
         }
-        let t = if let Some(remaining) = &mut blocks {
+        let t = if blocks.is_some() {
             let t = crate::hf::sample(&mut logits, &[], sampling, rng);
             let Some(bytes) = vocab.get(t as usize).filter(|b| !b.is_empty()) else { break };
             out.extend_from_slice(bytes);
-            let delimiter = text_blocks::END.as_bytes();
-            while let Some(offset) = out[searched..].windows(delimiter.len()).position(|w| w == delimiter) {
-                searched += offset + delimiter.len();
-                *remaining -= 1;
-                if *remaining == 0 {
-                    complete = std::str::from_utf8(&out).is_ok();
-                    break;
-                }
-            }
-            searched = searched.max(out.len().saturating_sub(delimiter.len() - 1));
+            complete = finish_blocks(&out, &mut searched, &mut blocks);
             t
         } else {
             let Some((t, next)) = sample_with_buffer(&logits, sampling, rng, &g, vocab, &mut candidates) else {
@@ -836,7 +932,9 @@ fn generate_json_with_status(
         };
         n += 1;
         if blocks.is_none() {
-            crate::progress::thought(&out);
+            crate::progress::thought(&out, n);
+        } else {
+            crate::progress::stage(|| format!("Агент пише вміст файлу · {n} токенів"));
         }
         if complete || blocks == Some(0) {
             break;
@@ -845,10 +943,23 @@ fn generate_json_with_status(
             logits = next_logits(Some(t));
         }
     }
-    if !complete && blocks.is_none() {
+    if !complete && !file_blocks {
         out.extend(g.closing_suffix());
     }
     (String::from_utf8_lossy(&out).into_owned(), n, complete)
+}
+
+/// Рахує закриті текстові блоки; true — закрито всі й текст є коректним UTF-8.
+fn finish_blocks(out: &[u8], searched: &mut usize, blocks: &mut Option<usize>) -> bool {
+    let Some(remaining) = blocks else { return false };
+    let delimiter = text_blocks::END.as_bytes();
+    while *remaining > 0 {
+        let Some(offset) = out[*searched..].windows(delimiter.len()).position(|w| w == delimiter) else { break };
+        *searched += offset + delimiter.len();
+        *remaining -= 1;
+    }
+    *searched = (*searched).max(out.len().saturating_sub(delimiter.len() - 1));
+    *remaining == 0 && std::str::from_utf8(out).is_ok()
 }
 
 /// Крок агента на готовій HF-моделі з кешем K/V між кроками.
@@ -863,21 +974,33 @@ pub struct HfLlm<'a> {
     pub max_ctx: usize,
     pub(crate) compact_system: Option<String>,
     pub(crate) workspace_evidence: Option<String>,
+    /// Недописаний крок, з якого починати (None — новий крок).
+    pub(crate) partial: Option<String>,
     /// LoRA-адаптер користувача для цієї моделі (None — базова модель).
     pub lora: Option<&'a crate::hf_lora::HfLora>,
 }
 
-fn ensure_complete_step(complete: bool, tokens: usize) -> Result<()> {
-    anyhow::ensure!(
-        complete,
-        "модель не завершила JSON або текстовий блок за {tokens} токенів. Жодного незавершеного виклику не виконано. Збільште --agent-step-tokens або контекст і повторіть запит."
-    );
-    Ok(())
+/// Обірваний крок ніколи не потрапляє до інструментів: лише повний або [`Interrupted`].
+fn ensure_complete_step(mut text: String, complete: bool, tokens: usize, prefix: &str) -> Result<(String, usize)> {
+    if complete {
+        return Ok((text, tokens));
+    }
+    // Токен міг обірватися посеред символу UTF-8.
+    if let Some(cut) = text.find(char::REPLACEMENT_CHARACTER).filter(|&cut| cut >= prefix.len()) {
+        text.truncate(cut);
+    }
+    let progress = text.len() > prefix.len();
+    Err(Interrupted { partial: text, tokens, progress }.into())
 }
 
 impl Llm for HfLlm<'_> {
+    fn continue_from(&mut self, partial: Option<String>) {
+        self.partial = partial;
+    }
+
     fn step(&mut self, messages: &[(String, String)]) -> Result<(String, usize)> {
         let max_ctx = self.max_ctx;
+        let prefix = self.partial.take().unwrap_or_else(|| STEP_PREFIX.into());
         let requested_tokens = self.max_tokens.min(max_ctx.saturating_sub(1));
         let mut msgs = messages.to_vec();
         let mut compact = self.compact_system.as_ref();
@@ -893,7 +1016,7 @@ impl Llm for HfLlm<'_> {
         let mut batch = 1;
         let (ids, max_tokens) = loop {
             crate::progress::check()?;
-            let text = self.tok.render(&msgs)? + STEP_PREFIX;
+            let text = self.tok.render(&msgs)? + &prefix;
             let ids = self.tok.encode(&text)?;
             let available = max_ctx.saturating_sub(ids.len());
             if !ids.is_empty() && available >= requested_tokens && requested_tokens > 0 {
@@ -942,7 +1065,11 @@ impl Llm for HfLlm<'_> {
             );
         };
         let (model, state, lora) = (self.model, &mut *self.state, self.lora);
-        let mut first = Some(model.prefill_checked(state, &ids, lora, crate::progress::check)?.0);
+        let mut first = Some(model.prefill_checked(state, &ids, lora, |done, total| {
+            crate::progress::check()?;
+            crate::progress::stage(|| format!("Агент читає контекст · {done} з {total} токенів"));
+            Ok(())
+        })?.0);
         let stop_at = max_ctx;
         let (text, n, complete) = generate_json_with_status(
             |t| match t {
@@ -955,13 +1082,11 @@ impl Llm for HfLlm<'_> {
             self.vocab,
             &self.sampling,
             self.rng,
-            STEP_PREFIX,
+            &prefix,
             max_tokens,
             true,
         );
-        crate::progress::check()?;
-        ensure_complete_step(complete, n)?;
-        Ok((text, n))
+        ensure_complete_step(text, complete, n, &prefix)
     }
 }
 
@@ -1058,8 +1183,8 @@ mod tests {
         assert!(!grammar.is_done());
         let closed = format!("{}{}", text, String::from_utf8(grammar.closing_suffix()).unwrap());
         assert!(serde_json::from_str::<Value>(&closed).is_ok());
-        assert!(ensure_complete_step(false, 256).is_err());
-        assert!(ensure_complete_step(true, 256).is_ok());
+        assert!(ensure_complete_step(text.into(), false, 256, STEP_PREFIX).is_err());
+        assert!(ensure_complete_step(closed, true, 256, STEP_PREFIX).is_ok());
     }
 
     #[test]
@@ -1465,5 +1590,134 @@ mod tests {
             let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
             assert!(v.get("thought").is_some(), "{text}");
         }
+    }
+
+    /// Крок, перерваний у будь-якому місці, дописується до того самого тексту.
+    #[test]
+    fn interrupted_step_continues_from_any_point() {
+        let bytes: Vec<Vec<u8>> = (0..=255).map(|b| vec![b]).collect();
+        let run = |wire: &str, prefix: &str, budget: usize| {
+            let mut input = wire.as_bytes()[prefix.len()..].iter();
+            generate_json_with_status(
+                |_| {
+                    let mut logits = vec![f32::NEG_INFINITY; bytes.len()];
+                    if let Some(&byte) = input.next() {
+                        logits[byte as usize] = 0.0;
+                    }
+                    logits
+                },
+                &bytes,
+                &Sampling { temperature: 0.0, ..Default::default() },
+                &mut Rng::new(1),
+                prefix,
+                budget,
+                true,
+            )
+        };
+        for wire in [
+            "{\"thought\": \"пишу\", \"tool\": \"code_edit\", \"args\": {\"path\": \"a.txt\", \"old\": {\"text\":true}, \"new\": {\"text\":true}}}\nстарий\n<<<KERNO_END>>>\nновий } \"текст\"\n\n<<<KERNO_END>>>\n",
+            "{\"thought\": \"готово\", \"answer\": \"так\"}",
+        ] {
+            for budget in 1..wire.len() - STEP_PREFIX.len() {
+                let (text, tokens, complete) = run(wire, STEP_PREFIX, budget);
+                assert!(!complete);
+                let error = ensure_complete_step(text, complete, tokens, STEP_PREFIX).unwrap_err();
+                let part = error.downcast_ref::<Interrupted>().unwrap();
+                assert!(wire.starts_with(&part.partial), "{budget}: {}", part.partial);
+                let (text, _, complete) = run(wire, &part.partial, wire.len());
+                assert!(complete, "{budget}: {text}");
+                assert_eq!(text, wire);
+            }
+            // Повністю написаний крок не генерується вдруге.
+            assert_eq!(run(wire, wire, 10), (wire.to_string(), 0, true));
+        }
+    }
+
+    /// Модель, яка за один виклик дописує лише шматок кроку.
+    struct Slow {
+        step: &'static str,
+        chunk: usize,
+        from: Option<String>,
+        calls: usize,
+    }
+
+    impl Llm for Slow {
+        fn continue_from(&mut self, partial: Option<String>) {
+            self.from = partial;
+        }
+        fn step(&mut self, _: &[(String, String)]) -> Result<(String, usize)> {
+            self.calls += 1;
+            let prefix = self.from.take().unwrap_or_default();
+            let end = (prefix.len() + self.chunk).min(self.step.len());
+            ensure_complete_step(self.step[..end].into(), end == self.step.len(), end - prefix.len(), &prefix)
+        }
+    }
+
+    #[test]
+    fn long_step_extends_once_then_waits_for_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        let step = r#"{"thought": "long", "answer": "done"}"#;
+
+        let mut llm = Slow { step, chunk: step.len() / 2 + 1, from: None, calls: 0 };
+        let mut run = AgentRun::new("a".into(), "s".into(), "t");
+        assert_eq!(run.drive(&mut llm, &mut env, &Limits::default()), AgentStatus::Answered);
+        assert_eq!(llm.calls, 2);
+
+        let mut llm = Slow { step, chunk: step.len() / 3 + 1, from: None, calls: 0 };
+        let mut run = AgentRun::new("b".into(), "s".into(), "t");
+        let status = run.drive(&mut llm, &mut env, &Limits::default());
+        assert_eq!(status, AgentStatus::Error);
+        assert!(run.resumable(status));
+        assert!(run.answer(status).contains("збережено"));
+        run.resume();
+        assert_eq!(run.drive(&mut llm, &mut env, &Limits::default()), AgentStatus::Answered);
+        assert_eq!(run.answer(AgentStatus::Answered), "done");
+        assert_eq!(run.steps.len(), 1);
+
+        // Без жодного нового тексту продовжувати нічого.
+        let mut llm = Slow { step, chunk: 0, from: None, calls: 0 };
+        let mut run = AgentRun::new("c".into(), "s".into(), "t");
+        let status = run.drive(&mut llm, &mut env, &Limits::default());
+        assert_eq!((status, llm.calls), (AgentStatus::Error, 1));
+        assert!(!run.resumable(status));
+    }
+
+    #[test]
+    fn resume_grants_a_new_step_budget_and_survives_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        let limits = Limits { max_steps: 2, ..Default::default() };
+        let write = r#"{"tool":"write_file","args":{"path":"a.md","content":"text"}}"#;
+        let mut run = AgentRun::new("r".into(), "s".into(), "t");
+        let mut saves = 0;
+        let mut llm = Script(vec![write, r#"{"tool":"now","args":{}}"#]);
+        assert_eq!(run.drive_with(&mut llm, &mut env, &limits, &mut |_| saves += 1), AgentStatus::StepLimit);
+        assert_eq!(saves, 3);
+
+        let path = saved::SavedRun::path(dir.path(), "u~c");
+        saved::SavedRun::new(&run, "m", None, AgentStatus::StepLimit).save(&path).unwrap();
+        let reply = saved::SavedRun::load(&path).unwrap().reply();
+        assert!(reply.resumable && reply.steps.len() == 2);
+        let mut run = saved::SavedRun::load(&path).unwrap().run;
+        run.resume();
+        // Повтор уже виконаного запису відхиляється і після читання з диска.
+        let mut llm = Script(vec![write, r#"{"answer":"ok"}"#]);
+        assert_eq!(run.drive(&mut llm, &mut env, &limits), AgentStatus::Answered);
+        assert!(run.steps[2].observation.as_deref().unwrap().contains("already resolved"));
+    }
+
+    #[test]
+    fn prompt_start_does_not_depend_on_time_or_task() {
+        let specs = tools::specs(true, true);
+        let prompt = |now, context, plan| system_prompt(&specs, now, context, plan, Some(Path::new("/project")));
+        let (a, b) = (prompt("2026-12-22 11:30", "one", false), prompt("2026-12-23 09:05", "two", true));
+        let common = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+        assert!(common + 100 > a.len(), "{common} of {}", a.len());
+        assert!(a.contains("2026-12-22 11:30") && a.contains("one"));
+        let compact = compact_system_prompt(&specs, "2026-12-22 11:30", "one");
+        assert!(compact.contains(r#"{"thought":"...","answer":"..."}"#) && compact.contains("2026-12-22 11:30"));
     }
 }

@@ -271,17 +271,11 @@ impl MemoryStore {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        crate::storage::save_json(path, self)
     }
 
     pub fn load_or_new(path: &Path, dim: usize) -> Self {
-        let mut m: MemoryStore = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+        let mut m: MemoryStore = crate::storage::load_json(path)
             .unwrap_or_else(|| MemoryStore::new(dim));
         for f in m.facts.iter_mut() {
             f.emb = embed_text(&f.text, m.dim);

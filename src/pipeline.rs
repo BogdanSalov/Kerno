@@ -10,6 +10,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::adapters::{AdapterMeta, AdapterStore};
+use crate::agent::saved::SavedRun;
 use crate::agent::tasks::{Task, TaskStore};
 use crate::agent::tools::{self, now_line, run_tool, ToolEnv, ToolOutcome, ToolSpec};
 use crate::agent::{system_prompt, AgentReply, AgentRun, AgentStatus, AgentStep, HfLlm, Limits};
@@ -564,6 +565,9 @@ impl Engine {
         if !self.users.contains_key(user) {
             let memory = MemoryStore::load_or_new(&mem_path, self.target.cfg.mem_dim);
             let (target, draft, adapter) = self.user_models(user);
+            // Незавершене завдання агента переживає перезапуск сервера й зміну моделі.
+            let (agent_run, agent_model) = SavedRun::load(&self.saved_run_path(user))
+                .map_or((None, None), |saved| (Some(saved.run), Some(saved.model)));
             let s = UserSession {
                 memory,
                 ts: target.new_state(),
@@ -586,8 +590,8 @@ impl Engine {
                 ),
                 hf_lora: HashMap::new(),
                 agent_kv: HashMap::new(),
-                agent_run: None,
-                agent_model: None,
+                agent_run,
+                agent_model,
                 agent_rng: Rng::new(self.cfg.seed ^ 0xa9e7),
                 mem_mtime: mtime,
                 workspace: None,
@@ -1304,7 +1308,7 @@ impl Engine {
                 s.hf_kv.clear();
                 s.hf_draft_kv.clear();
                 // Незавершене завдання агента тримає свій кеш, доки чекає підтвердження.
-                if s.agent_run.is_none() {
+                if s.agent_run.as_ref().is_none_or(|run| run.pending.is_none()) {
                     s.agent_kv.clear();
                 }
             }
@@ -1315,6 +1319,7 @@ impl Engine {
     pub fn end_session(&mut self, user_id: &str) -> anyhow::Result<ConsolidationReport> {
         let user = sanitize_user(user_id);
         let path = self.memory_path(&user);
+        SavedRun::remove(&self.saved_run_path(&user));
         let sess = self.session(&user);
         let rep = sess.memory.consolidate();
         sess.ts = sess.target.new_state();
@@ -1350,6 +1355,10 @@ impl Engine {
             std::fs::remove_file(path)?;
         }
         self.sessions.clear(&user)?;
+        let runs = self.agent_dir(&user).join("runs");
+        if runs.exists() {
+            std::fs::remove_dir_all(runs)?;
+        }
         Ok(())
     }
 
@@ -1364,6 +1373,8 @@ impl Engine {
     /// Задає (або прибирає, None) проєкт коду для чату. Перевірку шляху робить викликач.
     pub fn set_workspace(&mut self, user_id: &str, mut code: Option<crate::agent::code::CodeConfig>) {
         let user = sanitize_user(user_id);
+        let saved_path = self.saved_run_path(&user);
+        let next_root = code.as_ref().or(self.cfg.agent.code.as_ref()).map(|c| c.root.clone());
         let sess = self.session(&user);
         let changed = match (&sess.workspace, &code) {
             (Some(a), Some(b)) => a.root != b.root,
@@ -1373,8 +1384,14 @@ impl Engine {
         if changed {
             // Новий проєкт — новий системний промпт агента.
             sess.agent_kv.clear();
-            sess.agent_run = None;
-            sess.agent_model = None;
+            // Після перезапуску чат знову надсилає свій workspace: завдання з нього лишається.
+            if sess.agent_run.is_some()
+                && SavedRun::load(&saved_path).is_none_or(|saved| saved.workspace != next_root)
+            {
+                sess.agent_run = None;
+                sess.agent_model = None;
+                SavedRun::remove(&saved_path);
+            }
         }
         if let (Some(next), Some(previous)) = (&mut code, &sess.workspace) {
             next.reuse_index(previous);
@@ -1386,6 +1403,25 @@ impl Engine {
     pub fn workspace(&mut self, user_id: &str) -> Option<PathBuf> {
         let user = sanitize_user(user_id);
         self.code_for(&user).map(|c| c.root)
+    }
+
+    fn saved_run_path(&self, user: &str) -> PathBuf {
+        SavedRun::path(&self.agent_dir(user), user)
+    }
+
+    /// Workspace незавершеного завдання, якщо чат зараз працює з іншим (після перезапуску сервера).
+    pub fn unfinished_workspace(&mut self, user_id: &str) -> Option<PathBuf> {
+        let user = sanitize_user(user_id);
+        self.session(&user).agent_run.as_ref()?;
+        let saved = SavedRun::load(&self.saved_run_path(&user))?.workspace?;
+        (self.code_for(&user).map(|c| c.root).as_ref() != Some(&saved)).then_some(saved)
+    }
+
+    /// Незавершене завдання чату з диска, без доступу до рушія. Повертає також текст завдання.
+    pub fn unfinished_in(dir: &std::path::Path, user_id: &str) -> Option<(String, AgentReply)> {
+        let user = sanitize_user(user_id);
+        let saved = SavedRun::load(&SavedRun::path(&dir.join(base_user(&user)), &user))?;
+        Some((saved.run.task.clone(), saved.reply()))
     }
 
     fn agent_dir(&self, user: &str) -> PathBuf {
@@ -1460,7 +1496,6 @@ impl Engine {
         search_web: bool,
     ) -> anyhow::Result<AgentReply> {
         let started = Instant::now();
-        let _deadline = crate::progress::Deadline::start(started, self.cfg.agent.limits.max_time);
         use crate::agent::{workspace_tasks, AgentProfile};
         let user = sanitize_user(user_id);
         let code = self.code_for(&user);
@@ -1486,6 +1521,7 @@ impl Engine {
                     answer,
                     steps: vec![step],
                     pending: None,
+                    resumable: false,
                     reminders: self.tasks(&user).reminders,
                     generated_tokens: 0,
                     millis,
@@ -1500,11 +1536,14 @@ impl Engine {
                 "агент працює лише з готовою моделлю (--hf-model): невчена гібридна модель не вміє викликати інструменти"
             )
         })?;
+        let research = Instant::now();
         let web = if search_web {
+            let _deadline = crate::progress::Deadline::start(research, self.cfg.agent.limits.max_time);
             self.task_research(task, true, false)?
         } else {
             None
         };
+        let research = research.elapsed();
         let name = self.pool.slots[idx].name.clone();
         let now = chrono::Local::now();
         let tasks = TaskStore::load(&self.agent_dir(&user).join("tasks.json"));
@@ -1558,6 +1597,7 @@ impl Engine {
         run.compact_system = Some(crate::agent::compact_system_prompt(&specs, &now, &context));
         run.max_ctx = max_ctx;
         run.web = web;
+        run.active_time = research;
         run.profile = profile;
         run.require_confirmation = profile != AgentProfile::General || attachment.is_some();
         if let Some(attachment) = attachment {
@@ -1588,12 +1628,24 @@ impl Engine {
             .agent_model
             .clone()
             .ok_or_else(|| anyhow::anyhow!("невідомо, на якій моделі виконувалось завдання"))?;
-        crate::progress::check()?;
-        let run = sess.agent_run.take().unwrap();
-        let started = Instant::now();
-        let remaining = self.cfg.agent.limits.max_time.saturating_sub(run.active_time);
-        let _deadline = crate::progress::Deadline::start(started, remaining);
-        self.run_agent(&name, &user, run, Some(approve), started)
+        let run = sess.agent_run.clone().unwrap();
+        self.run_agent(&name, &user, run, Some(approve), Instant::now())
+    }
+
+    /// Продовжує завдання, зупинене лімітом, користувачем, помилкою або перезапуском сервера.
+    pub fn agent_resume(&mut self, user_id: &str, run_id: &str) -> anyhow::Result<AgentReply> {
+        let user = sanitize_user(user_id);
+        let sess = self.session(&user);
+        let mut run = match &sess.agent_run {
+            Some(run) if run.pending.is_none() && run.id == run_id => run.clone(),
+            _ => anyhow::bail!("завдання вже завершене, скасоване або замінене новим"),
+        };
+        let name = sess
+            .agent_model
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("невідомо, на якій моделі виконувалось завдання"))?;
+        run.resume();
+        self.run_agent(&name, &user, run, None, Instant::now())
     }
 
     fn run_agent(
@@ -1604,57 +1656,26 @@ impl Engine {
         decision: Option<bool>,
         started: Instant,
     ) -> anyhow::Result<AgentReply> {
-        if crate::progress::expired() {
-            return Ok(AgentReply {
-                profile: run.profile,
-                run_id: run.id.clone(),
-                turn_id: None,
-                status: AgentStatus::TimeLimit,
-                answer: run.answer(AgentStatus::TimeLimit),
-                steps: run.steps,
-                pending: None,
-                reminders: self.tasks(user).reminders,
-                generated_tokens: 0,
-                millis: started.elapsed().as_millis(),
-                model: Some(name.to_owned()),
-                web: run.web,
-            });
-        }
         crate::progress::check()?;
-        let idx = self
-            .pool
-            .find(name)
-            .ok_or_else(|| anyhow::anyhow!("модель {name} більше не доступна"))?;
-        let hf_arc = match self.acquire(idx) {
-            Ok(model) => model,
-            Err(error) => {
-                if decision.is_some() {
-                    self.session(user).agent_run = Some(run);
-                }
-                return Err(error);
-            }
-        };
-        if decision.is_some() && crate::progress::cancelled() {
-            self.session(user).agent_run = Some(run);
-            anyhow::bail!("Клієнт закрив з’єднання");
-        }
-        let hf = &*hf_arc;
-        let lora = self.user_lora(user, name, hf);
-        let vocab = self.agent_vocab(name, hf);
         let web = self.web.clone();
         let mut acfg = self.cfg.agent.clone();
         acfg.code = self.code_for(user);
+        let root = acfg.code.as_ref().map(|c| c.root.clone());
         let dir = self.agent_dir(user);
+        let saved_path = self.saved_run_path(user);
+        // Помилка запису не має зупиняти завдання: воно лише не переживе перезапуск.
+        let save = |run: &AgentRun, status: AgentStatus| {
+            if let Err(error) = SavedRun::new(run, name, root.clone(), status).save(&saved_path) {
+                tracing::warn!("не вдалося зберегти завдання агента: {error:#}");
+            }
+        };
         let mem_path = self.memory_path(user);
-        let log = self.sessions.clone();
-        self.evict_idle_kv(user);
-        let sess = self.session(user);
-        sess.kv_used = Instant::now();
         let tokens_before = run.tokens;
-        let status = if crate::progress::expired() {
-            AgentStatus::TimeLimit
-        } else {
-            crate::progress::check()?;
+
+        // Рішення користувача виконується одразу: ані ліміт часу завдання, ані завантаження
+        // моделі не можуть загубити дозволену дію.
+        if let Some(approve) = decision {
+            let sess = self.session(user);
             let mut env = ToolEnv {
                 memory: &mut sess.memory,
                 web: web.as_deref(),
@@ -1663,36 +1684,49 @@ impl Engine {
                 now: chrono::Local::now(),
                 code: acfg.code.as_ref(),
             };
-            if let Some(approve) = decision {
-                run.resolve_pending(&mut env, approve)?;
+            let action = Instant::now();
+            run.resolve_pending(&mut env, approve)?;
+            run.active_time += action.elapsed();
+            sess.memory.save(&mem_path)?;
+        }
+        {
+            // Від цього місця завдання можна продовжити, навіть якщо модель не завантажиться.
+            let sess = self.session(user);
+            sess.agent_run = Some(run.clone());
+            sess.agent_model = Some(name.to_string());
+        }
+        save(&run, AgentStatus::Stopped);
+
+        let mut limits = acfg.limits.clone();
+        limits.max_time = limits.max_time.saturating_sub(run.active_time);
+        let status = if crate::progress::cancelled() {
+            AgentStatus::Stopped
+        } else if limits.max_time.is_zero() {
+            AgentStatus::TimeLimit
+        } else {
+            match self.drive_agent(name, user, &mut run, &acfg, &limits, web.as_deref(), &save) {
+                Ok(status) => status,
+                Err(error) => {
+                    run.error = Some(format!("{error:#}"));
+                    AgentStatus::Error
+                }
             }
-            let workspace_evidence = if run.steps.is_empty() && run.messages[1].1 == run.task {
-                env.code.and_then(|code| crate::agent::workspace_tasks::evidence(code, &run.task))
-            } else {
-                None
-            };
-            let state = sess
-                .agent_kv
-                .entry(name.to_string())
-                .or_insert_with(|| hf.model.new_state());
-            let mut llm = HfLlm {
-                model: &hf.model,
-                tok: &hf.tok,
-                state,
-                rng: &mut sess.agent_rng,
-                vocab: &vocab,
-                sampling: acfg.sampling.clone(),
-                max_tokens: acfg.limits.max_step_tokens,
-                max_ctx: hf.context_limit(run.max_ctx),
-                compact_system: run.compact_system.clone(),
-                workspace_evidence,
-                lora: lora.as_ref().map(|l| &*l.1),
-            };
-            run.drive(&mut llm, &mut env, &acfg.limits)
         };
-        sess.memory.save(&mem_path)?;
+
+        let log = self.sessions.clone();
         let answer = run.answer(status);
         let pending = (status == AgentStatus::NeedsConfirmation).then(|| run.pending_action()).flatten();
+        let resumable = run.resumable(status);
+        let sess = self.session(user);
+        if pending.is_some() || resumable {
+            save(&run, status);
+            sess.agent_run = Some(run.clone());
+        } else {
+            SavedRun::remove(&saved_path);
+            sess.agent_run = None;
+            sess.agent_model = None;
+        }
+        sess.memory.save(&mem_path)?;
         let steps = run.steps.clone();
         let tokens = run.tokens - tokens_before;
         tracing::info!(
@@ -1702,11 +1736,7 @@ impl Engine {
             started.elapsed().as_millis()
         );
         let mut turn_id = None;
-        if status == AgentStatus::NeedsConfirmation {
-            run.active_time = run.active_time.saturating_add(started.elapsed());
-            sess.agent_run = Some(run.clone());
-            sess.agent_model = Some(name.to_string());
-        } else {
+        if !matches!(status, AgentStatus::NeedsConfirmation | AgentStatus::Stopped) {
             let ts_ms = now_ms();
             let id = format!("{ts_ms}-agent");
             log.append(
@@ -1734,12 +1764,77 @@ impl Engine {
             answer,
             steps,
             pending,
+            resumable,
             reminders,
             generated_tokens: tokens,
             millis: started.elapsed().as_millis(),
             model: Some(name.to_string()),
             web: run.web,
         })
+    }
+
+    /// Завантажує модель і веде завдання далі. Час завантаження не входить у ліміт завдання.
+    #[allow(clippy::too_many_arguments)]
+    fn drive_agent(
+        &mut self,
+        name: &str,
+        user: &str,
+        run: &mut AgentRun,
+        acfg: &AgentConfig,
+        limits: &Limits,
+        web: Option<&WebClient>,
+        save: &dyn Fn(&AgentRun, AgentStatus),
+    ) -> anyhow::Result<AgentStatus> {
+        let idx = self
+            .pool
+            .find(name)
+            .ok_or_else(|| anyhow::anyhow!("модель {name} більше не доступна"))?;
+        if self.pool.slots[idx].bundle.is_none() {
+            crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Завантажується модель {name}…")}));
+        }
+        let hf_arc = self.acquire(idx)?;
+        let hf = &*hf_arc;
+        let lora = self.user_lora(user, name, hf);
+        let vocab = self.agent_vocab(name, hf);
+        let dir = self.agent_dir(user);
+        self.evict_idle_kv(user);
+        let sess = self.session(user);
+        sess.kv_used = Instant::now();
+        let mut env = ToolEnv {
+            memory: &mut sess.memory,
+            web,
+            sandbox: dir.join("files"),
+            tasks_path: dir.join("tasks.json"),
+            now: chrono::Local::now(),
+            code: acfg.code.as_ref(),
+        };
+        let workspace_evidence = if run.steps.is_empty() && run.messages[1].1 == run.task {
+            env.code.and_then(|code| crate::agent::workspace_tasks::evidence(code, &run.task))
+        } else {
+            None
+        };
+        let state = sess
+            .agent_kv
+            .entry(name.to_string())
+            .or_insert_with(|| hf.model.new_state());
+        let mut llm = HfLlm {
+            model: &hf.model,
+            tok: &hf.tok,
+            state,
+            rng: &mut sess.agent_rng,
+            vocab: &vocab,
+            sampling: acfg.sampling.clone(),
+            max_tokens: limits.max_step_tokens,
+            max_ctx: hf.context_limit(run.max_ctx),
+            compact_system: run.compact_system.clone(),
+            workspace_evidence,
+            partial: None,
+            lora: lora.as_ref().map(|l| &*l.1),
+        };
+        let started = Instant::now();
+        let status = run.drive_with(&mut llm, &mut env, limits, &mut |run| save(run, AgentStatus::Stopped));
+        run.active_time = run.active_time.saturating_add(started.elapsed());
+        Ok(status)
     }
 
     /// Прямий виклик інструмента користувачем (без моделі): його власна дія, тож підтвердження не потрібне.
@@ -1809,4 +1904,100 @@ fn trim_chat_history(sess: &mut UserSession) {
     let removed = sess.chat_history.len().saturating_sub(MAX_MESSAGES);
     sess.chat_history.drain(..removed);
     sess.hybrid_history_len = sess.hybrid_history_len.saturating_sub(removed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::code::CodeConfig;
+    use std::path::Path;
+
+    fn engine(dir: &Path) -> Engine {
+        Engine::new(EngineConfig {
+            roles: Default::default(),
+            seed: 1,
+            target_precision: crate::quant::Precision::Int8,
+            draft: crate::pipeline::DraftKind::Int4,
+            spec_k: 4,
+            max_new_simple: 8,
+            max_new_complex: 8,
+            recall_k: 3,
+            memory_dir: dir.join("memory"),
+            checkpoint: None,
+            draft_checkpoint: None,
+            web: None,
+            model_config: Config::preset("tiny", crate::tokenizer::VOCAB, MEM_DIM),
+            sessions_dir: dir.join("sessions"),
+            adapters_dir: dir.join("adapters"),
+            hf: None,
+            agent: AgentConfig { dir: dir.join("agent"), ..Default::default() },
+        })
+        .unwrap()
+    }
+
+    /// Завдання, яке вичерпало час і чекає дозволу на створення файлу.
+    fn waiting_run(e: &mut Engine, key: &str) -> String {
+        let mut run = AgentRun::new("r1".into(), "system".into(), "create a file");
+        run.active_time = e.cfg.agent.limits.max_time;
+        run.steps.push(AgentStep::local("code_edit", serde_json::json!({"path":"new.txt"}), String::new(), None, false, 0));
+        run.pending = Some(("code_edit".into(), serde_json::json!({"path":"new.txt", "old":"", "new":"text"}), "diff".into()));
+        let root = e.code_for(key).map(|c| c.root);
+        SavedRun::new(&run, "local", root, AgentStatus::NeedsConfirmation).save(&e.saved_run_path(key)).unwrap();
+        run.confirmation_id()
+    }
+
+    #[test]
+    fn approved_action_survives_time_limit_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let code = || CodeConfig::new(&project, &[], std::time::Duration::from_secs(5)).unwrap();
+        let mut e = engine(dir.path());
+        e.set_workspace("u~c", Some(code()));
+        let id = waiting_run(&mut e, "u~c");
+
+        // Новий процес: workspace чату ще невідомий, але завдання пам'ятає свій.
+        let mut e = engine(dir.path());
+        let (task, reply) = Engine::unfinished_in(&e.cfg.agent.dir, "u~c").unwrap();
+        assert_eq!((task.as_str(), reply.status), ("create a file", AgentStatus::NeedsConfirmation));
+        assert_eq!(reply.pending.unwrap().run_id, id);
+        assert_eq!(e.unfinished_workspace("u~c"), Some(code().root));
+        e.set_workspace("u~c", Some(code()));
+        assert_eq!(e.unfinished_workspace("u~c"), None);
+
+        let reply = e.agent_confirm("u~c", &id, true).unwrap();
+        assert_eq!(std::fs::read_to_string(project.join("new.txt")).unwrap(), "text");
+        assert_eq!(reply.status, AgentStatus::TimeLimit);
+        assert!(reply.resumable && reply.steps[0].ok && reply.pending.is_none());
+        assert!(e.agent_confirm("u~c", &id, true).is_err(), "дію не можна виконати двічі");
+
+        // Моделі немає: продовження повідомляє про це, а завдання лишається.
+        let reply = e.agent_resume("u~c", "r1").unwrap();
+        assert_eq!(reply.status, AgentStatus::Error);
+        assert!(reply.answer.contains("local") && reply.resumable);
+        assert!(e.agent_resume("u~c", "other").is_err());
+
+        e.end_session("u~c").unwrap();
+        assert!(Engine::unfinished_in(&e.cfg.agent.dir, "u~c").is_none());
+        assert!(e.agent_resume("u~c", "r1").is_err());
+    }
+
+    #[test]
+    fn another_workspace_or_memory_wipe_discards_the_saved_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = engine(dir.path());
+        for name in ["one", "two"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let code = |name: &str| CodeConfig::new(&dir.path().join(name), &[], std::time::Duration::from_secs(5)).unwrap();
+        e.set_workspace("u~c", Some(code("one")));
+        waiting_run(&mut e, "u~c");
+        let mut e = engine(dir.path());
+        e.set_workspace("u~c", Some(code("two")));
+        assert!(Engine::unfinished_in(&e.cfg.agent.dir, "u~c").is_none());
+
+        waiting_run(&mut e, "u~d");
+        e.clear_memory("u").unwrap();
+        assert!(Engine::unfinished_in(&e.cfg.agent.dir, "u~d").is_none());
+    }
 }
