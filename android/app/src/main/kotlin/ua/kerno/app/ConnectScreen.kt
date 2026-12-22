@@ -105,7 +105,7 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
 
     private fun needsCode(e: Throwable) = e is ServerError && (e.code == 401 || e.code == 429)
 
-    private fun opened() = activity.show(ChatsScreen(activity))
+    private fun opened() = activity.showChats()
 
     private fun setBusy(value: Boolean) {
         busy = value

@@ -17,7 +17,7 @@ data class Server(val name: String, val base: String, val token: String?)
  * Стан додатка: сервер, чати й запити, що виконуються. Живе довше за екран.
  * Поля читає і змінює лише головний потік.
  */
-class Hub(context: Context) {
+class Hub(private val context: Context) {
     interface Listener {
         /** Змінився список чатів або репліки цього чату. */
         fun chatChanged(chat: Chat)
@@ -34,6 +34,7 @@ class Hub(context: Context) {
     }
 
     val lan = Lan(context)
+    val notices = Notices(context)
     private val main = Handler(Looper.getMainLooper())
     private val network = Executors.newCachedThreadPool()
     private val disk = Executors.newSingleThreadExecutor()
@@ -53,6 +54,7 @@ class Hub(context: Context) {
     private val unstopped = HashSet<Call>()
 
     var listener: Listener? = null
+    private var hiddenAt: Long? = null
     val chats = mutableListOf<Chat>()
     var server: Server? = null
         private set
@@ -66,6 +68,10 @@ class Hub(context: Context) {
     var user: String
         get() = prefs.getString("user", null) ?: "default"
         set(value) = prefs.edit().putString("user", value.filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "-_" }.ifEmpty { "default" }).apply()
+
+    var notificationsAsked: Boolean
+        get() = prefs.getBoolean("notifications_asked", false)
+        set(value) = prefs.edit().putBoolean("notifications_asked", value).apply()
 
     /** Останній сервер: до нього підключаємося під час запуску. */
     val last: Server?
@@ -133,6 +139,7 @@ class Hub(context: Context) {
         server = null
         info = null
         models = null
+        ReplyService.sync(context, this)
     }
 
     fun refresh() {
@@ -176,6 +183,7 @@ class Hub(context: Context) {
     fun delete(chat: Chat) {
         chat.messages.lastOrNull()?.let { stop(chat, it) {} }
         chats -= chat
+        notices.hide(chat)
         save()
     }
 
@@ -197,6 +205,32 @@ class Hub(context: Context) {
     private fun changed(chat: Chat) {
         save()
         listener?.chatChanged(chat)
+        ReplyService.sync(context, this)
+    }
+
+    // ---------- Згорнутий додаток ----------
+
+    /** Чати, на відповідь у яких додаток зараз чекає. */
+    fun busyChats(): List<Chat> = chats.filter { chat -> chat.messages.lastOrNull() in calls }
+
+    /** Екран знову видно або щойно дозволено сповіщення. */
+    fun visible() {
+        retryNow()
+        hiddenAt = null
+        ReplyService.sync(context, this)
+    }
+
+    fun hidden() { hiddenAt = System.currentTimeMillis() }
+
+    /** Сервер давно мовчить (комп'ютер вимкнено чи телефон пішов з мережі): не витрачати батарею на нові спроби. */
+    fun lostInBackground(): Boolean {
+        val since = hiddenAt ?: return false
+        val now = System.currentTimeMillis()
+        return calls.isNotEmpty() && calls.values.all { now - maxOf(it.alive, since) > GIVE_UP }
+    }
+
+    private fun finished(chat: Chat, message: Message) {
+        if (listener == null && chat in chats) notice(message)?.let { notices.show(chat, it) }
     }
 
     private fun userId(chat: Chat) = "$user~${chat.id}"
@@ -236,6 +270,7 @@ class Hub(context: Context) {
                 reply.error = error.message ?: error.toString()
                 noticeCode(error)
                 changed(chat)
+                finished(chat, reply)
             }
         }
     }
@@ -341,6 +376,7 @@ class Hub(context: Context) {
                     noticeCode(error)
                 }
             changed(chat)
+            finished(chat, message)
         }
     }
 
@@ -493,5 +529,6 @@ class Hub(context: Context) {
 
     companion object {
         const val BUILTIN = "(вбудована)"
+        private const val GIVE_UP = 10 * 60_000L
     }
 }

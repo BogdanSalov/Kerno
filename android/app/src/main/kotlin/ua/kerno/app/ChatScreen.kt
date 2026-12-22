@@ -56,6 +56,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
     }
 
     override fun shown() {
+        hub.notices.hide(chat)
         render(true)
         options()
         uploadsChanged()
@@ -130,6 +131,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
         input.setText("")
         hub.send(chat, text)
         toEnd()
+        activity.askNotifications()
     }
 
     // ---------- Налаштування чату ----------

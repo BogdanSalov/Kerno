@@ -269,7 +269,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         }
     }
 
-    private companion object {
+    companion object {
         val STATUS = mapOf("StepLimit" to "ліміт кроків", "TimeLimit" to "ліміт часу", "Error" to "помилка", "Stopped" to "за вашим запитом", "ChecksFailed" to "тести не проходять")
     }
 }
