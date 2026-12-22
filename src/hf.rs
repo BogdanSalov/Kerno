@@ -2358,7 +2358,7 @@ pub struct Sampling {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
-    /// Штраф за повтор токенів з останніх 64 (1.0 — вимкнено).
+    /// Штраф за повтор токенів з останніх 64, один раз на токен (1.0 — вимкнено).
     pub repetition_penalty: f32,
 }
 
@@ -2375,7 +2375,13 @@ impl Default for Sampling {
 
 pub fn sample(logits: &mut [f32], recent: &[u32], s: &Sampling, rng: &mut Rng) -> u32 {
     if s.repetition_penalty != 1.0 {
-        for &t in recent.iter().rev().take(64) {
+        let recent = &recent[recent.len().saturating_sub(64)..];
+        for (i, &t) in recent.iter().enumerate() {
+            // Один раз на токен, як у transformers: інакше штраф росте з кожною появою, і модель
+            // пропускає часті знаки коду (дужки, крапки, відступи).
+            if recent[..i].contains(&t) {
+                continue;
+            }
             if let Some(l) = logits.get_mut(t as usize) {
                 *l = if *l > 0.0 {
                     *l / s.repetition_penalty
@@ -2487,6 +2493,22 @@ mod tests {
         let v = make(&mut rng, 16, Precision::F32);
         let xs = vec![vec![1.0; 64], (0..64).map(|i| i as f32 / 64.0).collect()];
         assert_eq!(HfLinear::forward_many(&[&q, &k, &v], &xs), vec![q.forward(&xs), k.forward(&xs), v.forward(&xs)]);
+    }
+
+    #[test]
+    fn repetition_penalty_does_not_grow_with_repeats() {
+        let s = Sampling { temperature: 0.0, repetition_penalty: 1.1, ..Default::default() };
+        let mut rng = Rng::new(1);
+        for repeats in [1, 5, 64, 100] {
+            let mut l = vec![22.0, 15.0, -2.0];
+            let recent = [vec![2], vec![0; repeats]].concat();
+            assert_eq!(sample(&mut l, &recent, &s, &mut rng), 0);
+            assert!((l[0] - 20.0).abs() < 1e-4, "{repeats}: {}", l[0]);
+        }
+        // Токен за межами вікна з 64 штрафу не має.
+        let mut l = vec![22.0, 21.0];
+        sample(&mut l, &[vec![0], vec![1; 64]].concat(), &s, &mut rng);
+        assert_eq!(l[0], 22.0);
     }
 
     #[test]

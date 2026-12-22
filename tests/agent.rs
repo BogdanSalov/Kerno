@@ -419,3 +419,24 @@ fn switching_backends_retains_chat_history_and_can_reset_it() {
     assert_eq!(reset.stats.context_tokens, fresh_native.stats.context_tokens);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn chat_warns_about_cut_reply_and_cut_request() {
+    let dir = model_dir("cut");
+    let mut e = engine_ctx(&dir.join("data"), Some(dir.clone()), 64);
+    // Невчена модель не закінчує відповідь сама: її обриває ліміт.
+    let r = e.chat("u", "Hi").unwrap();
+    assert_eq!(r.stats.generated_tokens, 16);
+    assert!(r.warnings.len() == 1 && r.warnings[0].contains("16 токенів"), "{:?}", r.warnings);
+    let r = e.chat("u2", &"x".repeat(200)).unwrap();
+    assert!(r.warnings[0].contains("не вмістився"), "{:?}", r.warnings);
+}
+
+#[test]
+fn reply_limit_leaves_half_of_a_small_context_to_the_request() {
+    let dir = model_dir("half");
+    let mut e = engine_ctx(&dir.join("data"), Some(dir.clone()), 24);
+    let r = e.chat("u", "Hi").unwrap();
+    assert_eq!(r.stats.generated_tokens, 12);
+    assert!(r.warnings[0].contains("перших 6 із 18"), "{:?}", r.warnings);
+}

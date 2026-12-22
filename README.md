@@ -592,12 +592,12 @@ bitnet.cpp, без AVX2 працює скалярне ядро). Упакова�
 | `--hf-model PATH` | | файл `.gguf` або тека з `config.json`, `*.safetensors`, `tokenizer.json` (також `KERNO_HF_MODEL` або `--checkpoint`) |
 | `--system "…"` | немає | системний промпт |
 | `--temperature`, `--top-p`, `--top-k` | 0.6, 0.9, 40 | семплінг (`--temperature 0` — жадібно) |
-| `--repetition-penalty` | 1.1 | штраф за повтори останніх 64 токенів |
-| `--hf-max-new` | 512 | максимум токенів у відповіді |
+| `--repetition-penalty` | 1.1 | штраф за повтори останніх 64 токенів, один раз на токен (1.0 — вимкнено) |
+| `--hf-max-new` | 2048 | максимум токенів у відповіді, але не більше половини контексту; про обірвану відповідь чат попереджає |
 | `--hf-quant auto\|none\|int8\|int4` | auto | квантизація дійсних ваг під час завантаження |
 | `--code-model NAME` | `[models] code` | модель для коду (ім'я з models_dir, файл GGUF або тека) |
 | `--keep-loaded auto\|all\|one` | auto | скільки моделей тримати в пам'яті |
-| `--ctx` | 2048 | контекст у режимі «Авто» (або `KERNO_CTX`; 0 — максимум чекпойнта) |
+| `--ctx` | 4096 | контекст у режимі «Авто» (або `KERNO_CTX`; 0 — максимум чекпойнта) |
 | `--kv-cache int8\|f16\|f32` | int8 | точність KV-кешу (або `KERNO_KV_CACHE`) |
 | `--hf-draft NAME\|DIR` | `[models] drafts` або підтека `draft/` | draft-модель для speculative decoding (або `KERNO_HF_DRAFT`) |
 | `--hf-scale auto\|multiply\|divide` | auto | як читати `weight_scale` (у `transformers` BitLinear ділить на нього, AutoBitLinear множить) |

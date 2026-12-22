@@ -73,6 +73,8 @@ struct Bot {
     error: bool,
     turn_id: Option<String>,
     diag: Vec<String>,
+    /// Попередження сервера: відповідь обірвано або запит не вмістився в контекст.
+    warnings: Vec<String>,
     rating: i8,
     #[serde(skip)]
     details: bool,
@@ -702,6 +704,7 @@ impl App {
                             b.text = if t.is_empty() { "(порожня відповідь)".into() } else { t.to_string() };
                             b.turn_id = r["turn_id"].as_str().map(str::to_string);
                             b.diag = api::diagnostics(&r);
+                            b.warnings = api::warnings(&r);
                             success = true;
                         }
                         // Написане до «Стоп» лишається.
