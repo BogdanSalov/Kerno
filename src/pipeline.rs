@@ -216,6 +216,8 @@ pub struct ChatReply {
     /// Активна версія LoRA-адаптера користувача.
     pub adapter: Option<u32>,
     pub reply: String,
+    /// Що користувачу варто знати про відповідь: її обірвав ліміт або запит не вмістився в контекст.
+    pub warnings: Vec<String>,
     pub route: Route,
     pub reasoning_mode: bool,
     pub recalled: Vec<Recalled>,
@@ -1028,6 +1030,8 @@ impl Engine {
             .filter(|c| *c != '\u{FFFD}' && (!c.is_control() || *c == '\n'))
             .collect();
 
+        let warnings = if end == res.tokens.len() { vec![cut_warning(end)] } else { vec![] };
+
         // 5. Запис нових фактів у пам'ять і збереження на диск.
         let memory_writes = extract_facts(message)
             .into_iter()
@@ -1069,6 +1073,7 @@ impl Engine {
             turn_id,
             adapter,
             reply,
+            warnings,
             route: r,
             reasoning_mode: complex,
             recalled,
@@ -1150,7 +1155,9 @@ impl Engine {
         let rng = &mut sess.hf_rng;
         let lora_ref = lora.as_ref().map(|l| &*l.1);
         let max_ctx = hf.context_limit(requested_ctx);
-        let max_new = hf.opts.max_new.min(max_ctx.saturating_sub(1));
+        // Не менше половини контексту лишається запиту й історії, навіть якщо контекст малий.
+        let max_new = hf.opts.max_new.min(max_ctx / 2).max(1);
+        let mut warnings = Vec::new();
         // Якщо діалог не влазить у контекст, відкидаємо найстаріші пари реплік — одразу із
         // запасом (до ¾ ліміту), щоб префікс не зсувався і кеш не перераховувався щоразу.
         let mut skip = 0;
@@ -1167,6 +1174,10 @@ impl Engine {
             if ids.len() + max_new <= limit || skip >= history.len() {
                 let keep = max_ctx.saturating_sub(max_new).max(1);
                 if ids.len() > keep {
+                    warnings.push(format!(
+                        "Запит не вмістився в контекст: модель не бачила перших {} із {} токенів. Скоротіть його або збільште контекст.",
+                        ids.len() - keep, ids.len()
+                    ));
                     ids.drain(..ids.len() - keep);
                 }
                 break ids;
@@ -1228,6 +1239,9 @@ impl Engine {
             }
         );
         let reply = hf.tok.decode(&out).trim().to_string();
+        if !spec.finished {
+            warnings.push(cut_warning(out.len()));
+        }
         // В історію йде саме повідомлення: факти пам'яті й результати пошуку потрібні лише
         // для поточної відповіді, а інакше вони накопичувалися б у контексті з кожною реплікою.
         let (state_bytes, context_tokens) = (state.bytes(), state.pos());
@@ -1264,6 +1278,7 @@ impl Engine {
             turn_id,
             adapter: lora.map(|l| l.0),
             reply,
+            warnings,
             route: r,
             reasoning_mode: complex,
             recalled,
@@ -1937,6 +1952,10 @@ impl Engine {
 }
 
 /// Обмежуємо спільну текстову історію навіть тоді, коли чат працює лише на гібриді.
+fn cut_warning(tokens: usize) -> String {
+    format!("Відповідь обірвано на ліміті в {tokens} токенів, тож кінця тексту чи коду бракує. Попросіть продовжити або збільште --hf-max-new і контекст.")
+}
+
 fn trim_chat_history(sess: &mut UserSession) {
     const MAX_MESSAGES: usize = 128;
     let removed = sess.chat_history.len().saturating_sub(MAX_MESSAGES);

@@ -413,6 +413,11 @@ pub fn model_line(r: &Value) -> Option<String> {
     Some(format!("Модель: {m}{role}{lora}"))
 }
 
+/// Попередження про обірвану відповідь (старіший сервер їх не надсилає).
+pub fn warnings(r: &Value) -> Vec<String> {
+    r["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect()
+}
+
 pub fn diagnostics(r: &Value) -> Vec<String> {
     let mut out = Vec::new();
     out.extend(model_line(r));

@@ -25,6 +25,8 @@ pub struct SpecStats {
     pub accepted: usize,
     /// Проходів великої моделі.
     pub passes: usize,
+    /// Модель сама закінчила відповідь стоп-токеном; false — відповідь обірвав ліміт.
+    pub finished: bool,
 }
 
 impl SpecStats {
@@ -80,7 +82,8 @@ pub fn generate(
     else {
         while out.len() < p.max_new {
             let t = sample(&mut logits, recent(state), p.sampling, rng);
-            if p.stop.contains(&t) || state.pos() >= p.max_ctx {
+            stats.finished = p.stop.contains(&t);
+            if stats.finished || state.pos() >= p.max_ctx {
                 break;
             }
             out.push(t);
@@ -100,7 +103,8 @@ pub fn generate(
     // Перший токен — з логітів промпту, другий — звичайним кроком: так заміряється, скільки
     // коштує один прохід без draft-моделі.
     let first = sample(&mut logits, recent(state), p.sampling, rng);
-    if p.stop.contains(&first) || state.pos() >= p.max_ctx || p.max_new == 0 {
+    stats.finished = p.stop.contains(&first);
+    if stats.finished || state.pos() >= p.max_ctx || p.max_new == 0 {
         return (out, stats);
     }
     out.push(first);
@@ -110,7 +114,8 @@ pub fn generate(
     let single = t0.elapsed().as_secs_f64();
     stats.passes += 1;
     let mut pending = sample(&mut logits, recent(state), p.sampling, rng);
-    if p.stop.contains(&pending) || state.pos() >= p.max_ctx || out.len() >= p.max_new {
+    stats.finished = p.stop.contains(&pending);
+    if stats.finished || state.pos() >= p.max_ctx || out.len() >= p.max_new {
         return (out, stats);
     }
     out.push(pending);
@@ -130,7 +135,8 @@ pub fn generate(
             stats.passes += 1;
             while out.len() < p.max_new {
                 let t = sample(&mut logits, recent(state), p.sampling, rng);
-                if p.stop.contains(&t) || state.pos() >= p.max_ctx {
+                stats.finished = p.stop.contains(&t);
+                if stats.finished || state.pos() >= p.max_ctx {
                     break;
                 }
                 out.push(t);
@@ -207,7 +213,8 @@ pub fn generate(
             k
         };
         let Some(t) = next else { break };
-        if p.stop.contains(&t) || state.pos() >= p.max_ctx {
+        stats.finished = p.stop.contains(&t);
+        if stats.finished || state.pos() >= p.max_ctx {
             break;
         }
         out.push(t);

@@ -214,12 +214,12 @@ struct Args {
     /// Як трактувати weight_scale упакованих тернарних ваг (auto — за config.json з перевіркою)
     #[arg(long, value_enum, default_value = "auto")]
     hf_scale: kerno::hf::ScaleMode,
-    /// Максимум нових токенів у відповіді HF-моделі
-    #[arg(long, default_value_t = 512)]
+    /// Максимум нових токенів у відповіді HF-моделі (не більше половини контексту)
+    #[arg(long, default_value_t = 2048)]
     hf_max_new: usize,
     /// Контекст HF-моделі в режимі «Авто» (0 — максимум чекпойнта).
     /// Явний max_ctx запиту може задати інший розмір у межах можливостей моделі.
-    #[arg(long, env = "KERNO_CTX", default_value_t = 2048)]
+    #[arg(long, env = "KERNO_CTX", default_value_t = 4096)]
     ctx: usize,
     /// Точність KV-кешу HF-моделі: int8 (~40 КБ/токен для BitNet 2B), f16 (~77 КБ), f32 (~154 КБ)
     #[arg(long, env = "KERNO_KV_CACHE", value_enum, default_value = "int8")]
@@ -423,6 +423,20 @@ async fn blocking<T: Send + 'static>(
     Ok(tokio::task::spawn_blocking(move || f(&mut guard)).await??)
 }
 
+/// Найдовше повідомлення користувача, символів.
+const MAX_MESSAGE: usize = 4000;
+
+/// Задовге повідомлення відхиляється, а не обрізається: інакше модель мовчки бачила б лише частину коду.
+fn checked_message(message: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(!message.trim().is_empty(), "порожнє повідомлення");
+    let len = message.chars().count();
+    anyhow::ensure!(
+        len <= MAX_MESSAGE,
+        "повідомлення задовге: {len} символів, а сервер приймає до {MAX_MESSAGE}. Скоротіть його або надішліть частинами."
+    );
+    Ok(message.to_owned())
+}
+
 fn wants_stream(headers: &HeaderMap) -> bool {
     headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()) == Some(jobs::STREAM_TYPE)
 }
@@ -475,10 +489,7 @@ async fn chat(
     headers: HeaderMap,
     Json(req): Json<ChatReq>,
 ) -> Result<Response, AppError> {
-    if req.message.trim().is_empty() {
-        return Err(anyhow::anyhow!("порожнє повідомлення").into());
-    }
-    let msg: String = req.message.chars().take(4000).collect();
+    let msg = checked_message(&req.message)?;
     reply_with_progress(&headers, e, move |e| e.chat_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, req.web_search)).await
 }
 
@@ -675,10 +686,7 @@ async fn agent(
     headers: HeaderMap,
     Json(req): Json<ChatReq>,
 ) -> Result<Response, AppError> {
-    if req.message.trim().is_empty() {
-        return Err(anyhow::anyhow!("порожнє повідомлення").into());
-    }
-    let msg: String = req.message.chars().take(4000).collect();
+    let msg = checked_message(&req.message)?;
     let ws = match &req.workspace {
         Some(p) => Some(workspaces.resolve(Some(p), origin.is_local())?),
         None => None,
@@ -1338,5 +1346,18 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = term => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_message_is_rejected_not_cut() {
+        assert_eq!(checked_message(&"ї".repeat(MAX_MESSAGE)).unwrap().chars().count(), MAX_MESSAGE);
+        let err = checked_message(&"}".repeat(MAX_MESSAGE + 1)).unwrap_err().to_string();
+        assert!(err.contains("4001"), "{err}");
+        assert!(checked_message(" \n").is_err());
     }
 }

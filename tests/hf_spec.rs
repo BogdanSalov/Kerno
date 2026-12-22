@@ -120,3 +120,29 @@ fn draft_resynchronizes_after_prompt_changes() {
         assert_eq!(actual, want);
     }
 }
+
+#[test]
+fn finished_tells_a_stop_token_from_a_limit() {
+    let m = load("hf-llama");
+    let sampling = Sampling { temperature: 0.0, repetition_penalty: 1.0, ..Default::default() };
+    let prompt: Vec<u32> = (0..20).map(|i| (i * 7 % 90 + 3) as u32).collect();
+    let gen = |stop: &[u32], with_draft: bool| {
+        let (mut st, mut ds) = (m.new_state(), m.new_state());
+        let (logits, _) = m.prefill(&mut st, &prompt, None);
+        generate(
+            Target { model: &m, state: &mut st, lora: None },
+            with_draft.then_some(Draft { model: &m, state: &mut ds }),
+            logits,
+            &GenParams { sampling: &sampling, stop, max_new: 12, max_ctx: 128, k: 4, adaptive: false },
+            &mut Rng::new(1),
+        )
+    };
+    for with_draft in [false, true] {
+        let (all, stats) = gen(&[], with_draft);
+        assert!(all.len() == 12 && !stats.finished);
+        for &stop in &all {
+            let (cut, stats) = gen(&[stop], with_draft);
+            assert!(cut.len() < 12 && stats.finished, "{stop}");
+        }
+    }
+}
