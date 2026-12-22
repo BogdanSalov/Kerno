@@ -173,14 +173,21 @@ pub fn parse_due(s: &str, now: NaiveDateTime) -> Result<NaiveDateTime> {
         "сьогодні" | "today" => now.date(),
         "завтра" | "tomorrow" => now.date() + Duration::days(1),
         "післязавтра" => now.date() + Duration::days(2),
-        d => NaiveDate::parse_from_str(d, "%Y-%m-%d")
-            .or_else(|_| NaiveDate::parse_from_str(d, "%d.%m.%Y"))
-            .with_context(|| format!("не розумію дату «{d}»: потрібно YYYY-MM-DD"))?,
+        d => match NaiveDate::parse_from_str(d, "%Y-%m-%d").or_else(|_| NaiveDate::parse_from_str(d, "%d.%m.%Y")) {
+            Ok(date) => date,
+            // «у п'ятницю о 9:00», «24 грудня», «через 2 дні».
+            Err(_) => return super::when::extract(low, now)
+                .and_then(|found| found.due.filter(|_| found.rest.is_empty()))
+                .with_context(|| format!("не розумію дату «{low}»: потрібно YYYY-MM-DD HH:MM")),
+        },
     };
     let time = match time {
-        Some(t) => NaiveTime::parse_from_str(t, "%H:%M")
-            .or_else(|_| NaiveTime::parse_from_str(t, "%H:%M:%S"))
-            .with_context(|| format!("не розумію час «{t}»: потрібно HH:MM"))?,
+        Some(t) => match NaiveTime::parse_from_str(t, "%H:%M").or_else(|_| NaiveTime::parse_from_str(t, "%H:%M:%S")) {
+            Ok(time) => time,
+            Err(_) => return super::when::extract(low, now)
+                .and_then(|found| found.due.filter(|_| found.rest.is_empty()))
+                .with_context(|| format!("не розумію час «{t}»: потрібно HH:MM")),
+        },
         None => end_of_day,
     };
     Ok(date.and_time(time))
@@ -205,7 +212,10 @@ mod tests {
         assert_eq!(f("сьогодні"), "2026-12-19 23:59");
         assert_eq!(f("+2h"), "2026-12-19 22:00");
         assert_eq!(f("+3d"), "2026-12-22 20:00");
+        assert_eq!(f("завтра о 9"), "2026-12-20 09:00");
+        assert_eq!(f("у п'ятницю о 18:00"), "2026-12-25 18:00");
         assert!(parse_due("колись", now()).is_err());
+        assert!(parse_due("завтра після обіду", now()).is_err());
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //!   GET    /api/hello              впізнати сервер у мережі (без коду доступу)
 //!   GET    /api/pairing            адреси, код доступу й QR (лише з цього комп'ютера)
 //!   GET    /api/info               параметри моделі, пам'ять, порівняння стану з Transformer
+//!   POST   /api/dispatch           {"user_id", "message", "workspace", "model"} → кому віддати повідомлення: {"agent": bool, "helper"}
 //!   POST   /api/chat               {"user_id": "...", "message": "...", "model": "auto|chat|code|<ім'я>"}
 //!   POST   /api/session/end        {"user_id": "..."}  → консолідація пам'яті («сон»)
 //!   GET    /api/memory?user_id=... факти з довготривалої пам'яті
@@ -24,6 +25,7 @@
 //!   POST   /api/agent/undo         {"user_id", "run_id"} — повернути файли до стану перед завданням
 //!   GET    /api/agent/job?user_id= завдання чату: активне, завершене або збережене на диску
 //!   POST   /api/agent/tool         {"user_id", "tool", "args": {...}} — викликати інструмент напряму
+//!   GET    /api/files?user_id=     документи користувача; POST ?name= з вмістом у тілі — додати, DELETE ?name= — прибрати
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
 //!   GET    /api/models             моделі з теки models_dir (kerno.toml), активна модель, ролі chat/code
 //!   POST   /api/models/select      {"name": "..."} — завантажити іншу модель на льоту
@@ -38,6 +40,7 @@ use axum::extract::{Query, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 
 mod access;
+mod files;
 mod github;
 mod jobs;
 use axum::response::{Html, IntoResponse, Response};
@@ -312,6 +315,8 @@ struct AppState {
     workspaces: Arc<WorkspacePolicy>,
     /// Фонові завдання агента.
     jobs: Arc<jobs::Jobs>,
+    /// Хто виконував останнє повідомлення кожного чату (None — звичайна відповідь).
+    last_helper: Arc<Mutex<std::collections::HashMap<String, Option<kerno::agent::AgentProfile>>>>,
 }
 
 /// Хто й де може вибирати workspace для агента з чату.
@@ -401,6 +406,9 @@ struct ChatReq {
     web_search: bool,
     #[serde(default)]
     profile: kerno::agent::AgentProfile,
+    /// Помічник, якого вибрав /api/dispatch.
+    #[serde(default)]
+    helper: Option<kerno::agent::AgentProfile>,
     /// Ключ завдання агента, за яким клієнт знайде його після обриву зв'язку.
     #[serde(default)]
     request_id: Option<String>,
@@ -669,8 +677,85 @@ async fn clear_memory(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+/// Помічник для повідомлення або None, якщо досить звичайної відповіді. Рушій не потрібен,
+/// тож вибір не чекає, доки модель закінчить роботу в іншому чаті.
+async fn choose_helper(
+    st: &AppState,
+    user_id: &str,
+    message: &str,
+    workspace: Option<&str>,
+    model: Option<&str>,
+    local: bool,
+) -> anyhow::Result<Option<kerno::agent::AgentProfile>> {
+    use github::AttachmentKind;
+    use kerno::agent::{dispatch, docs, AgentProfile};
+    let info = match st.engine.try_lock() {
+        Ok(engine) => engine.info(),
+        Err(_) => st.model_info.read().map_err(|_| anyhow::anyhow!("стан моделі недоступний"))?.clone(),
+    };
+    // Вбудована демомодель не вміє викликати інструменти.
+    let available = info.agent.available && model != Some(kerno::models::BUILTIN);
+    let chosen = workspace.map(str::trim).filter(|p| !p.is_empty());
+    let code = match chosen {
+        Some(path) => st.workspaces.resolve(Some(path), local).ok().flatten(),
+        None => match st.engine.try_lock() {
+            Ok(mut engine) if workspace.is_none() => engine.workspace_config(user_id),
+            _ => st.models.base.agent.code.clone(),
+        },
+    };
+    let has_workspace = chosen.is_some() || code.is_some();
+    if st.github_issues && local && available && has_workspace {
+        if let Ok(Some(link)) = github::GithubLink::from_message(message) {
+            return Ok(Some(match link.kind {
+                AttachmentKind::Issue => AgentProfile::General,
+                AttachmentKind::PullRequest => AgentProfile::Review,
+                AttachmentKind::ActionsRun => AgentProfile::TestDiagnosis,
+            }));
+        }
+    }
+    let previous = st.last_helper.lock().ok().and_then(|m| m.get(user_id).copied().flatten());
+    let uploads = Engine::documents_dir(&st.models.base.agent.dir, user_id);
+    let message = message.to_owned();
+    Ok(tokio::task::spawn_blocking(move || {
+        let library = docs::Library { uploads: &uploads, project: code.as_ref() };
+        dispatch::choose(&message, &dispatch::Situation {
+            agent: available,
+            web: info.web_available,
+            workspace: has_workspace,
+            documents: library.list().into_iter().map(|f| f.0).collect(),
+            previous,
+        }).or_else(|| (available && docs::covers(library, &message)).then_some(AgentProfile::Documents))
+    }).await?)
+}
+
+#[derive(Deserialize)]
+struct DispatchReq {
+    #[serde(default)]
+    user_id: String,
+    message: String,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn dispatch(
+    State(st): State<AppState>,
+    Extension(origin): Extension<access::Origin>,
+    Json(r): Json<DispatchReq>,
+) -> Result<impl IntoResponse, AppError> {
+    let helper = choose_helper(&st, &r.user_id, &r.message, r.workspace.as_deref(), r.model.as_deref(), origin.is_local()).await?;
+    if let Ok(mut last) = st.last_helper.lock() {
+        if last.len() > 1000 {
+            last.clear();
+        }
+        last.insert(r.user_id.clone(), helper);
+    }
+    Ok(Json(serde_json::json!({ "agent": helper.is_some(), "helper": helper, "label": helper.map(|h| h.label()) })))
+}
+
 async fn agent(
-    State(AppState { engine: e, workspaces, github_issues, jobs, .. }): State<AppState>,
+    State(st): State<AppState>,
     Extension(origin): Extension<access::Origin>,
     headers: HeaderMap,
     Json(req): Json<ChatReq>,
@@ -680,15 +765,23 @@ async fn agent(
     }
     let msg: String = req.message.chars().take(4000).collect();
     let ws = match &req.workspace {
-        Some(p) => Some(workspaces.resolve(Some(p), origin.is_local())?),
+        Some(p) => Some(st.workspaces.resolve(Some(p), origin.is_local())?),
         None => None,
     };
     use github::AttachmentKind;
     use kerno::agent::AgentProfile;
+    // Клієнт API може назвати помічника сам; тоді той працює лише своїми інструментами.
+    let dispatched = req.profile == AgentProfile::General;
+    let profile = match req.helper.filter(|_| dispatched) {
+        Some(helper) => helper,
+        None if dispatched => choose_helper(&st, &req.user_id, &msg, req.workspace.as_deref(), req.model.as_deref(), origin.is_local()).await?.unwrap_or_default(),
+        None => req.profile,
+    };
+    let AppState { engine: e, github_issues, jobs, .. } = st;
     let link = github::GithubLink::from_message(&msg)?.filter(|link| match link.kind {
         AttachmentKind::Issue => true,
-        AttachmentKind::PullRequest => matches!(req.profile, AgentProfile::Review | AgentProfile::RegressionTests | AgentProfile::Documentation),
-        AttachmentKind::ActionsRun => matches!(req.profile, AgentProfile::TestDiagnosis | AgentProfile::RegressionTests),
+        AttachmentKind::PullRequest => matches!(profile, AgentProfile::Review | AgentProfile::RegressionTests | AgentProfile::Documentation),
+        AttachmentKind::ActionsRun => matches!(profile, AgentProfile::TestDiagnosis | AgentProfile::RegressionTests),
     });
     let attachment = if let Some(link) = link {
         if !github_issues {
@@ -708,7 +801,7 @@ async fn agent(
         if let Some(ws) = ws {
             e.set_workspace(&req.user_id, ws);
         }
-        e.agent_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), req.profile, req.web_search)
+        e.agent_dispatched(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), profile, req.web_search, dispatched)
     })?;
     Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?)
 }
@@ -1245,6 +1338,7 @@ async fn main() -> anyhow::Result<()> {
     let pairing = Router::new().route("/api/pairing", get(access::pairing)).with_state(access.clone());
     let app = Router::new()
         .route("/api/info", get(info))
+        .route("/api/dispatch", post(dispatch))
         .route("/api/chat", post(chat))
         .route("/api/session/end", post(end_session))
         .route("/api/memory", get(get_memory).delete(clear_memory))
@@ -1259,12 +1353,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/agent/undo", post(agent_undo))
         .route("/api/agent/job", get(agent_job))
         .route("/api/agent/tool", post(agent_tool))
+        .route("/api/files", get(files::list).delete(files::remove)
+            .post(files::upload).layer(axum::extract::DefaultBodyLimit::max(kerno::agent::docs::MAX_FILE as usize)))
         .route("/api/tasks", get(tasks))
         .route("/api/models", get(list_models))
         .route("/api/models/select", post(select_model))
         .route("/api/workspace", get(get_workspace).post(set_workspace))
         .with_state(AppState {
             jobs: jobs.clone(),
+            last_helper: Arc::default(),
             github_issues: args.github_issues,
             hf_lora: HfLoraSettings {
                 sessions_dir: args.sessions_dir.clone(),

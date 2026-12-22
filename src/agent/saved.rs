@@ -63,6 +63,7 @@ impl SavedRun {
         let run = &self.run;
         AgentReply {
             profile: run.profile,
+            helper: run.profile.label(),
             run_id: run.id.clone(),
             turn_id: None,
             status: self.status,

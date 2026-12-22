@@ -139,7 +139,7 @@ fn agent_runs_end_to_end_with_valid_json_steps() {
     let dir = model_dir("e2e");
     let mut e = engine(&dir, Some(dir.clone()));
     assert!(e.info().agent.available);
-    for task in ["What is 2+2?", "Add a task: buy milk tomorrow"] {
+    for task in ["Describe the number two", "Add a task: buy milk tomorrow"] {
         let r = e.agent("tester", task).unwrap();
         if r.status == AgentStatus::Error {
             assert!(r.answer.contains("не завершила JSON"), "{}", r.answer);
@@ -170,7 +170,13 @@ fn hybrid_engine_rejects_agent_but_tools_and_tasks_work() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut e = engine(&dir, None);
     assert!(!e.info().agent.available);
-    assert!(e.agent("u", "2+2").is_err());
+    assert!(e.agent("u", "Опиши число два").is_err());
+    // Прості прохання виконує сервер, готова модель для них не потрібна.
+    let sum = e.agent("u", "Скільки буде 2+2?").unwrap();
+    assert_eq!((sum.answer.as_str(), sum.generated_tokens, sum.status), ("2+2 = 4", 0, AgentStatus::Answered));
+    let reminder = e.agent("other", "Нагадай завтра о 9:00 оплатити рахунок").unwrap();
+    assert!(reminder.answer.starts_with("Додав у задачі: «Оплатити рахунок»"), "{}", reminder.answer);
+    assert!(e.tasks("other").open[0].due.as_deref().unwrap().ends_with("09:00"));
     let out = e
         .agent_tool(
             "u",
@@ -282,7 +288,7 @@ fn roles_routing_and_hf_lora_end_to_end() {
     assert_eq!(e.chat("u", "Hi there").unwrap().adapter, None);
 
     // Агент: без робочої теки коду завдання йде за роутером; модель для коду — за явним вибором.
-    let ag = e.agent_with("u", "What is 2+2?", Some("code")).unwrap();
+    let ag = e.agent_with("u", "Describe the number two", Some("code")).unwrap();
     assert_eq!(ag.model.as_deref(), Some("code-m"));
     for d in [chat_dir, code_dir, work] {
         let _ = std::fs::remove_dir_all(d);
@@ -395,6 +401,17 @@ fn short_workspace_task_fits_by_shrinking_agent_prompt() {
         "{}",
         reply.answer
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn chat_remembers_what_the_agent_did() {
+    let dir = model_dir("shared-agent-history");
+    let mut e = engine(&dir, Some(dir.clone()));
+    let fresh = e.chat("fresh", "Say hello").unwrap();
+    e.agent("after", "Скільки буде 2350*17/100?").unwrap();
+    let after = e.chat("after", "Say hello").unwrap();
+    assert!(after.stats.context_tokens > fresh.stats.context_tokens);
     let _ = std::fs::remove_dir_all(dir);
 }
 

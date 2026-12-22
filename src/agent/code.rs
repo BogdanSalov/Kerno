@@ -341,6 +341,14 @@ impl CodeConfig {
         }
     }
 
+    /// Усі файли проєкту, крім прихованих і службових тек, з розміром.
+    pub fn files(&self) -> Vec<(String, u64)> {
+        let mut entries = Vec::new();
+        self.walk(&self.root, 0, 8, &mut entries);
+        entries.into_iter().filter(|(_, dir, _)| !dir)
+            .map(|(p, ..)| (self.rel(&p), p.metadata().map_or(0, |m| m.len()))).collect()
+    }
+
     pub fn tree(&self, rel: &str, max_depth: usize) -> Result<String> {
         let dir = self.path(rel, true)?;
         let mut items = Vec::new();

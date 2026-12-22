@@ -119,10 +119,8 @@ class Message(val mine: Boolean, var text: String = "") {
 /** Чат належить одному серверу (за іменем комп'ютера, бо IP у точці доступу змінюється). */
 class Chat(val id: String, val server: String) {
     var title = NEW
-    var agent = false
     var web = false
     var model = "auto"
-    var profile = "general"
     var workspace = ""
     var draft = ""
     var updated = System.currentTimeMillis()
@@ -137,8 +135,8 @@ class Chat(val id: String, val server: String) {
     }
 
     fun toJson(): JSONObject = JSONObject()
-        .put("id", id).put("server", server).put("title", title).put("agent", agent).put("web", web)
-        .put("model", model).put("profile", profile).put("workspace", workspace).put("draft", draft)
+        .put("id", id).put("server", server).put("title", title).put("web", web)
+        .put("model", model).put("workspace", workspace).put("draft", draft)
         .put("updated", updated)
         .put("messages", JSONArray().also { a -> messages.forEach { a.put(it.toJson()) } })
 
@@ -147,10 +145,8 @@ class Chat(val id: String, val server: String) {
 
         fun fromJson(j: JSONObject) = Chat(j.getString("id"), j.optString("server")).apply {
             title = j.optString("title", NEW)
-            agent = j.optBoolean("agent")
             web = j.optBoolean("web")
             model = j.optString("model", "auto")
-            profile = j.optString("profile", "general")
             workspace = j.optString("workspace")
             draft = j.optString("draft")
             updated = j.optLong("updated")

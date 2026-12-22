@@ -30,6 +30,12 @@ class DemoTest {
     }
 
     @Test
+    fun kernoDecidesWhoAnswers() {
+        assertEquals("test_diagnosis", client.route(JSONObject().put("message", "Виправ тест")))
+        assertEquals(null, client.route(JSONObject().put("message", "Привіт!")))
+    }
+
+    @Test
     fun agentAsksBeforeEditing() {
         val waiting = agent("/api/agent", "ask")
         assertEquals(3, waiting.steps.length())
