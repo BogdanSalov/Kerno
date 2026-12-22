@@ -67,6 +67,10 @@ pub fn web_need(query: &str) -> WebNeed {
     if query.contains("http://") || query.contains("https://") {
         return WebNeed::Link;
     }
+    // Про себе Kerno знає сам, в інтернеті цього немає.
+    if crate::about::topic(query).is_some() {
+        return WebNeed::No;
+    }
     let first = words.first().map(String::as_str).unwrap_or_default();
     let personal = words.iter().any(|w| ABOUT_CHAT.contains(&w.as_str()));
     let asks = query.contains('?') || words.iter().take(3).any(|w| FACT_WORDS.contains(&w.as_str())) || text.contains(" how many ");
@@ -89,7 +93,7 @@ pub fn web_need(query: &str) -> WebNeed {
     let small_talk = ["як справи", "що нового", "що робиш", "хто там"].iter().any(|p| text.contains(p));
     let fact = words.iter().take(3).any(|w| FACT_WORDS.contains(&w.as_str())) || text.contains(" how many ");
     let sum = text.contains(" скільки буде ");
-    if !fact || concept || small_talk || sum || crate::agent::dispatch::is_follow_up(query) {
+    if !fact || crate::about::concerns(query) || concept || small_talk || sum || crate::agent::dispatch::is_follow_up(query) {
         return WebNeed::No;
     }
     WebNeed::Useful
@@ -202,7 +206,7 @@ mod tests {
         for (need, messages) in [
             (WebNeed::No, &[
                 "запам'ятай що я живу в Дніпрі мені 25 років і мене звати Богдан", "Запам’ятай, що сьогодні я купив новий ноутбук за 30000",
-                "Привіт!", "Привіт, як справи?", "Дякую", "Як мене звати?", "Скільки мені років?", "Де я живу?", "Хто ти?", "Я сьогодні дуже втомився",
+                "Привіт!", "Привіт, як справи?", "Дякую", "Як мене звати?", "Скільки мені років?", "Де я живу?", "Хто ти?", "Хто створив Kerno?", "Хто головний розробник Kerno?", "Я сьогодні дуже втомився",
                 "Напиши вірш про зиму", "Переклади англійською: яка сьогодні погода", "Поясни, чому небо синє", "Що таке рекурсія?", "Скільки буде 17*23+4?",
                 "Виправ помилку компіляції в main.rs", "А в якому році?", "Мене звати Богдан, мені 25 років",
             ][..]),

@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::models::expand_home;
+use crate::repos::Repo;
 
 /// Тека проєктів, якщо її не задано: поруч із kerno.toml.
 pub const DEFAULT_ROOT: &str = "projects";
@@ -22,6 +23,9 @@ pub struct Project {
     pub name: String,
     /// Що надсилати в полі `workspace`: назва або шлях, якщо тека поза `workspace_root`.
     pub workspace: String,
+    /// `owner/repo`, якщо проєкт завантажено з GitHub: такий можна оновити.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// Де лежать проєкти і які теки можна вибрати.
@@ -39,7 +43,7 @@ impl Projects {
         let name = folder_name(name)?;
         std::fs::create_dir_all(&self.root).with_context(|| format!("не вдалося створити теку проєктів {}", self.root.display()))?;
         match std::fs::create_dir(self.root.join(&name)) {
-            Ok(()) => Ok(Project { workspace: name.clone(), name }),
+            Ok(()) => Ok(Project { workspace: name.clone(), name, repo: None }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 anyhow::bail!("проєкт «{name}» уже є: виберіть його у списку або дайте іншу назву")
             }
@@ -67,8 +71,9 @@ impl Projects {
                     Some(parent) if found.iter().any(|p| p.name == name) => format!("{name} ({})", parent.to_string_lossy()),
                     _ => name,
                 };
+                let repo = Repo::of(&path).map(|r| r.to_string());
                 seen.push(path);
-                found.push(Project { name, workspace });
+                found.push(Project { name, workspace, repo });
             }
         }
         found.sort_by_cached_key(|p| p.name.to_lowercase());
@@ -104,7 +109,7 @@ impl Projects {
 }
 
 /// Назва теки з того, що ввів користувач: службові символи стають пробілами.
-fn folder_name(name: &str) -> Result<String> {
+pub(crate) fn folder_name(name: &str) -> Result<String> {
     let clean: String = name.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c }).collect();
     let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     let clean = clean.trim_start_matches(['.', '~', '-', ' ']).trim_end_matches(['.', ' ']).to_owned();
@@ -127,7 +132,7 @@ mod tests {
         let p = projects(dir.path(), &[]);
         assert!(p.list().is_empty());
         let site = p.create("  Мій сайт: v1/2 ").unwrap();
-        assert_eq!(site, Project { name: "Мій сайт v1 2".into(), workspace: "Мій сайт v1 2".into() });
+        assert_eq!(site, Project { name: "Мій сайт v1 2".into(), workspace: "Мій сайт v1 2".into(), repo: None });
         // Телефон у мережі (local = false) теж працює з ним без налаштувань.
         let path = p.resolve(&site.workspace, false).unwrap();
         assert_eq!(path, dir.path().canonicalize().unwrap().join("projects/Мій сайт v1 2"));

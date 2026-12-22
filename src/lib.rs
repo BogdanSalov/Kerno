@@ -13,10 +13,13 @@
 //! - [`agent`]: агент ReAct з інструментами й constrained decoding;
 //! - [`checkpoint`]: завантаження навчених ваг;
 //! - `sources`: відбір речень із вебджерел і перелік джерел без моделі;
+//! - [`about`]: відповіді Kerno на питання про себе;
 //! - [`models`]: каталог моделей з kerno.toml і перемикання на льоту;
 //! - [`projects`]: проєкти агента за назвою, теки для них створює сервер;
+//! - [`repos`]: репозиторії GitHub за посиланням: завантаження в теку проєктів і оновлення;
 //! - `train` (feature `train`): BPE, модель на candle, претрейн, дистиляція, SFT.
 
+pub mod about;
 pub mod adapters;
 pub mod agent;
 pub mod attention;
@@ -37,6 +40,7 @@ pub mod pool;
 pub mod projects;
 pub mod quant;
 mod rank;
+pub mod repos;
 pub mod router;
 pub mod searxng;
 pub mod sessions;

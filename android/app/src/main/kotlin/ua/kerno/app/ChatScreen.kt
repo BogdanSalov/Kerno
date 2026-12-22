@@ -246,25 +246,40 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
         val client = hub.client(hub.server ?: return)
         hub.background({ client.projects() }) { result ->
             result.onSuccess { found ->
-                val known = if (chat.workspace.isEmpty() || found.any { it.first == chat.workspace }) found else found + (chat.workspace to chat.project)
-                activity.choose("Проєкт", listOf("" to "Без проєкту") + known + (NEW_PROJECT to "+ Новий проєкт…"), chat.workspace) {
-                    if (it == NEW_PROJECT) newProject() else setProject(it)
+                val known = if (chat.workspace.isEmpty() || found.any { it.workspace == chat.workspace }) found else found + Project(chat.workspace, chat.project)
+                val update = known.filter { it.github && it.workspace == chat.workspace }.map { UPDATE_PROJECT to "Оновити «${it.name}» з GitHub" }
+                activity.choose("Проєкт", listOf("" to "Без проєкту") + known.map { it.workspace to it.name } + update + (NEW_PROJECT to "+ Новий проєкт…"), chat.workspace) {
+                    when (it) {
+                        NEW_PROJECT -> newProject()
+                        UPDATE_PROJECT -> updateProject()
+                        else -> setProject(it)
+                    }
                 }
             }.onFailure { activity.toast(it.message.orEmpty()) }
         }
     }
 
+    private fun updateProject() {
+        val client = hub.client(hub.server ?: return)
+        val workspace = chat.workspace
+        activity.toast("Звертаюся до GitHub…")
+        hub.background({ client.updateProject(workspace) }) { result ->
+            activity.toast(result.getOrElse { "Не вдалося оновити проєкт: " + it.message.orEmpty() })
+        }
+    }
+
     private fun newProject(typed: String = "") {
-        val name = activity.field("Назва, наприклад «Мій сайт»", typed).apply {
+        val name = activity.field("Назва або посилання на GitHub", typed).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         }
         activity.dialog("Новий проєкт", name, "Створити") {
             val text = name.text.toString()
             val client = hub.client(hub.server ?: return@dialog)
+            if ("github.com/" in text) activity.toast("Завантажую репозиторій…")
             hub.background({ client.createProject(text) }) { result ->
                 result.onSuccess {
-                    setProject(it)
-                    activity.toast("Проєкт створено")
+                    setProject(it.optString("workspace"))
+                    activity.toast(it.text("message") ?: "Проєкт створено")
                 }.onFailure {
                     activity.toast(it.message.orEmpty())
                     newProject(text)
@@ -307,5 +322,6 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
     private companion object {
         const val PAGE = 40
         const val NEW_PROJECT = "+"
+        const val UPDATE_PROJECT = "+github"
     }
 }

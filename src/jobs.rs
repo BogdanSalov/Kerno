@@ -193,9 +193,19 @@ pub fn stream_response(body: Body) -> Response {
 pub struct Jobs {
     seq: AtomicU64,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
+    awake: crate::awake::Awake,
 }
 
 impl Jobs {
+    pub fn new(awake: crate::awake::Awake) -> Self {
+        Self { awake, ..Self::default() }
+    }
+
+    /// Скільки завдань зараз виконується або чекає в черзі.
+    pub fn active(&self) -> usize {
+        self.lock().values().filter(|job| job.active()).count()
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<Job>>> {
         self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -291,7 +301,9 @@ impl Jobs {
             }
         }
         let worker = job.clone();
+        let awake = self.awake.hold();
         tokio::spawn(async move {
+            let _awake = awake;
             if engine.try_lock().is_err() {
                 worker.push(json!({"kind":"stage", "text":"У черзі: модель зайнята іншим запитом…"}));
             }
@@ -395,6 +407,7 @@ mod tests {
         drop(body);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(job.active(), "обрив зв'язку не зупиняє завдання");
+        assert_eq!(jobs.active(), 1);
         assert!(jobs.start(Kind::Agent, engine.clone(), "u~c", "again".into(), None, endless).is_err());
 
         // Завдання іншого чату чекає в черзі, і його можна скасувати ще до початку.
@@ -411,6 +424,7 @@ mod tests {
         assert!(body.next().await.is_none());
         assert_eq!(job.snapshot()["state"], "error");
         assert!(!jobs.stop("u~c"));
+        assert_eq!(jobs.active(), 0);
         jobs.discard_user("u").await;
         assert!(jobs.get("u~c").is_none() && jobs.get("u~d").is_none());
     }
