@@ -1,7 +1,10 @@
 package ua.kerno.app
 
+import android.content.res.ColorStateList
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.widget.HorizontalScrollView
@@ -10,7 +13,7 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 
-class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
+class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dictation.Listener {
     private val title = activity.label("", 17, bold = true).apply {
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
@@ -24,6 +27,18 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
         maxLines = 6
     }
     private val action = activity.iconButton(R.drawable.ic_send, "Надіслати", R.color.on_accent, R.color.accent) { act() }
+    private val dictation = Dictation(activity, this)
+    private val mic = activity.iconButton(R.drawable.ic_mic, "Диктувати") { dictation.toggle() }
+    private val listening = activity.label("", 14, R.color.muted).apply {
+        setPadding(context.dp(16), context.dp(4), context.dp(16), 0)
+        visibility = View.GONE
+        keepScreenOn = true
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+
+    /** Текст до і після місця, куди диктують. */
+    private var spokenAt = "" to ""
+    private var dictating = false
     private var liveView: MessageView? = null
     private var shownMessages = PAGE
 
@@ -46,12 +61,23 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
             isHorizontalScrollBarEnabled = false
             addView(chips)
         })
+        put(listening)
         put(context.row {
             gravity = Gravity.BOTTOM
             setPadding(context.dp(4), context.dp(4), context.dp(12), context.dp(10))
             put(context.iconButton(R.drawable.ic_attach, "Додати файли") { activity.pickFiles() }, context.dp(48), context.dp(48))
             put(input, 0, weight = 1f)
-            put(action, context.dp(48), context.dp(48), start = 8)
+            put(mic, context.dp(48), context.dp(48))
+            put(action, context.dp(48), context.dp(48))
+        })
+    }
+
+    init {
+        // Правка руками важливіша за диктування: інакше наступні слова затерли б її.
+        input.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable) { if (!dictating) dictation.cancel() }
+            override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {}
         })
     }
 
@@ -62,7 +88,42 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
         uploadsChanged()
     }
 
-    override fun hidden() { chat.draft = input.text.toString() }
+    override fun hidden() {
+        dictation.cancel()
+        chat.draft = input.text.toString()
+    }
+
+    /** Додає до чернетки текст з іншого додатка. */
+    fun add(text: String) {
+        if (text.isEmpty()) return
+        val draft = input.text.toString().trimEnd()
+        input.setText(if (draft.isEmpty()) text else "$draft\n\n$text")
+        input.setSelection(input.length())
+        chat.draft = input.text.toString()
+        hub.save()
+    }
+
+    override fun heard(text: String, final: Boolean) {
+        val (before, after) = joinSpoken(spokenAt.first, text, spokenAt.second)
+        dictating = true
+        input.setText(before + after)
+        dictating = false
+        input.setSelection(before.length)
+        if (final) spokenAt = before to after
+    }
+
+    override fun dictationChanged() {
+        val on = dictation.active
+        if (on) {
+            val cursor = input.selectionEnd.coerceAtLeast(0)
+            spokenAt = input.text.substring(0, cursor) to input.text.substring(cursor)
+        }
+        mic.imageTintList = ColorStateList.valueOf(activity.getColor(if (on) R.color.error else R.color.text))
+        mic.contentDescription = if (on) "Закінчити диктування" else "Диктувати"
+        mic.tooltipText = mic.contentDescription
+        listening.text = if (dictation.online) "Слухаю. Звук отримує служба розпізнавання в інтернеті" else "Слухаю. Звук лишається на телефоні"
+        listening.visibility = if (on) View.VISIBLE else View.GONE
+    }
 
     override fun infoChanged() = options()
 
@@ -122,10 +183,11 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
             hub.stop(chat, last, activity::toast)
             return
         }
+        dictation.cancel()
         val text = input.text.toString().trim()
         if (text.isEmpty()) return
-        if (text.length > 4000) {
-            activity.toast("Сервер приймає до 4000 символів, а тут ${text.length}")
+        if (text.length > Hub.MAX_MESSAGE) {
+            activity.toast("Сервер приймає до ${Hub.MAX_MESSAGE} символів, а тут ${text.length}")
             return
         }
         input.setText("")
@@ -221,6 +283,12 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
         PopupMenu(activity, anchor).apply {
             menu.add("Перейменувати").setOnMenuItemClickListener { renameChat(activity, chat) { title.text = chat.title }; true }
             menu.add("Файли").setOnMenuItemClickListener { showFiles(activity); true }
+            if (hub.speechOnline) menu.add("Не надсилати звук в інтернет").setOnMenuItemClickListener {
+                dictation.cancel()
+                hub.speechOnline = false
+                activity.toast("Перед диктуванням через інтернет Kerno знову спитає дозволу")
+                true
+            }
             menu.add("Завершити сесію").setOnMenuItemClickListener { endSession(); true }
             menu.add("Видалити").setOnMenuItemClickListener { deleteChat(activity, chat, back); true }
         }.show()

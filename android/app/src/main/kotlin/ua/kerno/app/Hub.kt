@@ -48,7 +48,10 @@ class Hub(private val context: Context) {
     val uploads = mutableListOf<Upload>()
 
     /** Вибрані, поки додаток ще не підключився: система могла закрити його під вікном вибору. */
-    private val waiting = mutableListOf<Uri>()
+    private val waiting = mutableListOf<() -> Picked>()
+
+    /** Текст із «Поділитися», який ще не показано в чаті; порожній, якщо поділилися лише файлами. */
+    var shared: String? = null
 
     /** Відповіді, які просили зупинити, але сервер був недоступний. */
     private val unstopped = HashSet<Call>()
@@ -72,6 +75,11 @@ class Hub(private val context: Context) {
     var notificationsAsked: Boolean
         get() = prefs.getBoolean("notifications_asked", false)
         set(value) = prefs.edit().putBoolean("notifications_asked", value).apply()
+
+    /** Згода надсилати звук службі розпізнавання мови, коли телефон не вміє розпізнавати сам. */
+    var speechOnline: Boolean
+        get() = prefs.getBoolean("speech_online", false)
+        set(value) = prefs.edit().putBoolean("speech_online", value).apply()
 
     /** Останній сервер: до нього підключаємося під час запуску. */
     val last: Server?
@@ -124,7 +132,7 @@ class Hub(private val context: Context) {
             info = data.first
             models = data.second
             resumeAll()
-            sendFiles(waiting.toList().also { waiting.clear() })
+            upload(waiting.toList().also { waiting.clear() })
         }
         done(result.map { it.first })
     }
@@ -443,23 +451,36 @@ class Hub(private val context: Context) {
 
     // ---------- Файли: копії лежать на комп'ютері, спільні для всіх чатів ----------
 
-    fun sendFiles(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+    fun sendFiles(uris: List<Uri>) = upload(uris.map { uri -> { picked(resolver, uri) } })
+
+    /** Приймає те, чим поділилися. Задовгий для повідомлення текст стає файлом. */
+    fun receive(what: Shared) {
+        sendFiles(what.files)
+        val long = what.text.length > MAX_MESSAGE
+        if (long) {
+            val bytes = what.text.toByteArray()
+            upload(listOf { Picked(textFileName(what.text), bytes.size.toLong()) { bytes.inputStream() } })
+        }
+        shared = listOfNotNull(shared?.ifEmpty { null }, what.text.takeIf { it.isNotEmpty() && !long }).joinToString("\n\n")
+    }
+
+    private fun upload(files: List<() -> Picked>) {
+        if (files.isEmpty()) return
         val asked = server ?: run {
-            waiting += uris
+            waiting += files
             return
         }
         val client = client(asked)
         val user = user
-        for (uri in uris) {
+        for (file in files) {
             val upload = Upload()
             uploads += upload
-            uploader.execute { send(client, user, uri, upload) }
+            uploader.execute { send(client, user, file, upload) }
         }
         listener?.uploadsChanged()
     }
 
-    private fun send(client: Client, user: String, uri: Uri, upload: Upload) {
+    private fun send(client: Client, user: String, open: () -> Picked, upload: Upload) {
         fun show(change: Upload.() -> Unit) = main.post {
             if (upload in uploads) {
                 upload.change()
@@ -467,7 +488,7 @@ class Hub(private val context: Context) {
             }
         }
         if (upload.call.cancelled) return
-        val file = picked(resolver, uri)
+        val file = open()
         show { text = "Надсилаю «${file.name}»…" }
         val result = runCatching {
             if ((file.size ?: 0) > Client.MAX_FILE) throw ServerError(Client.TOO_BIG)
@@ -530,5 +551,8 @@ class Hub(private val context: Context) {
     companion object {
         const val BUILTIN = "(вбудована)"
         private const val GIVE_UP = 10 * 60_000L
+
+        /** Стільки символів сервер приймає в одному повідомленні. */
+        const val MAX_MESSAGE = 4000
     }
 }

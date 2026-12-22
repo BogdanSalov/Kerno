@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Insets
 import android.net.ConnectivityManager
 import android.net.Network
@@ -79,13 +80,32 @@ class MainActivity : Activity(), Hub.Listener {
             hub.server == null -> show(ConnectScreen(this, auto = true))
             else -> showChats()
         }
+        if (state == null) receive(intent)
     }
 
-    /** Натиснуто сповіщення, а додаток уже відкрито. */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        wanted = intent.getStringExtra(CHAT) ?: return
-        if (hub.server != null) showChats()
+        intent.getStringExtra(CHAT)?.let {
+            // Натиснуто сповіщення, а додаток уже відкрито.
+            wanted = it
+            if (hub.server != null) showChats()
+        }
+        receive(intent)
+    }
+
+    private fun receive(intent: Intent) {
+        hub.receive(shared(intent) ?: return)
+        if (!openShared()) toast("Додам у чат, щойно Kerno підключиться до комп'ютера")
+    }
+
+    /** Показує отримане через «Поділитися» у відкритому чаті або в новому. Надсилає запит сам користувач. */
+    fun openShared(): Boolean {
+        if (hub.server == null) return false
+        val text = hub.shared ?: return false
+        hub.shared = null
+        val chat = screen as? ChatScreen ?: ChatScreen(this, hub.newChat()).also(::show)
+        chat.add(text)
+        return true
     }
 
     /** Чат, який просили відкрити, або список чатів. */
@@ -167,16 +187,30 @@ class MainActivity : Activity(), Hub.Listener {
         hub.sendFiles(several ?: listOfNotNull(data.data))
     }
 
-    /** Питає один раз, коли вже є на що чекати: до першого запитання незрозуміло, навіщо сповіщення. */
+    /** Питає, доки не відмовлять, і лише коли вже є на що чекати: до першого запитання незрозуміло, навіщо сповіщення. */
     fun askNotifications() {
         if (Build.VERSION.SDK_INT < 33 || hub.notices.allowed || hub.notificationsAsked) return
-        hub.notificationsAsked = true
-        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATIONS)
+        withPermission(Manifest.permission.POST_NOTIFICATIONS, no = { hub.notificationsAsked = true }) { hub.visible() }
     }
 
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(code, permissions, results)
-        if (code == NOTIFICATIONS) hub.visible()
+    private var permitted: (() -> Unit)? = null
+    private var refused: (() -> Unit)? = null
+
+    fun withPermission(name: String, no: () -> Unit, yes: () -> Unit) {
+        if (checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED) return yes()
+        permitted = yes
+        refused = no
+        requestPermissions(arrayOf(name), ASK_PERMISSION)
+    }
+
+    override fun onRequestPermissionsResult(request: Int, names: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(request, names, results)
+        // Порожня відповідь — запит перервано, а не відхилено.
+        if (request != ASK_PERMISSION || results.isEmpty()) return
+        val next = if (results[0] == PackageManager.PERMISSION_GRANTED) permitted else refused
+        permitted = null
+        refused = null
+        next?.invoke()
     }
 
     /** Власник міг змінити код на комп'ютері. */
@@ -213,6 +247,6 @@ class MainActivity : Activity(), Hub.Listener {
     companion object {
         const val CHAT = "chat"
         private const val PICK_FILES = 1
-        private const val NOTIFICATIONS = 2
+        private const val ASK_PERMISSION = 2
     }
 }
