@@ -118,7 +118,7 @@ const STOP: &[&str] = &[
 
 /// Груба основа слова: початок без кінцевих голосних, спільний для відмінків
 /// («договір» і «договору» ділять «догов», «плата» й «плату» — «плат»).
-fn stems(text: &str) -> Vec<String> {
+pub(crate) fn stems(text: &str) -> Vec<String> {
     text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '’' | 'ʼ')))
         .map(normalize)
         .filter(|w| w.chars().any(char::is_numeric) || (w.chars().count() > 2 && !STOP.contains(&w.as_str())))
