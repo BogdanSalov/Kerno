@@ -11,8 +11,8 @@ android {
         minSdk = 26
         // З targetSdk 37 доступ до локальної мережі потребує дозволу ACCESS_LOCAL_NETWORK під час роботи.
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.5.0"
     }
 
     buildTypes {
