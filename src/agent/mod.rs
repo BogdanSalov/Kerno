@@ -14,9 +14,12 @@
 
 pub mod calc;
 pub mod code;
+pub mod dispatch;
+pub mod docs;
 pub mod grammar;
 pub mod profiles;
 pub(crate) mod plan;
+pub mod quick;
 mod project_reports;
 pub(crate) mod saved;
 pub use profiles::AgentProfile;
@@ -25,6 +28,7 @@ pub mod tools;
 mod text_blocks;
 pub mod undo;
 pub mod verify;
+pub mod when;
 pub(crate) mod workspace_tasks;
 
 use std::path::Path;
@@ -43,6 +47,8 @@ use tools::{clip, run_tool, ToolEnv, ToolOutcome, ToolSpec, MAX_OBSERVATION};
 /// Початок кожної відповіді агента: модель одразу пише думку, а не довільний текст.
 pub const STEP_PREFIX: &str = "{\"thought\": \"";
 
+/// Псевдоінструмент вузького помічника: показує решту інструментів, якщо своїх не вистачило.
+pub(crate) const MORE_TOOLS: &str = "more_tools";
 /// Скільки разів крок, обірваний лімітом токенів, дописується автоматично.
 const MAX_EXTENSIONS: usize = 4;
 /// Скільки однакових викликів поспіль без жодної правки між ними означають, що модель зациклилась.
@@ -155,6 +161,9 @@ pub struct AgentRun {
     pub task: String,
     pub max_ctx: Option<usize>,
     pub profile: AgentProfile,
+    /// Помічника вибрав диспетчер: він лише звужує промпт, а дозволи має загального агента.
+    #[serde(default)]
+    pub(crate) dispatched: bool,
     pub(crate) require_confirmation: bool,
     pub(crate) compact_system: Option<String>,
     pub messages: Vec<(String, String)>,
@@ -200,6 +209,8 @@ struct Draft {
 #[derive(Clone, Debug, Serialize)]
 pub struct AgentReply {
     pub profile: AgentProfile,
+    /// Назва помічника для людини.
+    pub helper: &'static str,
     pub run_id: String,
     /// Id репліки в журналі (для 👍/👎), коли завдання завершене.
     pub turn_id: Option<String>,
@@ -421,6 +432,7 @@ impl AgentRun {
             task: task.to_string(),
             max_ctx: None,
             profile: AgentProfile::General,
+            dispatched: false,
             require_confirmation: false,
             compact_system: None,
             messages: vec![("system".into(), system), ("user".into(), task.to_string())],
@@ -629,7 +641,10 @@ impl AgentRun {
 
     /// Відповідь для чату: до слів моделі сервер додає те, що перевірив сам.
     pub fn report(&self, status: AgentStatus) -> String {
-        let answer = self.answer(status);
+        let mut answer = self.answer(status);
+        if status == AgentStatus::Answered {
+            answer.push_str(&self.sources_note(&answer));
+        }
         let command = |v: &verify::Verification| if v.command.is_empty() { String::new() } else { format!(" ({})", v.command) };
         match (&self.verification, status) {
             (_, AgentStatus::NeedsConfirmation) => answer,
@@ -947,7 +962,9 @@ impl AgentRun {
                     && (prior.ok || prior.observation.as_deref().is_some_and(|s| s.starts_with("The user DENIED")))
             })).flatten();
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Інструмент агента · {tool}")}));
-            let res = if !self.profile.allows(&tool) {
+            let res = if tool == MORE_TOOLS && self.dispatched {
+                Ok(ToolOutcome::Done(self.other_tools(env)))
+            } else if !self.permits(&tool) {
                 Err(anyhow::anyhow!("This tool is unavailable for the selected agent profile: {tool}"))
             } else if env.code.is_some() && tools::sandbox_file_tool(&tool) {
                 Err(anyhow::anyhow!(
@@ -1018,6 +1035,97 @@ impl AgentRun {
         }
     }
 
+    fn permits(&self, tool: &str) -> bool {
+        self.profile.allows(tool) || (self.dispatched && AgentProfile::General.allows(tool))
+    }
+
+    /// Інструменти, яких немає в промпті вузького помічника.
+    fn other_tools(&self, env: &ToolEnv) -> String {
+        tools::specs(env.web.is_some(), env.code.is_some()).iter()
+            .filter(|t| self.permits(t.name) && !self.profile.allows(t.name))
+            .map(|t| format!("{} {}", t.name, t.args)).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Крок, який сервер зробив до першого виклику моделі: вона починає вже з потрібними даними.
+    pub(crate) fn preload(&mut self, tool: &str, args: Value, observation: String) {
+        let call = serde_json::json!({"thought": "Спершу дивлюся на дані", "tool": tool, "args": args});
+        self.messages.push(("assistant".into(), call.to_string()));
+        let mut step = AgentStep::local(tool, args, String::new(), None, true, 0);
+        step.n = self.steps.len() + 1;
+        self.steps.push(step);
+        self.observe(tool, observation);
+        // Мала модель краще відповідає, коли запитання й мова стоять після даних, а не до них.
+        let cyrillic = self.task.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c));
+        let russian = self.task.contains(['ы', 'э', 'ё', 'ъ', 'Ы', 'Э', 'Ё', 'Ъ']);
+        let ask = if cyrillic && !russian {
+            "Дай відповідь українською мовою, лише за наведеними вище даними. Поле \"answer\" пиши українською. Інструмент викликай, тільки якщо даних бракує.\nЗапитання:"
+        } else {
+            "Answer in the language of the request, using only the data above. Call a tool only if something is missing.\nRequest:"
+        };
+        self.tell(format!("{ask} {}", self.task));
+    }
+
+    /// Адреси з відповіді, яких не було ні в завданні, ні в результатах: модель могла їх вигадати.
+    fn unseen_urls(&self, answer: &str) -> Vec<String> {
+        let known = |url: &str| {
+            let url = url.trim_end_matches('/');
+            self.task.contains(url)
+                || self.web.as_ref().is_some_and(|w| w.hits.iter().any(|h| h.url.contains(url)))
+                || self.steps.iter().any(|s| {
+                    s.observation.as_deref().is_some_and(|o| o.contains(url))
+                        || (s.ok && s.args.as_ref().is_some_and(|a| a["url"].as_str().is_some_and(|u| u.contains(url))))
+                })
+        };
+        let mut unseen = Vec::new();
+        for start in answer.match_indices("http").map(|(i, _)| i) {
+            let url: String = answer[start..].chars().take_while(|c| !c.is_whitespace() && !"<>\"'«»`)]}|*".contains(*c)).collect();
+            let url = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            if (url.starts_with("http://") || url.starts_with("https://")) && !known(url) && !unseen.iter().any(|u| u == url) {
+                unseen.push(url.to_owned());
+            }
+        }
+        unseen
+    }
+
+    /// Звідки взято відповідь і чи справжні в ній посилання.
+    fn sources_note(&self, answer: &str) -> String {
+        let mut note = String::new();
+        let mut places: Vec<&str> = Vec::new();
+        for step in self.steps.iter().filter(|s| s.ok && s.tool.as_deref().is_some_and(|t| docs::TOOLS.contains(&t))) {
+            for place in docs::places(step.observation.as_deref().unwrap_or_default()) {
+                if !places.contains(&place) {
+                    places.push(place);
+                }
+            }
+        }
+        // Мала модель часом плутає числа в переказі, тож поруч стоїть сам уривок.
+        let quote = self.steps.iter().rev().find(|s| s.ok && s.tool.as_deref() == Some("doc_search")).and_then(|s| {
+            let query = s.args.as_ref().and_then(|a| a["query"].as_str()).unwrap_or_default();
+            docs::quote(s.observation.as_deref()?, &format!("{} {query}", self.task))
+        });
+        if let Some((place, text)) = quote.filter(|(_, text)| !answer.contains(text.as_str())) {
+            note.push_str(&format!("\n\nУ документі ({place}): «{text}»"));
+        } else if !places.is_empty() && !places.iter().any(|p| answer.contains(p)) {
+            note.push_str(&format!("\n\nПереглянуто: {}.", places[..places.len().min(4)].join("; ")));
+        }
+        // Число порахував сервер; якщо модель переказала його з помилкою, людина побачить справжнє.
+        let computed = self.steps.iter().rev().find(|s| s.ok && s.tool.as_deref() == Some("table_query")).and_then(|s| s.observation.as_deref());
+        if let Some((_, result)) = computed.filter(|o| !o.contains('\n')).and_then(|o| o.split_once("] ")) {
+            let digits = |s: &str| s.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).collect::<String>().replace(',', ".");
+            if let Some(value) = docs::computed_value(result).filter(|v| !digits(answer).contains(&digits(v))) {
+                note.push_str(&format!("\n\nТочний підрахунок: {value}. {result}"));
+            }
+        }
+        // Адреси в коді на зразок http://localhost — не джерела.
+        if self.profile == AgentProfile::Research || self.web.is_some() {
+            let unseen = self.unseen_urls(answer);
+            if !unseen.is_empty() {
+                note.push_str(&format!("\n\n⚠ Цих адрес не було серед прочитаних джерел, перевірте їх: {}", unseen.join(", ")));
+            }
+        }
+        note
+    }
+
     /// Без ліміту часу зациклена модель працювала б до ліміту кроків. Правка файлу між
     /// однаковими викликами (тест → правка → тест) скидає лічильник.
     fn stuck(&self) -> bool {
@@ -1034,7 +1142,7 @@ impl AgentRun {
     }
 
     fn needs_confirmation(&self) -> bool {
-        self.require_confirmation || self.profile != AgentProfile::General
+        self.require_confirmation || (!self.dispatched && self.profile != AgentProfile::General)
     }
 
     pub(crate) fn confirmation_id(&self) -> String {
@@ -1410,6 +1518,7 @@ mod tests {
             memory: mem,
             web: None,
             sandbox: dir.join("files"),
+            documents: dir.join("docs"),
             tasks_path: dir.join("tasks.json"),
             now: Local::now(),
             code: None,
@@ -1630,6 +1739,44 @@ mod tests {
             run.resolve_pending(&mut env, false).unwrap();
         }
         assert!(!dir.path().join("README.md").exists());
+    }
+
+    #[test]
+    fn dispatched_helper_can_reach_other_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = MemoryStore::new(32);
+        let mut env = env(dir.path(), &mut memory);
+        std::fs::create_dir_all(&env.documents).unwrap();
+        std::fs::write(env.documents.join("план.txt"), "Бюджет ремонту 5000 грн.").unwrap();
+        let write = r#"{"thought":"save","tool":"write_file","args":{"path":"n.md","content":"5000"}}"#;
+        let mut run = AgentRun::new("d".into(), "system".into(), "Який бюджет? Збережи");
+        run.profile = AgentProfile::Documents;
+        run.dispatched = true;
+        run.preload("doc_search", serde_json::json!({"query": "бюджет"}), "[план.txt, частина 1]\nБюджет ремонту 5000 грн.".into());
+        let mut model = Script(vec![r#"{"thought":"need more","tool":"more_tools","args":{}}"#, write, r#"{"answer":"5000 грн"}"#]);
+        assert_eq!(run.drive(&mut model, &mut env, &Limits::default()), AgentStatus::Answered);
+        assert!(run.steps[1].observation.as_deref().unwrap().contains("write_file"));
+        assert!(!run.steps[1].observation.as_deref().unwrap().contains("doc_search"));
+        assert!(run.steps[2].ok && env.sandbox.join("n.md").exists());
+        assert_eq!(run.report(AgentStatus::Answered), "5000 грн\n\nУ документі (план.txt, частина 1): «Бюджет ремонту 5000 грн.»");
+        assert!(run.messages.windows(2).all(|w| w[0].0 != w[1].0), "ролі чергуються");
+
+        // Названий через API помічник лишається у своїх межах.
+        let mut run = AgentRun::new("s".into(), "system".into(), "save");
+        run.profile = AgentProfile::Documents;
+        let mut model = Script(vec![write, r#"{"answer":"ні"}"#]);
+        assert_eq!(run.drive(&mut model, &mut env, &Limits::default()), AgentStatus::Answered);
+        assert!(run.steps[0].observation.as_deref().unwrap().contains("unavailable"));
+    }
+
+    #[test]
+    fn invented_links_are_marked() {
+        let mut run = AgentRun::new("w".into(), "system".into(), "Знайди гранти");
+        run.profile = AgentProfile::Research;
+        run.preload("web_search", serde_json::json!({"query": "гранти"}), "[1] Гранти\nhttps://example.com/grants\nОпис".into());
+        run.steps.last_mut().unwrap().answer = Some("Є програма (https://example.com/grants/), а також https://made.up/x.".into());
+        let report = run.report(AgentStatus::Answered);
+        assert!(report.ends_with("перевірте їх: https://made.up/x"), "{report}");
     }
 
     const OPS_TEST: &str = "import unittest\nfrom ops import add\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n";

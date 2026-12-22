@@ -99,7 +99,7 @@ object Demo {
 
     private val answers = listOf(
         "Це демо, тому відповідь заготовлена і від вашого запитання не залежить. Після підключення до комп'ютера тут відповідатиме модель Kerno.\n\n" +
-            "Увімкніть **Агент** над полем вводу й надішліть будь-яке завдання: побачите кроки, зміну у файлі та запит дозволу.",
+            "Напишіть «виправ тест»: Kerno сам візьметься за роботу, і ви побачите кроки, зміну у файлі та запит дозволу.",
         "Так виглядає відповідь із кодом:\n\n```python\ndef greet(name):\n    return f\"Привіт, {name}!\"\n\nprint(greet(\"Kerno\"))\n```\n\nКнопка «Копіювати» працює, а довгі рядки прокручуються вбік.",
         "А так виглядає довша відповідь:\n\n# Як підключити комп'ютер\n1. Увімкніть на телефоні точку доступу.\n2. Підключіть до неї комп'ютер.\n3. Запустіть `kerno --lan`.\n4. У меню списку чатів виберіть «Підключити комп'ютер».",
     )
@@ -125,9 +125,10 @@ object Demo {
         val request = body.optString("request_id")
         return when (url.path) {
             "/api/hello" -> obj("app" to "kerno", "name" to NAME, "auth" to false)
-            "/api/info" -> obj("web_available" to true, "agent" to obj("available" to true, "profiles" to JSONArray(listOf(
-                obj("id" to "general", "label" to "Загальний"), obj("id" to "review", "label" to "Рев’ю коду"),
-                obj("id" to "documentation", "label" to "Документація")))))
+            "/api/info" -> obj("web_available" to true, "agent" to obj("available" to true))
+            // Прохання щось зробити показує роботу агента, решта — звичайну відповідь.
+            "/api/dispatch" -> listOf("виправ", "зроби", "додай", "тест", "знайди").any { it in body.optString("message").lowercase() }
+                .let { work -> obj("agent" to work, "helper" to if (work) "test_diagnosis" else null) }
             "/api/models" -> obj("models" to JSONArray())
             "/api/workspace" -> obj("roots" to JSONArray(listOf("/home/demo/shop")))
             "/api/feedback" -> obj("ok" to true)

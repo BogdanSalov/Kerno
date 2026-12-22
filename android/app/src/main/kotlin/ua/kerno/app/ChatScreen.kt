@@ -96,11 +96,8 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
         if (follow) toEnd()
     }
 
-    private fun empty() = if (hub.agentAvailable) {
-        "Напишіть повідомлення. З увімкненим «Агентом» Kerno працює з файлами проєкту на комп'ютері й питає дозволу перед змінами."
-    } else {
-        "Напишіть повідомлення."
-    }
+    private fun empty() =
+        "Напишіть запитання або завдання: Kerno сам вирішить, чи досить відповіді, чи треба попрацювати з файлами, задачами або пошуком. Перед змінами у файлах він питає дозволу."
 
     private fun act() {
         val last = chat.messages.lastOrNull()
@@ -123,19 +120,12 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
 
     private fun options() {
         chips.removeAllViews()
-        val agent = chat.agent && hub.agentAvailable
-        chip("Агент", agent, hub.agentAvailable, "Агент працює лише з готовою моделлю: виберіть її на комп'ютері") { chat.agent = !chat.agent }
         chip("Інтернет", chat.web && hub.webAvailable, hub.webAvailable, "Пошук в інтернеті вимкнено на сервері: запустіть його з --web") { chat.web = !chat.web }
         val models = hub.modelNames()
         val model = models.firstOrNull { it.first == chat.model }?.second ?: chat.model
         pick("Модель: $model") { activity.choose("Модель", models, chat.model) { chat.model = it; optionsChanged() } }
-        if (agent) {
-            val profiles = hub.profiles()
-            val role = profiles.firstOrNull { it.first == chat.profile }?.second ?: chat.profile
-            pick("Роль: $role") { activity.choose("Роль агента", profiles, chat.profile) { chat.profile = it; optionsChanged() } }
-            pick("Проєкт: " + chat.workspace.trimEnd('/').substringAfterLast('/').ifEmpty { "не задано" }) { editWorkspace() }
-        }
-        input.hint = if (agent) "Завдання для агента…" else "Повідомлення…"
+        pick("Тека: " + chat.workspace.trimEnd('/').substringAfterLast('/').ifEmpty { "не задано" }) { editWorkspace() }
+        input.hint = "Запитання або завдання…"
     }
 
     private fun optionsChanged() {

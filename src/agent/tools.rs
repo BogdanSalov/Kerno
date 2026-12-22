@@ -98,7 +98,7 @@ const SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "task_list",
-        args: r#"{"filter": "open | done | all"}"#,
+        args: r#"{"filter": "open | overdue | today | week | done | all"}"#,
         description: "show the user's tasks with ids and deadlines",
         dangerous: false,
         web: false,
@@ -151,6 +151,36 @@ const SPECS: &[ToolSpec] = &[
         dangerous: true,
         web: false,
         code: false,
+    },
+    ToolSpec {
+        name: "doc_list",
+        args: "{}",
+        description: "list the user's documents (PDF, Word, Excel, CSV, text)",
+        dangerous: false, web: false, code: false,
+    },
+    ToolSpec {
+        name: "doc_search",
+        args: r#"{"query": "...", "path": "contract.pdf (optional)"}"#,
+        description: "find passages in the documents, returns [file, page] and text",
+        dangerous: false, web: false, code: false,
+    },
+    ToolSpec {
+        name: "doc_summary",
+        args: r#"{"path": "contract.pdf"}"#,
+        description: "key sentences from the whole document, or columns and totals of a table",
+        dangerous: false, web: false, code: false,
+    },
+    ToolSpec {
+        name: "doc_read",
+        args: r#"{"path": "contract.pdf", "part": 1}"#,
+        description: "read a document in order, part by part",
+        dangerous: false, web: false, code: false,
+    },
+    ToolSpec {
+        name: "table_query",
+        args: r#"{"path": "sales.xlsx", "op": "sum | avg | min | max | count | list", "column": "Сума", "group_by": "Місто (optional)", "where": "Сума>100; Місто=Київ (optional)", "sheet": "(optional)"}"#,
+        description: "compute exact numbers from a spreadsheet or CSV",
+        dangerous: false, web: false, code: false,
     },
     ToolSpec {
         name: "code_tree",
@@ -271,6 +301,8 @@ pub struct ToolEnv<'a> {
     pub web: Option<&'a WebClient>,
     /// Пісочниця для файлів: інструменти не бачать нічого поза нею.
     pub sandbox: PathBuf,
+    /// Документи, які додав користувач. Агент їх лише читає.
+    pub documents: PathBuf,
     pub tasks_path: PathBuf,
     pub now: DateTime<Local>,
     /// Проєкт коду (None — інструменти коду вимкнені).
@@ -384,6 +416,13 @@ pub fn now_line(now: DateTime<Local>) -> String {
         WEEKDAYS[now.weekday().num_days_from_monday() as usize],
         now.format("%:z")
     )
+}
+
+/// Термін для людини: «23.12.2026 (середа), 09:00».
+pub fn day_line(due: chrono::NaiveDateTime) -> String {
+    let day = format!("{} ({})", due.format("%d.%m.%Y"), WEEKDAYS[due.weekday().num_days_from_monday() as usize]);
+    // Дата без часу зберігається як кінець дня.
+    if due.format("%H:%M").to_string() == "23:59" { day } else { format!("{day}, {}", due.format("%H:%M")) }
 }
 
 /// Виконує інструмент. `confirmed` — користувач уже дозволив небезпечну дію.
@@ -503,10 +542,22 @@ pub fn run_tool(
                     let list: Vec<_> = match filter {
                         "done" => store.tasks.iter().filter(|t| t.done).cloned().collect(),
                         "all" => store.tasks.clone(),
+                        "overdue" => store.open_sorted().into_iter().filter(|t| t.overdue(now)).collect(),
+                        "today" | "week" => {
+                            let days = if filter == "today" { 0 } else { 6 };
+                            let last = now.date() + chrono::Duration::days(days);
+                            store.open_sorted().into_iter().filter(|t| t.due_at().is_some_and(|d| d.date() <= last)).collect()
+                        }
                         _ => store.open_sorted(),
                     };
                     if list.is_empty() {
-                        return done("задач немає".into());
+                        return done(match filter {
+                            "overdue" => "прострочених задач немає",
+                            "today" => "на сьогодні задач немає",
+                            "week" => "на найближчі 7 днів задач немає",
+                            "done" => "виконаних задач немає",
+                            _ => "задач немає",
+                        }.into());
                     }
                     list.iter()
                         .map(|t| t.line(now))
@@ -535,6 +586,10 @@ pub fn run_tool(
             };
             store.save(&env.tasks_path)?;
             done(out)
+        }
+        _ if super::docs::TOOLS.contains(&name) => {
+            let library = super::docs::Library { uploads: &env.documents, project: env.code };
+            done(clip(&super::docs::run(library, name, args)?, MAX_OBSERVATION))
         }
         "list_files" => {
             let files = list_sandbox(&env.sandbox);
@@ -818,6 +873,7 @@ mod tests {
             memory: mem,
             web: None,
             sandbox: dir.join("files"),
+            documents: dir.join("docs"),
             tasks_path: dir.join("tasks.json"),
             now: Local::now(),
             code: None,

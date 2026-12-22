@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-/// Role, prompt and server-side permissions for one agent run.
+/// Internal helper that handles one agent run: its prompt, tools and permissions.
+/// People never pick one: [`super::dispatch`] does. An API client may still name it explicitly,
+/// and then the run is limited to that helper's own tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProfile {
@@ -13,34 +15,45 @@ pub enum AgentProfile {
     Documentation,
     Dependencies,
     Performance,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ProfileInfo {
-    pub id: AgentProfile,
-    pub label: &'static str,
-    pub read_only: bool,
+    /// Web research with sources.
+    Research,
+    /// Questions about the user's files and calculations in tables.
+    Documents,
+    /// To-do list, reminders and planning.
+    Organizer,
 }
 
 impl AgentProfile {
-    pub fn catalog() -> Vec<ProfileInfo> {
-        use AgentProfile::*;
-        [
-            (General, "Загальний"),
-            (Review, "Рев’ю коду"),
-            (TestDiagnosis, "Діагностика тестів і CI"),
-            (Navigation, "Навігація кодом"),
-            (RegressionTests, "Регресійні тести"),
-            (Documentation, "Документація"),
-            (Dependencies, "Залежності"),
-            (Performance, "Продуктивність"),
-        ].into_iter().map(|(id, label)| ProfileInfo {
-            id, label, read_only: matches!(id, Review | Navigation),
-        }).collect()
+    /// Name shown while the helper works.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "Агент",
+            Self::Review => "Рев’ю коду",
+            Self::TestDiagnosis => "Діагностика тестів",
+            Self::Navigation => "Навігація кодом",
+            Self::RegressionTests => "Регресійні тести",
+            Self::Documentation => "Документація",
+            Self::Dependencies => "Залежності",
+            Self::Performance => "Продуктивність",
+            Self::Research => "Пошук джерел",
+            Self::Documents => "Документи",
+            Self::Organizer => "Задачі",
+        }
+    }
+
+    /// Whether the helper works on the project's code rather than on general tasks.
+    pub fn is_code(self) -> bool {
+        !matches!(self, Self::General | Self::Research | Self::Documents | Self::Organizer)
     }
 
     pub(crate) fn allows(self, tool: &str) -> bool {
         use AgentProfile::*;
+        match self {
+            Research => return matches!(tool, "web_search" | "fetch" | "calc" | "now"),
+            Documents => return tool == "calc" || super::docs::TOOLS.contains(&tool),
+            Organizer => return matches!(tool, "task_add" | "task_list" | "task_done" | "task_delete" | "calc" | "now"),
+            _ => {}
+        }
         if matches!(tool, "code_tree" | "code_search" | "code_symbol" | "code_read" | "web_search" | "fetch") {
             return true;
         }
@@ -52,6 +65,7 @@ impl AgentProfile {
             Documentation => matches!(tool, "review_diff" | "code_edit" | "code_edit_batch" | "run_test"),
             Dependencies => matches!(tool, "dependency_info" | "review_diff" | "code_edit" | "code_edit_batch" | "run_test"),
             Performance => matches!(tool, "benchmark_compare" | "benchmark_run"),
+            Research | Documents | Organizer => false,
         }
     }
 
@@ -65,6 +79,9 @@ impl AgentProfile {
             Self::Documentation => "Compare README, CLI flags, API routes and configuration with the local diff and source. Propose the smallest documentation update. Confirm edits through code_edit_batch and report which examples were checked against the source. Never say an example ran when you only inspected it.",
             Self::Dependencies => "Use dependency_info to distinguish manifest requirements, locked versions and reverse dependencies. Inspect changelogs only if supplied. Explain affected code and tests. Any manifest or lockfile edits require confirmation. Keep lockfile and manifest consistent; explain unresolved resolution and validation instead of inventing versions.",
             Self::Performance => "Compare baseline and candidate with benchmark_compare for saved bench_agent JSON reports or benchmark_run for a supplied local binary and model. Use the same case, model, context and quantization. Each run needs confirmation. Report elapsed time, generated tokens, tokens/s, peak server RSS, and correctness. Do not infer a speedup from failed or incomparable cases.",
+            Self::Research => "Answer from web sources. Search results may already be given below; if they are not enough, call web_search again with other short keywords or fetch a promising page. State only what the sources say and put the URL after each claim. Say so when sources disagree or when nothing reliable was found.",
+            Self::Documents => "Answer from the user's documents. Relevant excerpts may already be given below; if they are not enough, use doc_search with other words or doc_read. After each claim give its place exactly as shown in brackets, for example [contract.pdf, с. 3]. Never add up or compare numbers from a table yourself: use table_query. If the documents do not contain the answer, say so.",
+            Self::Organizer => "Manage the user's to-do list. Turn the request into short concrete tasks with a deadline when one is given or clearly follows from the request. Check task_list before you change or complete a task, and never invent deadlines. Finish with the list of what was added or changed.",
         }
     }
 }

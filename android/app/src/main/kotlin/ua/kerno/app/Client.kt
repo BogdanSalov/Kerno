@@ -136,6 +136,14 @@ class Client(
         }
     }
 
+    /** Кому сервер віддає повідомлення: назва помічника або null, якщо вистачить звичайної відповіді. */
+    fun route(body: JSONObject): String? = try {
+        post("/api/dispatch", body).let { if (it.optBoolean("agent")) it.text("helper") else null }
+    } catch (e: ServerError) {
+        // Старіший Kerno на комп'ютері ще не вміє розподіляти повідомлення.
+        if (e.code == 404) null else throw e
+    }
+
     fun get(path: String, call: Call? = null): JSONObject = json(text("GET", path, call = call))
 
     fun post(path: String, body: JSONObject): JSONObject = json(text("POST", path, body))

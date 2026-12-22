@@ -70,6 +70,12 @@ ignore = "0.4"
 if-addrs = "0.16.0"
 gethostname = "1.1.0"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.41"
+csv = "1.4.0"
+encoding_rs = "0.8.44"
+calamine = { version = "0.40", features = ["chrono"] }
+pdf-extract = "0.12"
 
 [profile.release]
 opt-level = 3

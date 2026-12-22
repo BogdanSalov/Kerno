@@ -33,8 +33,6 @@ struct Settings {
     user: String,
     timeout_secs: u64,
     dark: bool,
-    /// Режим агента для нових чатів.
-    agent: bool,
     /// Масштаб інтерфейсу (1.0 — звичайний).
     zoom: f32,
     show_chats: bool,
@@ -52,7 +50,7 @@ enum SideTab {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { server: "http://127.0.0.1:8080".into(), user: "default".into(), timeout_secs: 300, dark: true, agent: false, zoom: 1.0, show_chats: true, side_open: false, side_tab: SideTab::Tasks }
+        Self { server: "http://127.0.0.1:8080".into(), user: "default".into(), timeout_secs: 300, dark: true, zoom: 1.0, show_chats: true, side_open: false, side_tab: SideTab::Tasks }
     }
 }
 
@@ -143,9 +141,6 @@ struct Chat {
     /// Назву задав користувач (тоді вона не береться з першого повідомлення).
     titled: bool,
     log: Vec<Msg>,
-    agent: bool,
-    #[serde(default = "default_agent_profile")]
-    agent_profile: String,
     /// Тека проєкту коду для агента (шлях на машині сервера); порожньо — без неї.
     workspace: String,
     #[serde(default)]
@@ -168,10 +163,6 @@ struct Chat {
     ws_edit: Option<String>,
 }
 
-fn default_agent_profile() -> String {
-    "general".into()
-}
-
 impl Default for Chat {
     fn default() -> Self {
         Self {
@@ -179,8 +170,6 @@ impl Default for Chat {
             title: "Новий чат".into(),
             titled: false,
             log: Vec::new(),
-            agent: false,
-            agent_profile: default_agent_profile(),
             workspace: String::new(),
             max_ctx: None,
             pinned: false,
@@ -362,7 +351,7 @@ impl App {
             }
         }
         if chats.is_empty() {
-            chats.push(Chat { agent: settings.agent, ..Default::default() });
+            chats.push(Chat::default());
         }
         cc.egui_ctx.set_zoom_factor(settings.zoom.clamp(0.6, 2.0));
         let (tx, rx) = channel();
@@ -444,8 +433,7 @@ impl App {
             return;
         }
         let ws = self.cur().workspace.clone();
-        let agent = self.cur().agent;
-        self.chats.insert(0, Chat { agent, workspace: ws, updated: now(), ..Default::default() });
+        self.chats.insert(0, Chat { workspace: ws, updated: now(), ..Default::default() });
         self.current = 0;
     }
 
@@ -456,7 +444,7 @@ impl App {
         api::spawn(&self.tx, ctx, move || Event::SessionEnd { chat: String::new(), res: c.end_session(&key) });
         self.chats.remove(pos);
         if self.chats.is_empty() {
-            self.chats.push(Chat { agent: self.settings.agent, ..Default::default() });
+            self.chats.push(Chat::default());
         }
         if self.current > pos || self.current >= self.chats.len() {
             self.current = self.current.saturating_sub(1);
@@ -503,10 +491,6 @@ impl App {
         api::spawn(&self.tx, ctx, move || Event::Tasks(c.tasks(&u)));
     }
 
-    fn agent_available(&self) -> bool {
-        self.info.as_ref().is_some_and(|i| i["agent"]["available"].as_bool() == Some(true))
-    }
-
     fn web_available(&self) -> bool {
         self.info.as_ref().is_some_and(|info| info["web_available"].as_bool() == Some(true))
     }
@@ -526,36 +510,43 @@ impl App {
         }
     }
 
+    /// Показує повідомлення й питає сервер, чи вистачить звичайної відповіді, чи потрібен агент.
     fn dispatch(&mut self, ctx: &egui::Context, chat_id: &str, text: String) {
-        // Без відповіді /api/info не відомо, чи доступний агент; тоді вирішує сервер.
-        let agent_ready = self.agent_available() || self.info.is_none();
         let web_search = self.search_web && self.web_available();
         let Some(chat) = self.chat_by_id(chat_id) else { return };
-        let agent = chat.agent && agent_ready;
         if !chat.titled && chat.is_empty() {
             chat.title = title_from(&text);
         }
-        let cancel = Arc::new(AtomicBool::new(false));
         chat.log.push(Msg::User(text.clone()));
-        chat.log.push(Msg::Bot(Bot { pending: true, started: Some(now()), cancel: (!agent).then(|| cancel.clone()), ..Default::default() }));
+        chat.log.push(Msg::Bot(Bot { pending: true, started: Some(now()), cancel: Some(Arc::default()), ..Default::default() }));
         let idx = chat.log.len() - 1;
         chat.busy = true;
         chat.updated = now();
-        let (id, ws) = (chat.id.clone(), chat.workspace.clone());
-        let max_ctx = chat.max_ctx;
-        let profile = chat.agent_profile.clone();
+        let (id, ws, max_ctx) = (chat.id.clone(), chat.workspace.clone(), chat.max_ctx);
         self.move_to_top(chat_id);
-        let model = if agent && self.msg_model == "(вбудована)" { "auto" } else { &self.msg_model };
-        let (c, key, m) = (self.client.clone(), self.chat_key(&id), model.to_owned());
-        if agent {
-            let body = serde_json::json!({
-                "user_id":key, "message":text, "workspace":ws, "model":m, "max_ctx":max_ctx, "profile":profile, "web_search":web_search
-            });
-            self.run_agent(ctx, id, idx, "/api/agent", body);
-        } else {
-            api::spawn_reply(&self.tx, ctx, c, id, idx, cancel, serde_json::json!({
-                "user_id":key, "message":text, "model":m, "max_ctx":max_ctx, "web_search":web_search
-            }));
+        let body = serde_json::json!({
+            "user_id":self.chat_key(&id), "message":text, "workspace":ws, "model":self.msg_model, "max_ctx":max_ctx, "web_search":web_search
+        });
+        let c = self.client.clone();
+        api::spawn(&self.tx, ctx, move || {
+            let res = c.route(&body);
+            Event::Routed { chat: id, idx, body, res }
+        });
+    }
+
+    fn routed(&mut self, ctx: &egui::Context, chat: String, idx: usize, mut body: Value, res: Result<Option<Value>, String>) {
+        let Some(Msg::Bot(b)) = self.chat_by_id(&chat).and_then(|c| c.log.get_mut(idx)) else { return };
+        let cancel = b.cancel.clone().unwrap_or_default();
+        let res = if cancel.load(Ordering::Relaxed) { Err("Зупинено".into()) } else { res };
+        match res {
+            Ok(Some(helper)) => {
+                // Завдання агента зупиняє сервер, а не обрив з'єднання.
+                b.cancel = None;
+                body["helper"] = helper;
+                self.run_agent(ctx, chat, idx, "/api/agent", body);
+            }
+            Ok(None) => api::spawn_reply(&self.tx, ctx, self.client.clone(), chat, idx, cancel, body),
+            Err(error) => self.handle(ctx, Event::Chat { chat, idx, res: Err(error) }),
         }
     }
 
@@ -683,6 +674,7 @@ impl App {
 
     fn handle(&mut self, ctx: &egui::Context, ev: Event) {
         match ev {
+            Event::Routed { chat, idx, body, res } => self.routed(ctx, chat, idx, body, res),
             Event::Progress { chat, idx, event } => {
                 let Some(ch) = self.chat_by_id(&chat) else { return };
                 let Some(Msg::Bot(b)) = ch.log.get_mut(idx) else { return };

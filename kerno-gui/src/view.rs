@@ -262,11 +262,7 @@ impl App {
                     self.fill_input(&ctx, text);
                 }
             }
-            let hint = match (self.cur().busy, self.cur().agent) {
-                (true, _) => "Наступне повідомлення піде в чергу…",
-                (_, true) => "Завдання для агента або посилання на GitHub issue…",
-                _ => "Напишіть повідомлення…",
-            };
+            let hint = if self.cur().busy { "Наступне повідомлення піде в чергу…" } else { "Запитання або завдання…" };
             let mut stop = false;
             let mut send = enter;
             ui.horizontal_top(|ui| {
@@ -355,46 +351,14 @@ impl App {
         }
     }
 
-    /// Режим, тека проєкту, модель і пошук для наступного повідомлення.
+    /// Тека проєкту, модель і пошук для наступного повідомлення.
     fn options(&mut self, ui: &mut egui::Ui) {
-        let available = self.agent_available();
-        let tip = if available {
-            "Агент думає по кроках і викликає інструменти: файли, код, тести, задачі, пошук"
-        } else {
-            "Агент працює лише з готовою моделлю Hugging Face: виберіть її в меню «Модель»"
-        };
-        let agent = self.cur().agent;
-        if ui.add_enabled(available || agent, egui::Button::selectable(agent, "🛠 Агент")).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-            self.cur().agent = !agent;
-            self.focus_input = true;
-        }
-        if self.cur().agent {
-            self.profile_menu(ui);
-            self.workspace_menu(ui);
-        }
+        self.workspace_menu(ui);
         self.model_menu(ui);
         if self.web_available() && ui.add(egui::Button::selectable(self.search_web, "Інтернет")).on_hover_text("Шукати джерела в інтернеті").clicked() {
             self.search_web = !self.search_web;
             self.focus_input = true;
         }
-    }
-
-    fn profile_menu(&mut self, ui: &mut egui::Ui) {
-        let profiles: Vec<(String, String)> = self.info.as_ref()
-            .and_then(|info| info["agent"]["profiles"].as_array())
-            .into_iter().flatten()
-            .filter_map(|p| Some((p["id"].as_str()?.to_owned(), p["label"].as_str()?.to_owned())))
-            .collect();
-        if profiles.is_empty() {
-            return;
-        }
-        let chosen = &mut self.cur().agent_profile;
-        let label = profiles.iter().find(|(id, _)| id == chosen).map_or("Загальний", |(_, label)| label);
-        menu(format!("{label} ⏷")).ui(ui, |ui| {
-            for (id, label) in &profiles {
-                ui.selectable_value(chosen, id.clone(), label);
-            }
-        }).0.on_hover_text("Роль агента");
     }
 
     fn workspace_menu(&mut self, ui: &mut egui::Ui) {
@@ -409,7 +373,7 @@ impl App {
         let name = chat.workspace.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("Тека проєкту");
         let label = RichText::new(format!("📁 {name} ⏷"));
         let mut apply = None;
-        let tip = if chat.workspace.is_empty() { "Тека, у якій агент читає та змінює код".to_string() } else { chat.workspace.clone() };
+        let tip = if chat.workspace.is_empty() { "Тека, з якою працює Kerno: код і документи".to_string() } else { chat.workspace.clone() };
         let (button, popup) = menu(if failed { label.color(p.err) } else { label })
             .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside))
             .ui(ui, |ui| {
@@ -477,11 +441,7 @@ impl App {
         let list = m["models"].as_array().cloned().unwrap_or_default();
         let active = m["active"].as_str().unwrap_or("");
         let loaded: Vec<&str> = m["roles"]["loaded"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let agent = self.cur().agent;
         let mut choice = self.msg_model.clone();
-        if agent && choice == "(вбудована)" {
-            choice = "auto".into();
-        }
         let short = match choice.as_str() {
             "auto" => "Авто",
             "chat" => "Розмова",
@@ -500,9 +460,7 @@ impl App {
             if let Some(code) = code {
                 ui.selectable_value(&mut choice, "code".into(), format!("Код: {code}"));
             }
-            if !agent {
-                ui.selectable_value(&mut choice, "(вбудована)".into(), "Гібрид Kerno");
-            }
+            ui.selectable_value(&mut choice, "(вбудована)".into(), "Гібрид Kerno");
             for name in list.iter().filter(|x| x["kind"] == "hf").filter_map(|x| x["name"].as_str()) {
                 let label = if loaded.contains(&name) { format!("{name} · у пам'яті") } else { name.to_string() };
                 ui.selectable_value(&mut choice, name.into(), label);
@@ -795,7 +753,6 @@ impl App {
             ui.label("Чекати сервер, с").on_hover_text("Скільки чекати, якщо сервер зовсім мовчить. Довгі завдання це не обриває.");
             ui.add(egui::DragValue::new(&mut self.draft.timeout_secs).range(5..=3600));
         });
-        ui.checkbox(&mut self.draft.agent, "Перший чат відкривати в режимі агента");
         egui::CollapsingHeader::new("Гарячі клавіші").show(ui, |ui| {
             egui::Grid::new("keys").num_columns(2).show(ui, |ui| {
                 for (keys, what) in SHORTCUTS {
@@ -940,16 +897,16 @@ fn chat_menu(ui: &mut egui::Ui, chat: &Chat) -> Option<ChatAction> {
 /// Початковий екран чату з прикладами запитів.
 fn welcome(ui: &mut egui::Ui, chat: &Chat) -> Option<String> {
     let mut chosen = None;
-    let examples: &[&str] = match (chat.agent, chat.workspace.is_empty()) {
-        (true, false) => &["Поясни структуру проєкту", "Запусти тести й виправ помилки", "/tree"],
-        (true, true) => &["Нагадай завтра о 9:00 про ", "Скільки буде 17% від 2350?"],
-        _ => &["Що ти пам'ятаєш про мене?", "Допоможи спланувати день"],
+    let examples: &[&str] = if chat.workspace.is_empty() {
+        &["Що ти пам'ятаєш про мене?", "Нагадай завтра о 9:00 про ", "Скільки буде 17% від 2350?"]
+    } else {
+        &["Поясни структуру проєкту", "Запусти тести й виправ помилки", "/tree"]
     };
     ui.add_space((ui.ctx().content_rect().height() * 0.18).min(140.0));
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(if chat.agent { "Що зробити?" } else { "Про що поговоримо?" }).heading().strong());
-        if chat.agent && chat.workspace.is_empty() {
-            ui.label(RichText::new("Щоб агент працював з кодом, виберіть теку проєкту під полем вводу").weak());
+        ui.label(RichText::new("Чим допомогти?").heading().strong());
+        if chat.workspace.is_empty() {
+            ui.label(RichText::new("Щоб працювати з кодом або документами, виберіть теку під полем вводу").weak());
         }
         ui.add_space(8.0);
         for text in examples {

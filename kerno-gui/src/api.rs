@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 
 /// Відповіді фонових запитів.
 pub enum Event {
+    /// Сервер вирішив, хто виконає повідомлення; `body` — готовий запит.
+    Routed { chat: String, idx: usize, body: Value, res: Result<Option<Value>, String> },
     Progress { chat: String, idx: usize, event: Value },
     Chat { chat: String, idx: usize, res: Result<Value, String> },
     /// Відповідь агента (нове завдання або продовження після підтвердження).
@@ -245,6 +247,16 @@ impl Client {
                 Err(StreamError::Lost(error)) => lost = Some(error),
                 other => return other.map_err(StreamError::text),
             }
+        }
+    }
+
+    /// Кому сервер віддає повідомлення: Some(помічник) — агентові, None — звичайній відповіді.
+    pub fn route(&self, body: &Value) -> Result<Option<Value>, String> {
+        match self.post("/api/dispatch", body) {
+            Ok(route) => Ok((route["agent"] == true).then(|| route["helper"].clone())),
+            // Старіший сервер ще не вміє розподіляти повідомлення.
+            Err(error) if error.starts_with("404") => Ok(None),
+            Err(error) => Err(error),
         }
     }
 

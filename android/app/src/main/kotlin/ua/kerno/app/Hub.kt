@@ -147,10 +147,8 @@ class Hub(context: Context) {
         val previous = serverChats().firstOrNull()
         val chat = Chat("m" + java.lang.Long.toHexString(System.currentTimeMillis()), checkNotNull(server).name)
         if (previous != null) {
-            chat.agent = previous.agent
             chat.web = previous.web
             chat.model = previous.model
-            chat.profile = previous.profile
             chat.workspace = previous.workspace
         }
         chats += chat
@@ -188,20 +186,39 @@ class Hub(context: Context) {
 
     // ---------- Запити ----------
 
+    /** Чи вистачить звичайної відповіді, чи потрібен агент, вирішує сервер. */
     fun send(chat: Chat, text: String) {
         if (chat.busy) return
-        val agent = chat.agent && agentAvailable
         chat.messages += Message(true, text)
-        val reply = Message(false).also { it.agent = agent }
+        val reply = Message(false)
         chat.messages += reply
         chat.titleFrom(text)
         chat.draft = ""
         chat.updated = System.currentTimeMillis()
-        val body = JSONObject().put("user_id", userId(chat)).put("message", text)
-            .put("model", if (agent && chat.model == BUILTIN) "auto" else chat.model)
-            .put("web_search", chat.web && webAvailable)
-        if (agent) body.put("profile", chat.profile).put("workspace", chat.workspace)
-        run(chat, reply, if (agent) "/api/agent" else "/api/chat", body)
+        val body = JSONObject().put("user_id", userId(chat)).put("message", text).put("model", chat.model)
+            .put("web_search", chat.web && webAvailable).put("workspace", chat.workspace)
+        val client = current()
+        val call = Call()
+        reply.live = true
+        reply.stage = "Kerno думає…"
+        calls[reply] = call
+        changed(chat)
+        background({ client.route(body) }) { result ->
+            // Поки сервер вирішував, повідомлення зупинили або чат видалили.
+            if (calls[reply] !== call) return@background
+            calls -= reply
+            reply.live = false
+            result.onSuccess { helper ->
+                reply.agent = helper != null
+                if (helper != null) body.put("helper", helper)
+                run(chat, reply, if (helper != null) "/api/agent" else "/api/chat", body)
+            }.onFailure { error ->
+                reply.stage = ""
+                reply.error = error.message ?: error.toString()
+                noticeCode(error)
+                changed(chat)
+            }
+        }
     }
 
     fun confirm(chat: Chat, message: Message, approve: Boolean) {
@@ -310,6 +327,15 @@ class Hub(context: Context) {
     /** Агента зупиняє сервер (виконані кроки збережуться), звичайну відповідь — закрите з'єднання. */
     fun stop(chat: Chat, message: Message, failed: (String) -> Unit) {
         val call = calls[message] ?: return
+        if (!message.agent && message.requestId == null) {
+            // Запит ще не почався: сервер лише вирішує, хто його виконає.
+            calls -= message
+            message.live = false
+            message.stage = ""
+            message.error = "Зупинено"
+            changed(chat)
+            return
+        }
         if (!message.agent) {
             network.execute(call::cancel)
             return
@@ -353,14 +379,9 @@ class Hub(context: Context) {
 
     // ---------- Можливості сервера ----------
 
-    val agentAvailable get() = info?.optJSONObject("agent")?.optBoolean("available") == true
     val webAvailable get() = info?.optBoolean("web_available") == true
 
-    /** id → назва для списків вибору. */
-    fun profiles(): List<Pair<String, String>> =
-        info?.optJSONObject("agent")?.optJSONArray("profiles")?.objects()?.map { it.optString("id") to it.optString("label") }
-            ?.ifEmpty { null } ?: listOf("general" to "Загальний")
-
+    /** id → назва для списку вибору. */
     fun modelNames(): List<Pair<String, String>> {
         val roles = models?.optJSONObject("roles")
         val names = models?.optJSONArray("models")?.objects().orEmpty()
