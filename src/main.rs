@@ -32,6 +32,8 @@
 //!   GET    /api/projects           проєкти на сервері: [{"name", "workspace"}]
 //!   POST   /api/projects           {"name": "Мій сайт" | "https://github.com/owner/repo"} — створити проєкт або відкрити репозиторій; теку вибирає сервер
 //!   POST   /api/projects/update    {"workspace"} — оновити проєкт, завантажений з GitHub
+//!   GET    /admin                  сторінка керування сервером
+//!   *      /api/admin/*            стан, журнал, перезапуск, оновлення, налаштування, копії (лише адміністратор; див. admin/)
 //!   GET    /api/workspace?user_id= проєкт коду чату (user_id = "user~chat" — окремий чат)
 //!   POST   /api/workspace          {"user_id", "path": "назва проєкту" | "/abs/dir" | null} — задати проєкт для чату
 
@@ -43,6 +45,7 @@ use axum::extract::{Query, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 
 mod access;
+mod admin;
 mod awake;
 mod devices;
 mod files;
@@ -108,6 +111,9 @@ struct Args {
     /// Файл зі списком пристроїв, які ввійшли за кодом
     #[arg(long, default_value = "./data/devices.json")]
     devices_file: PathBuf,
+    /// Тека керування сервером: випробування змін, прийнята резервна копія
+    #[arg(long, default_value = "./data/admin")]
+    admin_dir: PathBuf,
     /// Власний код доступу, щонайменше 8 латинських літер або цифр (інакше створюється й зберігається сам)
     #[arg(long, env = "KERNO_ACCESS_CODE", hide_env_values = true)]
     access_code: Option<String>,
@@ -1190,14 +1196,40 @@ async fn select_model(State(st): State<AppState>, Json(r): Json<SelectReq>) -> R
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,tower_http=info".into()),
-        )
-        .init();
+    use tracing_subscriber::prelude::*;
     let args = Args::parse();
+    let logs = admin::Logs::default();
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tower_http=info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_target(false).with_writer(logs.clone())
+            .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new("%d.%m %H:%M:%S".into())))
+        .init();
+    let boot = Arc::new(admin::Boot::new(&args.settings, &args.admin_dir, logs)?);
+    if !boot.start()? {
+        return Err(boot.exec());
+    }
+    match serve(args, boot.clone()).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(boot.exec()),
+        Err(error) => {
+            tracing::error!("{error:#}");
+            if boot.failed(&error) {
+                return Err(boot.exec());
+            }
+            Err(error)
+        }
+    }
+}
 
+/// Працює до зупинки. true — сервер треба запустити заново.
+async fn serve(args: Args, boot: Arc<admin::Boot>) -> anyhow::Result<bool> {
+    let places = boot.restore(vec![
+        ("memory", args.memory_dir.clone()),
+        ("sessions", args.sessions_dir.clone()),
+        ("adapters", args.adapters_dir.clone()),
+        ("agent", args.agent_dir.clone()),
+    ]);
     let ts = kerno::cpu::init_threads(args.threads, !args.no_pin)?;
     tracing::info!(
         "потоків: {} ({} фізичних ядер, {} логічних CPU){}",
@@ -1485,6 +1517,7 @@ async fn main() -> anyhow::Result<()> {
             "/",
             get(|| async { Html(include_str!("../static/index.html")) }),
         )
+        .route("/admin", get(|| async { Html(include_str!("../static/admin.html")) }))
         .route("/icon.svg", get(|| async { ([(CONTENT_TYPE, "image/svg+xml")], include_str!("../assets/icon/kerno.svg")) }))
         .route("/icon-180.png", get(|| async { ([(CONTENT_TYPE, "image/png")], include_bytes!("../assets/icon/kerno-touch-180.png")) }))
         .route("/health", get(|| async { "ok" }))
@@ -1496,6 +1529,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/devices", get(access::devices))
         .route("/api/devices/{id}", axum::routing::delete(access::remove_device).patch(access::change_device))
         .with_state(access.clone());
+    let models = Arc::new(ModelsState {
+        dir: settings.models_dir.clone(),
+        base: base_cfg,
+        hf_template,
+        adapters_root: args.adapters_dir.clone(),
+        lora_template,
+        active: Mutex::new(active_name),
+        loading: std::sync::atomic::AtomicBool::new(false),
+    });
+    let admin = admin::Admin::new(boot, places, models.clone(), jobs.clone());
     let app = Router::new()
         .route("/api/info", get(info))
         .route("/api/dispatch", post(dispatch))
@@ -1539,15 +1582,7 @@ async fn main() -> anyhow::Result<()> {
             model_info: Arc::new(std::sync::RwLock::new(engine.info())),
             engine: Arc::new(tokio::sync::Mutex::new(engine)),
             lora: Arc::new(Mutex::new(lora)),
-            models: Arc::new(ModelsState {
-                dir: settings.models_dir.clone(),
-                base: base_cfg,
-                hf_template,
-                adapters_root: args.adapters_dir.clone(),
-                lora_template,
-                active: Mutex::new(active_name),
-                loading: std::sync::atomic::AtomicBool::new(false),
-            }),
+            models,
             workspaces: Arc::new(WorkspacePolicy {
                 repos: kerno::repos::Repos::new(projects.clone()),
                 projects,
@@ -1557,6 +1592,7 @@ async fn main() -> anyhow::Result<()> {
             }),
         })
         .merge(pairing)
+        .merge(admin::router(admin.clone()))
         .route_layer(axum::middleware::from_fn_with_state(access.clone(), access::guard))
         .merge(open)
         .layer(CorsLayer::permissive())
@@ -1585,20 +1621,29 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+    admin.run();
+    let stop = admin.clone();
+    let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                _ = stop.restart_requested() => {}
+            }
             jobs.stop_all();
             if let Some(https) = https {
                 https.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
             }
-        })
-        .await?;
+        });
+    tokio::select! {
+        result = std::future::IntoFuture::into_future(server) => result?,
+        _ = admin.restart_overdue() => tracing::warn!("не всі з'єднання закрилися вчасно"),
+    }
+    let restart = admin.stopped().await;
     if let Some(h) = searxng.as_mut() {
         tracing::info!("зупиняю SearXNG…");
         h.stop();
     }
-    Ok(())
+    Ok(restart)
 }
 
 /// Ctrl+C або SIGTERM (systemd, kill): сервер завершується акуратно й зупиняє SearXNG.

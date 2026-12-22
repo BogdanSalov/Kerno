@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Керування сервером Kerno</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<style>
+  :root { color-scheme:light dark; --bg:#f6f7f9; --card:#fff; --text:#1d2330; --muted:#6b7280; --accent:#2f6fde; --border:#e3e6eb; --series:#257de0; --bad:#c62f30; --warn:#fbb315; --good:#0aac23; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171c; --card:#1d2128; --text:#e6e8ec; --muted:#9aa1ad; --accent:#6c9cff; --border:#2c313a; --series:#338ced; --bad:#ff7b7b; }
+  }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1040px; margin:0 auto; padding:16px; display:grid; gap:16px; }
+  header { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  header img { width:32px; height:32px; }
+  h1 { font-size:20px; line-height:1.3; margin:0; overflow-wrap:anywhere; }
+  h2 { font-size:16px; margin:0 0 10px; }
+  .who { flex:1; min-width:200px; }
+  .muted { color:var(--muted); font-size:13.5px; }
+  section { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; min-width:0; }
+  button, textarea, input, .file { font:inherit; color:inherit; }
+  button, .file { min-height:38px; padding:6px 14px; border:1px solid var(--border); border-radius:8px; background:var(--card); cursor:pointer; }
+  button:disabled { opacity:.55; cursor:default; }
+  button[aria-pressed=true] { border-color:var(--accent); box-shadow:inset 0 0 0 1px var(--accent); font-weight:600; }
+  button.primary { background:#2f6fde; border-color:#2f6fde; color:#fff; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  a { color:var(--accent); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .state::before { content:"●"; margin-right:6px; color:var(--good); }
+  .state.off::before { color:var(--bad); }
+  .warnings { border-color:var(--warn); }
+  .warnings ul { margin:0 0 10px; padding-left:20px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:16px; }
+  .tile b { display:block; font-size:24px; line-height:1.3; font-weight:600; }
+  .charts { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:20px; }
+  .chart { position:relative; min-width:0; }
+  .chart h3 { font-size:13.5px; font-weight:600; margin:0 0 4px; }
+  .chart svg { display:block; width:100%; height:120px; touch-action:pan-y; }
+  .chart line { stroke:var(--border); stroke-width:1; }
+  .chart line.cross { stroke:var(--muted); }
+  .chart path { fill:none; stroke:var(--series); stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+  .chart circle { fill:var(--series); stroke:var(--card); stroke-width:2; }
+  .chart text { fill:var(--muted); font-size:11px; }
+  .tip { position:absolute; top:22px; padding:3px 8px; border-radius:6px; background:var(--text); color:var(--card); font-size:12.5px; pointer-events:none; white-space:nowrap; }
+  ul.jobs { list-style:none; margin:0; padding:0; }
+  ul.jobs li { display:flex; gap:10px; align-items:center; padding:8px 0; border-top:1px solid var(--border); }
+  ul.jobs li:first-child { border-top:0; }
+  ul.jobs div { flex:1; min-width:0; overflow-wrap:anywhere; }
+  pre { margin:0; padding:10px; background:var(--bg); border-radius:8px; font:12.5px/1.5 ui-monospace, monospace; white-space:pre-wrap; overflow-wrap:anywhere; max-height:340px; overflow:auto; }
+  textarea { width:100%; height:320px; padding:10px; border:1px solid var(--border); border-radius:8px; background:var(--bg); font:13px/1.5 ui-monospace, monospace; resize:vertical; }
+  .actions { display:grid; gap:14px; }
+  .actions p { margin:4px 0 0; }
+  .error { color:var(--bad); }
+  .note { margin:10px 0 0; }
+  .note:empty { display:none; }
+  details > summary { cursor:pointer; font-size:16px; font-weight:600; }
+  details[open] > summary { margin-bottom:10px; }
+  dialog { width:min(400px, calc(100vw - 32px)); padding:20px; border:1px solid var(--border); border-radius:12px; background:var(--card); color:var(--text); }
+  dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog p { margin:0 0 14px; }
+  #code { flex:1; min-width:0; min-height:38px; padding:6px 10px; border:1px solid var(--border); border-radius:8px; background:var(--bg); text-transform:uppercase; }
+  @media (max-width:600px) { textarea, input { font-size:16px; } main { padding:12px; gap:12px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="/icon.svg" alt="">
+    <div class="who"><h1 id="name">Сервер Kerno</h1><div id="state" class="state muted" role="status">Підключаюся…</div></div>
+    <a href="/">До чату</a>
+  </header>
+
+  <section id="denied" hidden><h2>Потрібні права адміністратора</h2><p id="deniedText"></p><button id="retry">Перевірити ще раз</button></section>
+
+  <div id="panel" hidden style="display:contents">
+    <section id="warnings" class="warnings" hidden><h2>⚠ Зверніть увагу</h2><ul></ul><button>Прочитано</button></section>
+    <section><div class="tiles" id="tiles"></div></section>
+
+    <section>
+      <div class="row" style="margin-bottom:12px"><h2 style="margin:0 auto 0 0">Навантаження</h2>
+        <button data-hours="1" aria-pressed="true">Година</button><button data-hours="24" aria-pressed="false">Доба</button></div>
+      <div class="charts" id="charts"></div>
+    </section>
+
+    <section><h2>Зараз виконується</h2><ul class="jobs" id="jobs"></ul></section>
+
+    <section><h2>Дії</h2>
+      <div class="actions">
+        <div><button id="update">Оновити Kerno</button><p class="muted">Завантажує й збирає нову версію. Kerno тим часом працює, а якщо нова версія не запуститься, повернеться попередня.</p>
+          <p id="updateText" class="note" role="status"></p>
+          <details id="updateDetails" hidden><summary class="muted" style="font-size:13.5px">Журнал оновлення</summary><pre id="updateLog"></pre></details></div>
+        <div><button id="restart">Перезапустити Kerno</button><p class="muted">Завантажує модель і налаштування наново. Незавершені завдання агента можна буде продовжити.</p></div>
+        <div><button id="reboot">Перезавантажити комп'ютер</button><p class="muted">Потрібен автозапуск, щоб Kerno повернувся сам.</p></div>
+      </div>
+      <p id="actionError" class="error note" role="alert"></p>
+    </section>
+
+    <section><details id="logBox"><summary>Журнал</summary>
+      <div class="row" style="margin-bottom:10px"><button data-log="log" aria-pressed="true">Цей запуск</button><button data-log="journal" aria-pressed="false">І попередні запуски</button><button id="copyLog">Скопіювати</button></div>
+      <pre id="log" tabindex="0"></pre></details></section>
+
+    <section><details id="settingsBox"><summary>Налаштування</summary>
+      <p class="muted" style="margin-top:0">Файл <span id="settingsPath"></span>. Після збереження Kerno перезапуститься. Якщо він не запуститься або ви не зможете під'єднатися впродовж 5 хвилин, повернуться попередні налаштування.</p>
+      <textarea id="settings" spellcheck="false" aria-label="Вміст kerno.toml"></textarea>
+      <div class="row" style="margin-top:10px"><button class="primary" id="saveSettings">Зберегти й перезапустити</button></div>
+      <p id="settingsError" class="error note" role="alert"></p></details></section>
+
+    <section><details><summary>Резервна копія</summary>
+      <p style="margin-top:0">У копії пам'ять Kerno, журнал розмов на сервері, задачі, додані документи, адаптери та <code>kerno.toml</code>. Моделі, проєкти й доступ пристроїв до неї не входять, а список чатів зберігає кожен пристрій.</p>
+      <div class="row"><button id="backup">Завантажити копію</button><label class="file" for="restore" id="restoreLabel">Відновити з копії…</label><input type="file" id="restore" accept=".zip" hidden></div>
+      <p id="backupText" class="note" role="status"></p></details></section>
+  </div>
+</main>
+
+<dialog id="codeDialog"><h2>Код доступу</h2><p>Його показує вебчат на комп'ютері із сервером за кнопкою «Телефон».</p>
+  <form class="row"><input id="code" aria-label="Код доступу" placeholder="XXXX-XXXX" autocomplete="off"><button class="primary">Увійти</button></form><p class="error note" role="alert"></p></dialog>
+<dialog id="ask"><p></p><div class="row"><button class="primary" value="yes"></button><button value="no">Скасувати</button></div></dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- Вхід: той самий ключ пристрою, що й у вебчаті ----------
+const key = () => localStorage.getItem("kerno-code") || "";
+function deviceName() {
+  const ua = navigator.userAgent, find = list => list.find(([k]) => ua.includes(k))?.[1];
+  const browser = find([["Edg", "Edge"], ["OPR", "Opera"], ["Firefox", "Firefox"], ["Chrome", "Chrome"], ["Safari", "Safari"]]) || "Браузер";
+  const system = find([["Android", "Android"], ["iPhone", "iPhone"], ["iPad", "iPad"], ["Windows", "Windows"], ["Mac", "macOS"], ["Linux", "Linux"]]);
+  return system ? `${browser} · ${system}` : browser;
+}
+const send = (path, opts = {}, token = key()) => fetch(path, { ...opts, headers: { ...(typeof opts.body === "string" && { "Content-Type": "application/json" }), ...opts.headers, ...(token && { Authorization: "Bearer " + token }) } });
+let asking = null;
+function askCode() {
+  return asking ??= new Promise(done => {
+    const box = $("codeDialog"), error = box.querySelector(".error");
+    error.textContent = key() ? "Цей пристрій відключено, або код змінився." : "";
+    box.oncancel = e => e.preventDefault();
+    box.querySelector("form").onsubmit = async e => {
+      e.preventDefault();
+      try {
+        const code = $("code").value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+        const r = await send("/api/devices", { method: "POST", body: JSON.stringify({ name: deviceName() }) }, code);
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error);
+        localStorage.setItem("kerno-code", j.token);
+      } catch (err) {
+        error.textContent = err instanceof TypeError ? "Немає з’єднання з сервером." : err.message;
+        return;
+      }
+      box.close();
+      asking = null;
+      done();
+    };
+    box.showModal();
+  });
+}
+class Refused extends Error { constructor(message, status, active) { super(message); this.status = status; this.active = active; } }
+async function call(path, opts) {
+  for (;;) {
+    const r = await send("/api/admin/" + path, opts).catch(() => { throw new Refused("Немає з’єднання з сервером.", 0); });
+    if (r.status === 401) { await askCode(); continue; }
+    if (r.ok) return r;
+    const j = await r.json().catch(() => ({}));
+    throw new Refused(j.error || r.statusText, r.status, j.active);
+  }
+}
+const api = async (path, opts) => (await call(path, opts)).json();
+const post = (path, body = {}, method = "POST") => api(path, { method, body: JSON.stringify(body) });
+
+function ask(text, yes) {
+  const box = $("ask");
+  box.querySelector("p").textContent = text;
+  box.querySelector("button").textContent = yes;
+  box.returnValue = "no";
+  for (const b of box.querySelectorAll("button")) b.onclick = () => box.close(b.value);
+  box.showModal();
+  return new Promise(done => box.addEventListener("close", () => done(box.returnValue === "yes"), { once: true }));
+}
+// Якщо Kerno зайнятий, сервер відмовляє, і рішення перервати роботу ухвалює людина.
+async function orForce(run) {
+  try { return await run(false); }
+  catch (e) {
+    if (e.status !== 409) throw e;
+    if (!await ask(e.message + " Якщо продовжити, цю роботу буде перервано.", "Перервати")) return null;
+    return run(true);
+  }
+}
+
+// ---------- Стан ----------
+const uk = (n, digits = 0) => n.toLocaleString("uk", { maximumFractionDigits: digits });
+const gb = b => uk(b / 2 ** 30, b < 100 * 2 ** 30 ? 1 : 0) + " ГБ";
+function duration(s) {
+  if (s < 60) return s + " с";
+  const m = Math.floor(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  return d ? `${d} дн ${h % 24} год` : h ? `${h} год ${m % 60} хв` : `${m} хв`;
+}
+function tile(title, value, note) {
+  const t = el("div", null, "tile");
+  t.append(el("span", title, "muted"), el("b", value));
+  if (note) t.append(el("span", note, "muted"));
+  return t;
+}
+let online = false;
+function connected(yes, text) {
+  online = yes;
+  $("state").classList.toggle("off", !yes);
+  $("state").textContent = text;
+}
+function showStatus(s) {
+  const y = s.system;
+  $("name").textContent = s.name;
+  document.title = s.name + " · Kerno";
+  connected(true, s.restarting ? "Перезапускається…" : `Працює ${duration(s.uptime)} · версія ${s.version}${s.commit ? ` (${s.commit})` : ""}`);
+  const used = y.mem_total - y.mem_available;
+  const tiles = [
+    tile("Модель", s.loading ? "Завантажується…" : s.model, s.replies.speed ? `швидкість: ${uk(s.replies.speed, 1)} ток/\u2060с` : "відповідей ще не було"),
+    tile("Процесор", y.cpu == null ? "…" : uk(y.cpu) + "%", y.temp == null ? "" : uk(y.temp) + " °C"),
+    tile("Пам'ять", gb(used), `з ${gb(y.mem_total)}, Kerno: ${gb(y.process_mem)}`),
+    tile("Вільно на диску", gb(y.disk_free), "з " + gb(y.disk_total)),
+    tile("Відповідей", uk(s.replies.done), s.replies.failed ? `помилок: ${s.replies.failed}` : "без помилок"),
+    tile("Комп'ютер увімкнено", duration(y.uptime), s.service ? "автозапуск працює" : "автозапуск вимкнено"),
+  ];
+  if (y.battery) tiles.push(tile("Батарея", y.battery.percent + "%", y.battery.on_battery ? "живлення немає" : "від мережі"));
+  $("tiles").replaceChildren(...tiles);
+  $("tiles").children[0].querySelector("b").style.cssText = "font-size:17px;overflow-wrap:anywhere";
+
+  $("warnings").hidden = !s.warnings.length;
+  // Стан на зразок «працює від батареї» зникне сам, а повідомлення про подію прибирає людина.
+  $("warnings").querySelector("button").hidden = !s.notices;
+  $("warnings").querySelector("ul").replaceChildren(...s.warnings.map(w => el("li", w)));
+
+  $("jobs").replaceChildren(...s.jobs.map(j => {
+    const li = el("li"), text = el("div", j.task || "Завдання без тексту"), stop = el("button", "Зупинити");
+    text.append(el("div", `${j.chat ? "Відповідь" : "Агент"} · ${j.user_id.split("~")[0]} · ${duration(j.seconds)}`, "muted"));
+    stop.onclick = async () => { stop.disabled = true; await send("/api/agent/stop", { method: "POST", body: JSON.stringify({ user_id: j.user_id }) }).catch(() => {}); refresh(); };
+    li.append(text, stop);
+    return li;
+  }));
+  if (!s.jobs.length) $("jobs").append(el("li", "Нічого. Kerno чекає на запит.", "muted"));
+
+  if (s.update.text) { $("updateText").textContent = s.update.text; $("updateText").classList.toggle("error", s.update.failed); }
+  $("update").disabled = s.update.running;
+  if (s.update.running) followUpdate();
+}
+$("warnings").querySelector("button").onclick = async () => { await api("notices", { method: "DELETE" }).catch(() => {}); refresh(); };
+
+let allowed = false;
+async function refresh() {
+  try {
+    const s = await api("status");
+    if (!allowed) { allowed = true; $("denied").hidden = true; $("panel").hidden = false; loadHistory(); }
+    showStatus(s);
+  } catch (e) {
+    if (e.status === 403) {
+      allowed = false;
+      $("deniedText").textContent = e.message;
+      $("denied").hidden = false; $("panel").hidden = true;
+      connected(true, "Сервер працює");
+    } else connected(false, e.status ? e.message : "Немає зв’язку. Пробую знову…");
+  }
+}
+$("retry").onclick = refresh;
+
+// ---------- Графіки ----------
+let points = [], hours = 1;
+const SERIES = [["cpu", "Процесор, %"], ["mem", "Пам'ять, %"], ["temp", "Температура процесора, °C"]];
+const clock = t => new Date(t * 1000).toLocaleTimeString("uk", { hour: "2-digit", minute: "2-digit" });
+function svg(tag, attrs, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function drawCharts() {
+  const end = points.at(-1)?.time ?? 0, start = end - hours * 3600;
+  const shown = SERIES.filter(([k]) => points.some(p => p[k] != null)).map(([k, title]) => {
+    const box = el("div", null, "chart");
+    box.append(el("h3", title));
+    return [k, title, box];
+  });
+  $("charts").replaceChildren(...shown.map(([, , box]) => box));
+  for (const [k, title, box] of shown) {
+    const max = 100, list = points.filter(p => p.time >= start && p[k] != null);
+    const w = box.clientWidth, h = 120, left = 28, bottom = 18, right = 8;
+    const x = t => left + (t - start) / (hours * 3600) * (w - left - right), y = v => 6 + (1 - Math.min(v, max) / max) * (h - bottom - 6);
+    const s = svg("svg", { viewBox: `0 0 ${w} ${h}`, role: "img", "aria-label": `${title}: зараз ${list.length ? uk(list.at(-1)[k]) : "немає даних"}, найбільше ${list.length ? uk(Math.max(...list.map(p => p[k]))) : "немає даних"}` });
+    for (const v of [0, 50, 100]) s.append(svg("line", { x1: left, x2: w - right, y1: y(v), y2: y(v) }), svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, v));
+    s.append(svg("text", { x: left, y: h - 3 }, clock(start)), svg("text", { x: w - right, y: h - 3, "text-anchor": "end" }, clock(end)));
+    // Після перезапуску чи сну в даних є прогалина: лінія через неї показувала б вигадане.
+    let d = "", last = 0;
+    for (const p of list) { d += `${p.time - last > 180 ? "M" : "L"}${x(p.time).toFixed(1)} ${y(p[k]).toFixed(1)}`; last = p.time; }
+    s.append(svg("path", { d }));
+    if (list.length) s.append(svg("circle", { cx: x(list.at(-1).time), cy: y(list.at(-1)[k]), r: 4 }));
+    const cross = svg("line", { class: "cross", y1: 6, y2: h - bottom, visibility: "hidden" }), tip = el("div", null, "tip");
+    tip.hidden = true;
+    s.append(cross);
+    s.onpointermove = e => {
+      if (!list.length) return;
+      const r = s.getBoundingClientRect(), t = start + ((e.clientX - r.left) / r.width * w - left) / (w - left - right) * hours * 3600;
+      const p = list.reduce((a, b) => Math.abs(b.time - t) < Math.abs(a.time - t) ? b : a);
+      cross.setAttribute("x1", x(p.time)); cross.setAttribute("x2", x(p.time)); cross.setAttribute("visibility", "visible");
+      tip.textContent = `${clock(p.time)} · ${uk(p[k], 1)}${title.slice(title.lastIndexOf(" "))}`;
+      tip.hidden = false;
+      tip.style.left = Math.max(0, Math.min(r.width - tip.offsetWidth, x(p.time) / w * r.width - tip.offsetWidth / 2)) + "px";
+    };
+    s.onpointerleave = () => { cross.setAttribute("visibility", "hidden"); tip.hidden = true; };
+    box.append(s, tip);
+  }
+  if (!$("charts").children.length) $("charts").append(el("p", "Дані з'являться за кілька секунд.", "muted"));
+}
+async function loadHistory() {
+  try { points = (await api("history")).points; drawCharts(); } catch {}
+}
+addEventListener("resize", drawCharts);
+function pressed(buttons, active) { for (const b of buttons) b.setAttribute("aria-pressed", b === active); }
+const periods = document.querySelectorAll("[data-hours]");
+for (const b of periods) b.onclick = () => { hours = +b.dataset.hours; pressed(periods, b); drawCharts(); };
+
+// ---------- Дії ----------
+async function act(button, error, run) {
+  button.disabled = true;
+  error.textContent = "";
+  try { return await run(); }
+  catch (e) { error.textContent = e.message; }
+  finally { button.disabled = false; }
+}
+/// Чекає, доки сервер зникне й повернеться, і відразу ж підтверджує, що до нього можна під'єднатися.
+async function afterRestart() {
+  await sleep(2000);
+  for (;;) {
+    await refresh();
+    if (online && $("state").textContent !== "Перезапускається…") break;
+    connected(false, "Перезапускається. Модель завантажується до кількох хвилин…");
+    await sleep(2000);
+  }
+  logNext = 0; $("log").textContent = "";
+  loadHistory();
+}
+$("restart").onclick = () => act($("restart"), $("actionError"), async () => {
+  if (await orForce(force => post("restart", { force }))) await afterRestart();
+});
+$("reboot").onclick = () => act($("reboot"), $("actionError"), async () => {
+  if (!await ask("Перезавантажити весь комп'ютер? Сервер повернеться за кілька хвилин. Якщо диск зашифровано, комп'ютер чекатиме пароля на місці.", "Перезавантажити")) return;
+  if (await orForce(force => post("reboot", { force }))) await afterRestart();
+});
+async function updated() {
+  await afterRestart();
+  // Якщо нова версія не запустилася, про це сказано вгорі сторінки.
+  const undone = [...document.querySelectorAll("#warnings li")].some(li => li.textContent.startsWith("Скасовано оновлення"));
+  $("updateText").textContent = undone ? "Повернуто попередню версію. Причина вгорі сторінки." : "Kerno оновлено.";
+}
+let following = false;
+async function followUpdate() {
+  if (following) return;
+  following = true;
+  let since = 0;
+  const pre = $("updateLog");
+  pre.textContent = "";
+  $("updateDetails").hidden = false;
+  for (;;) {
+    try {
+      const u = await api("update?since=" + since);
+      since = u.log.next;
+      append(pre, u.log.lines);
+      $("updateText").textContent = u.text;
+      $("updateText").classList.toggle("error", u.failed);
+      if (!u.running) {
+        if (u.text.startsWith("Перезапускаюся")) await updated();
+        break;
+      }
+    } catch (e) {
+      // Сервер міг перезапуститися між двома запитами.
+      if (!e.status) { await updated(); break; }
+    }
+    await sleep(1500);
+  }
+  following = false;
+  $("update").disabled = false;
+}
+$("update").onclick = async () => {
+  await act($("update"), $("actionError"), async () => { await post("update"); followUpdate(); });
+  $("update").disabled = following;
+};
+
+// ---------- Журнал ----------
+let logNext = 0, logSource = "log";
+function append(pre, lines) {
+  if (!lines.length) return;
+  const bottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+  pre.append(lines.join("\n") + "\n");
+  if (bottom) pre.scrollTop = pre.scrollHeight;
+}
+async function loadLog() {
+  if (!$("logBox").open || !allowed) return;
+  try {
+    if (logSource === "journal") return;
+    const page = await api("log?since=" + logNext);
+    logNext = page.next;
+    append($("log"), page.lines);
+  } catch {}
+}
+const sources = document.querySelectorAll("[data-log]");
+for (const b of sources) b.onclick = async () => {
+  logSource = b.dataset.log; logNext = 0;
+  pressed(sources, b);
+  $("log").textContent = "";
+  if (logSource === "log") return loadLog();
+  try { append($("log"), (await api("journal")).lines); $("log").scrollTop = $("log").scrollHeight; }
+  catch (e) { $("log").textContent = e.message; }
+};
+$("logBox").ontoggle = loadLog;
+$("copyLog").onclick = async () => {
+  const text = $("log").textContent;
+  // Буфер обміну доступний лише через https і на самому комп'ютері; у локальній мережі виділяємо текст.
+  try { await navigator.clipboard.writeText(text); $("copyLog").textContent = "Скопійовано"; }
+  catch { getSelection().selectAllChildren($("log")); $("copyLog").textContent = document.execCommand("copy") ? "Скопійовано" : "Текст виділено"; }
+  setTimeout(() => { $("copyLog").textContent = "Скопіювати"; }, 2000);
+};
+
+// ---------- Налаштування ----------
+$("settingsBox").ontoggle = async () => {
+  if (!$("settingsBox").open || $("settings").value) return;
+  try { const s = await api("settings"); $("settingsPath").textContent = s.path; $("settings").value = s.text; }
+  catch (e) { $("settingsError").textContent = e.message; }
+};
+$("saveSettings").onclick = () => act($("saveSettings"), $("settingsError"), async () => {
+  const text = $("settings").value;
+  const r = await orForce(force => post("settings", { text, force }, "PUT"));
+  if (!r) return;
+  if (!r.changed) { $("settingsError").textContent = "Змін немає."; return; }
+  await afterRestart();
+  $("settings").value = (await api("settings")).text;
+  if ($("settings").value !== text) $("settingsError").textContent = "Повернуто попередні налаштування. Причина вгорі сторінки.";
+});
+
+// ---------- Резервна копія ----------
+$("backup").onclick = () => act($("backup"), $("backupText"), async () => {
+  $("backupText").textContent = "Готую копію…";
+  const r = await call("backup");
+  const a = el("a");
+  a.href = URL.createObjectURL(await r.blob());
+  a.download = /filename="(.+?)"/.exec(r.headers.get("content-disposition"))?.[1] || "kerno.zip";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  $("backupText").textContent = `Збережено як ${a.download}. У копії особисті дані, тож тримайте її в надійному місці.`;
+});
+$("restore").onchange = async () => {
+  const file = $("restore").files[0];
+  $("restore").value = "";
+  if (!file) return;
+  if (!await ask(`Замінити дані на сервері вмістом «${file.name}»? Kerno перезапуститься, а нинішні дані лишаться в окремій теці на сервері.`, "Відновити")) return;
+  $("backupText").textContent = "Надсилаю копію…";
+  try {
+    const ok = await orForce(force => api("backup?force=" + force, { method: "POST", body: file }));
+    if (!ok) { $("backupText").textContent = ""; return; }
+    $("backupText").textContent = "Копію прийнято, Kerno перезапускається…";
+    await afterRestart();
+    $("backupText").textContent = "Готово. Подробиці вгорі сторінки.";
+  } catch (e) { $("backupText").textContent = e.message; }
+};
+$("restoreLabel").tabIndex = 0;
+$("restoreLabel").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("restore").click(); } };
+
+refresh();
+setInterval(() => { if (!document.hidden && !asking) { refresh(); loadLog(); } }, 5000);
+setInterval(() => { if (!document.hidden && allowed) loadHistory(); }, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { refresh(); loadHistory(); } });
+</script>
+</body>
+</html>
