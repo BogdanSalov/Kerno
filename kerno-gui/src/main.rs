@@ -8,6 +8,7 @@
 //! а довготривала пам'ять, задачі й LoRA-адаптери спільні для всіх чатів користувача.
 
 mod api;
+mod files;
 mod text;
 mod theme;
 mod view;
@@ -44,6 +45,7 @@ struct Settings {
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum SideTab {
     Tasks,
+    Files,
     Memory,
     Model,
 }
@@ -93,8 +95,11 @@ struct Bot {
     confirm: Option<(String, String)>,
     #[serde(skip)]
     confirm_busy: bool,
-    /// Ключ завдання агента, доки воно виконується: за ним програма знайде його після перезапуску.
+    /// Ключ запиту, доки він виконується: за ним програма знайде його після перезапуску.
     request_id: Option<String>,
+    /// Це звичайна відповідь чату, а не робота агента.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    plain: bool,
     /// Завдання зупинилося, але його можна продовжити (run_id).
     resume: Option<String>,
     /// Правки, які можна скасувати: run_id і змінені файли.
@@ -111,7 +116,7 @@ struct Bot {
     started: Option<u64>,
     /// Скільки секунд уже пішло на відповідь, разом із продовженнями.
     took: u64,
-    /// Прапорець, що обриває звичайну відповідь. Завдання агента зупиняє сервер.
+    /// Прапорець, після якого програма не чекає звичайної відповіді. Агент після «Стоп» ще надсилає підсумок.
     #[serde(skip)]
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -258,6 +263,7 @@ enum Dialog {
     Rename { id: String, name: String },
     DeleteChat(String),
     ClearMemory,
+    RemoveFile(String),
     Undo { idx: usize, run_id: String, files: Vec<String> },
 }
 
@@ -311,6 +317,7 @@ struct App {
     /// Модель, яка зараз завантажується.
     model_loading: Option<String>,
     tasks: Option<Value>,
+    files: files::Files,
     task_title: String,
     task_due: String,
     reminded: bool,
@@ -337,12 +344,16 @@ impl App {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         for c in &mut chats {
-            // Відповідь, яку чекали під час минулого закриття програми, вже не прийде.
-            // Завдання агента триває на сервері: до нього приєднаємося нижче.
+            // Те, що має ключ, сервер робив і без програми: приєднаємося нижче.
+            // Без ключа запит ще не дійшов до моделі.
             for m in &mut c.log {
                 if let Msg::Bot(b) = m {
                     if b.request_id.is_some() {
-                        b.confirm_busy = true;
+                        if b.plain {
+                            b.cancel = Some(Arc::default());
+                        } else {
+                            b.confirm_busy = true;
+                        }
                         b.started.get_or_insert_with(now);
                         c.busy = true;
                     } else if b.pending {
@@ -386,6 +397,7 @@ impl App {
             models: None,
             model_loading: None,
             tasks: None,
+            files: Default::default(),
             task_title: String::new(),
             task_due: String::new(),
             reminded: false,
@@ -393,7 +405,7 @@ impl App {
             msg_model: "auto".into(),
             search_web: false,
         };
-        app.rejoin_agents(&cc.egui_ctx);
+        app.rejoin_jobs(&cc.egui_ctx);
         app.refresh_all(&cc.egui_ctx);
         app
     }
@@ -479,6 +491,7 @@ impl App {
         api::spawn(&self.tx, ctx, move || Event::Facts(c.facts(&u)));
         self.refresh_adapters(ctx);
         self.refresh_tasks(ctx);
+        self.refresh_files(ctx);
     }
 
     fn refresh_adapters(&self, ctx: &egui::Context) {
@@ -539,16 +552,18 @@ impl App {
 
     fn routed(&mut self, ctx: &egui::Context, chat: String, idx: usize, mut body: Value, res: Result<Option<Value>, String>) {
         let Some(Msg::Bot(b)) = self.chat_by_id(&chat).and_then(|c| c.log.get_mut(idx)) else { return };
-        let cancel = b.cancel.clone().unwrap_or_default();
-        let res = if cancel.load(Ordering::Relaxed) { Err("Зупинено".into()) } else { res };
+        let res = if b.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) { Err("Зупинено".into()) } else { res };
         match res {
             Ok(Some(helper)) => {
                 // Завдання агента зупиняє сервер, а не обрив з'єднання.
                 b.cancel = None;
                 body["helper"] = helper;
-                self.run_agent(ctx, chat, idx, "/api/agent", body);
+                self.run_job(ctx, chat, idx, "/api/agent", body);
             }
-            Ok(None) => api::spawn_reply(&self.tx, ctx, self.client.clone(), chat, idx, cancel, body),
+            Ok(None) => {
+                b.plain = true;
+                self.run_job(ctx, chat, idx, "/api/chat", body);
+            }
             Err(error) => self.handle(ctx, Event::Chat { chat, idx, res: Err(error) }),
         }
     }
@@ -595,7 +610,10 @@ impl App {
         b.stopping = true;
         if let Some(cancel) = &b.cancel {
             cancel.store(true, Ordering::Relaxed);
-            return;
+            // Без ключа сервер ще не почав: досить не надсилати запит.
+            if b.request_id.is_none() {
+                return;
+            }
         }
         let (c, key) = (self.client.clone(), self.chat_key(&id));
         api::spawn(&self.tx, ctx, move || Event::AgentStop { chat: id, idx, res: c.stop_agent(&key) });
@@ -640,30 +658,32 @@ impl App {
         }
         let id = chat.id.clone();
         body["user_id"] = self.chat_key(&id).into();
-        self.run_agent(ctx, id, idx, path, body);
+        self.run_job(ctx, id, idx, path, body);
     }
 
-    /// Запускає завдання агента й запам'ятовує його ключ, щоб не загубити після закриття програми.
-    fn run_agent(&mut self, ctx: &egui::Context, chat_id: String, idx: usize, path: &'static str, body: Value) {
+    /// Запускає завдання агента чи відповідь і запам'ятовує ключ, щоб не загубити їх після закриття програми.
+    fn run_job(&mut self, ctx: &egui::Context, chat_id: String, idx: usize, path: &'static str, body: Value) {
         let request_id = format!("{}-{idx}", new_chat_id());
         let key = self.chat_key(&chat_id);
         let Some(chat) = self.chat_by_id(&chat_id) else { return };
         chat.busy = true;
+        let mut cancel = None;
         if let Some(Msg::Bot(b)) = chat.log.get_mut(idx) {
+            cancel = b.cancel.clone();
             b.request_id = Some(request_id.clone());
             b.live_status.clear();
             b.speed.clear();
             b.stopping = false;
         }
-        api::spawn_agent(&self.tx, ctx, self.client.clone(), key, chat_id, idx, request_id, Some((path, body)));
+        api::spawn_job(&self.tx, ctx, self.client.clone(), key, chat_id, idx, request_id, cancel, Some((path, body)));
     }
 
     /// Після запуску програми повертається до завдань, які сервер виконував без неї.
-    fn rejoin_agents(&self, ctx: &egui::Context) {
+    fn rejoin_jobs(&self, ctx: &egui::Context) {
         for chat in &self.chats {
             for (idx, message) in chat.log.iter().enumerate() {
-                let Msg::Bot(Bot { request_id: Some(request_id), .. }) = message else { continue };
-                api::spawn_agent(&self.tx, ctx, self.client.clone(), self.chat_key(&chat.id), chat.id.clone(), idx, request_id.clone(), None);
+                let Msg::Bot(Bot { request_id: Some(request_id), cancel, .. }) = message else { continue };
+                api::spawn_job(&self.tx, ctx, self.client.clone(), self.chat_key(&chat.id), chat.id.clone(), idx, request_id.clone(), cancel.clone(), None);
             }
         }
     }
@@ -799,11 +819,13 @@ impl App {
             }
             Event::AgentStop { chat, idx, res } => {
                 let Some(ch) = self.chat_by_id(&chat) else { return };
-                if let (Some(Msg::Bot(b)), Err(e)) = (ch.log.get_mut(idx), res) {
+                // Звичайної відповіді після «Стоп» програма вже не чекає.
+                if let (Some(Msg::Bot(b)), Err(e)) = (ch.log.get_mut(idx).filter(|m| matches!(m, Msg::Bot(b) if !b.plain)), res) {
                     b.stopping = false;
                     b.live_status = format!("Не вдалося зупинити: {e}");
                 }
             }
+            event @ (Event::Files(_) | Event::FilesChosen(_) | Event::FileSent { .. } | Event::FileRemoved(_)) => self.files_event(ctx, event),
             Event::Tasks(r) => {
                 if let (Ok(t), false) = (&r, self.reminded) {
                     self.reminded = true;

@@ -68,6 +68,9 @@ pub fn choose(task: &str, at: &Situation) -> Option<AgentProfile> {
     if !at.agent {
         return None;
     }
+    if super::save::target(task).is_some() {
+        return Some(AgentProfile::General);
+    }
     let text = Text::new(task);
     let mut found = Vec::new();
     if organizing(&text) {
@@ -197,6 +200,15 @@ mod tests {
     }
 
     #[test]
+    fn added_files_of_any_kind_are_read() {
+        let at = Situation { documents: vec!["script.py".into(), "журнал сервера.log".into(), "Makefile".into()], ..home() };
+        for task in ["Поясни, що робить script.py", "Яка помилка в журнал сервера.log?", "Що збирає makefile?"] {
+            assert_eq!(choose(task, &at), Some(Documents), "{task}");
+        }
+        assert_eq!(choose("Напиши вірш про зиму", &at), None);
+    }
+
+    #[test]
     fn work_goes_to_the_right_helper() {
         for (task, helper) in [
             ("Що в договорі оренди сказано про заставу?", Documents),
@@ -211,6 +223,7 @@ mod tests {
             ("Порівняй ціни з витрати.xlsx з тими, що в інтернеті", General),
             ("Напиши список покупок і збережи у файл", General),
             ("Агенте, розберися з цим", General),
+            ("збережи цей код у sort.cpp", General),
         ] {
             assert_eq!(choose(task, &home()), Some(helper), "{task}");
         }

@@ -21,6 +21,7 @@ pub mod profiles;
 pub(crate) mod plan;
 pub mod quick;
 mod project_reports;
+pub(crate) mod save;
 pub(crate) mod saved;
 pub use profiles::AgentProfile;
 pub mod tasks;
@@ -199,6 +200,12 @@ pub struct AgentRun {
     pub(crate) verification: Option<verify::Verification>,
     #[serde(default)]
     failed_checks: usize,
+    /// Крок, який сервер уже склав сам (див. [`save`]); модель для нього не потрібна.
+    #[serde(default)]
+    prepared: Option<String>,
+    /// Відповідь після вдалого [`AgentRun::prepared`].
+    #[serde(default)]
+    closing: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -463,6 +470,29 @@ impl AgentRun {
             draft: None,
             verification: None,
             failed_checks: 0,
+            prepared: None,
+            closing: None,
+        }
+    }
+
+    /// Перший крок виконає сервер, і якщо він вдасться, `answer` стане відповіддю.
+    pub(crate) fn prepare(&mut self, step: String, answer: String) {
+        self.planning = false;
+        self.prepared = Some(step);
+        self.closing = Some(answer);
+    }
+
+    /// Відповідь після готового кроку. Відмова користувача теж завершує завдання.
+    fn close(&mut self, answer: String, code: Option<&code::CodeConfig>, limits: &Limits) -> Option<AgentStatus> {
+        let Some(step) = self.steps.last() else { return None };
+        let observation = step.observation.clone().unwrap_or_default();
+        if step.ok {
+            self.finish(answer, code, limits)
+        } else if observation.starts_with("The user DENIED") {
+            Some(self.accept("Файл не змінено: ви відхилили запис.".into()))
+        } else {
+            self.error = Some(observation.trim_start_matches("Error: ").to_owned());
+            Some(AgentStatus::Error)
         }
     }
 
@@ -821,6 +851,14 @@ impl AgentRun {
                     None => continue,
                 }
             }
+            if self.prepared.is_none() {
+                if let Some(answer) = self.closing.take() {
+                    match self.close(answer, env.code, limits) {
+                        Some(status) => return status,
+                        None => continue,
+                    }
+                }
+            }
             if self.stuck() {
                 self.error = Some("модель повторює ту саму дію без результату. Уточніть завдання або продовжіть його.".into());
                 return AgentStatus::Error;
@@ -830,9 +868,14 @@ impl AgentRun {
             }
             let ts = Instant::now();
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Агент готує крок {}", self.steps.len() + 1)}));
-            llm.continue_from(self.partial.clone());
-            let result = llm.step(&self.messages);
-            self.generation_time += llm.generation_time();
+            let result = if let Some(step) = self.prepared.take() {
+                Ok((step, 0))
+            } else {
+                llm.continue_from(self.partial.clone());
+                let result = llm.step(&self.messages);
+                self.generation_time += llm.generation_time();
+                result
+            };
             let interrupted = result.as_ref().err().and_then(|e| e.downcast_ref::<Interrupted>());
             if let Some(part) = interrupted {
                 self.tokens += part.tokens;
@@ -930,6 +973,7 @@ impl AgentRun {
             let mut args = match call.get("args") {
                 Some(a @ Value::Object(_)) => a.clone(),
                 None | Some(Value::Null) => Value::Object(Default::default()),
+                Some(edits @ Value::Array(_)) if tool == "code_edit_batch" => serde_json::json!({ "edits": edits }),
                 Some(other) => serde_json::json!({ "value": other }),
             };
             if matches!(tool.as_str(), "code_edit" | "write_file" | "delete_file") {
@@ -1363,10 +1407,13 @@ fn generate_json_with_status(
         if file_blocks && crate::progress::check().is_err() {
             break;
         }
-        let t = if blocks.is_some() {
-            let t = crate::hf::sample(&mut logits, &[], sampling, rng);
-            let Some(bytes) = vocab.get(t as usize).filter(|b| !b.is_empty()) else { break };
-            out.extend_from_slice(bytes);
+        let t = if let Some(remaining) = blocks {
+            let Some(t) = sample_block(&mut logits, vocab, sampling, rng, &out, remaining) else { break };
+            match vocab[t as usize].as_slice() {
+                // Модель завершила хід замість роздільника: файл дописано.
+                [] => out.extend_from_slice(text_blocks::END.as_bytes()),
+                bytes => out.extend_from_slice(bytes),
+            }
             complete = finish_blocks(&out, &mut searched, &mut blocks);
             t
         } else {
@@ -1403,6 +1450,33 @@ fn generate_json_with_status(
         out.extend(g.closing_suffix());
     }
     (String::from_utf8_lossy(&out).into_owned(), n, complete)
+}
+
+/// Наступний токен тексту файлу. Чатові моделі часто завершують хід одразу після JSON-заголовка,
+/// тож кінець ходу (токен без байтів) дозволено лише там, де останній блок уже має текст.
+/// Одразу після заголовка приймається тільки новий рядок: без нього блок не розбереться.
+fn sample_block(
+    logits: &mut [f32],
+    vocab: &[Vec<u8>],
+    sampling: &Sampling,
+    rng: &mut Rng,
+    out: &[u8],
+    remaining: usize,
+) -> Option<u32> {
+    let opened = text_blocks::opened(out);
+    let may_end = opened && remaining == 1 && text_blocks::has_text(out);
+    for (id, logit) in logits.iter_mut().enumerate() {
+        let allowed = match vocab.get(id).map(Vec::as_slice) {
+            None => false,
+            Some([]) => may_end,
+            Some(bytes) => opened || bytes[0] == b'\n',
+        };
+        if !allowed {
+            *logit = f32::NEG_INFINITY;
+        }
+    }
+    let t = crate::hf::sample(logits, &[], sampling, rng);
+    (logits[t as usize] > f32::NEG_INFINITY).then_some(t)
 }
 
 /// Рахує закриті текстові блоки; true — закрито всі й текст є коректним UTF-8.
@@ -2307,6 +2381,87 @@ mod tests {
             // Повністю написаний крок не генерується вдруге.
             assert_eq!(run(wire, wire, 10), (wire.to_string(), 0, true));
         }
+    }
+
+    /// Модель, яка завершує хід (спецтокен) там, де мав бути текст файлу або роздільник.
+    #[test]
+    fn end_of_turn_neither_loses_nor_empties_a_file() {
+        const EOS: usize = 256;
+        let mut vocab: Vec<Vec<u8>> = (0..=255).map(|b| vec![b]).collect();
+        vocab.push(vec![]);
+        // Найімовірніший завжди кінець ходу, другий за ймовірністю — наступний байт `wire`.
+        let run = |wire: &str, prefix: &str| {
+            let mut input = wire.as_bytes()[prefix.len()..].iter();
+            generate_json_with_status(
+                |_| {
+                    let mut logits = vec![-9.0; vocab.len()];
+                    logits[EOS] = 2.0;
+                    if let Some(&byte) = input.next() {
+                        logits[byte as usize] = 1.0;
+                    }
+                    logits
+                },
+                &vocab,
+                &Sampling { temperature: 0.0, ..Default::default() },
+                &mut Rng::new(1),
+                prefix,
+                400,
+                true,
+            )
+        };
+        let header = "{\"thought\": \"save\", \"tool\": \"code_edit\", \"args\": {\"path\": \"a\", \"old\": \"\", \"new\": {\"text\":true}}}";
+        for prefix in [STEP_PREFIX, header] {
+            let (text, tokens, complete) = run(&format!("{header}\nx"), prefix);
+            assert!(complete && tokens > 0, "{text}");
+            assert_eq!(text, format!("{header}\nx{}", text_blocks::END));
+        }
+        // Поки не дописано всі блоки, хід не закінчується: фрагмент old не стає новим текстом.
+        let header = header.replace("\"old\": \"\"", "\"old\": {\"text\":true}");
+        let (text, _, complete) = run(&format!("{header}\nold{}new", text_blocks::END), STEP_PREFIX);
+        assert!(complete);
+        let args = text_blocks::parse(&text).1.unwrap().1.unwrap()["args"].clone();
+        assert_eq!((&args["old"], &args["new"]), (&"old".into(), &"n".into()));
+    }
+
+    #[test]
+    fn batch_edits_may_come_as_a_bare_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(5)).unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let raw = "{\"tool\":\"code_edit_batch\",\"args\":[{\"path\":\"a.cpp\",\"old\":\"\",\"new\":{\"text\":true}}]}\nint a;\n\n<<<KERNO_END>>>\n";
+        let mut run = AgentRun::new("list".into(), "system".into(), "create a.cpp");
+        assert_eq!(run.drive(&mut Script(vec![raw]), &mut env, &Limits::default()), AgentStatus::NeedsConfirmation);
+        run.resolve_pending(&mut env, true).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.cpp")).unwrap(), "int a;\n");
+    }
+
+    #[test]
+    fn code_from_the_chat_is_saved_without_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(5)).unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let file = dir.path().join("sort.cpp");
+        let mut save = |text: &str, approve: bool| {
+            let existing = std::fs::read_to_string(&file).ok();
+            let mut run = AgentRun::new("save".into(), "system".into(), "збережи код у файл sort.cpp");
+            run.prepare(save::step("sort.cpp", text, existing.as_deref(), true).unwrap(), "Збережено.".into());
+            // Порожній сценарій: будь-який виклик моделі — помилка.
+            let mut model = Script(vec![]);
+            assert_eq!(run.drive(&mut model, &mut env, &Limits::default()), AgentStatus::NeedsConfirmation);
+            assert_eq!(std::fs::read_to_string(&file).ok(), existing);
+            // Підтвердження може прийти вже після перезапуску сервера.
+            let mut run: AgentRun = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+            run.resolve_pending(&mut env, approve).unwrap();
+            let status = run.drive(&mut model, &mut env, &Limits::default());
+            (status, run.answer(status), std::fs::read_to_string(&file).ok())
+        };
+        assert_eq!(save("int a;\n", false), (AgentStatus::Answered, "Файл не змінено: ви відхилили запис.".into(), None));
+        assert_eq!(save("int a;\n", true), (AgentStatus::Answered, "Збережено.".into(), Some("int a;\n".into())));
+        assert_eq!(save("int b;\n", true), (AgentStatus::Answered, "Збережено.".into(), Some("int b;\n".into())));
     }
 
     /// Модель, яка за один виклик дописує лише шматок кроку.

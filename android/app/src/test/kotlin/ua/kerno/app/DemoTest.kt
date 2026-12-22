@@ -16,7 +16,7 @@ class DemoTest {
     @After fun normal() { Demo.pace = 1 }
 
     private fun agent(path: String, user: String, body: JSONObject = JSONObject(), update: (JSONObject) -> Unit = {}): Message {
-        val reply = client.runAgent(user, "r", path, body.put("user_id", user), Call(), update)
+        val reply = client.runJob(user, "r", true, path, body.put("user_id", user), Call(), update)
         return Message(false).apply { agent = true; agentReply(reply) }
     }
 
@@ -62,5 +62,13 @@ class DemoTest {
     @Test
     fun demoAddressCannotBeTyped() {
         assertThrows(IllegalArgumentException::class.java) { Address.parse(Demo.BASE) }
+    }
+
+    @Test
+    fun filesAreListedAndRemoved() {
+        assertEquals("a b.pdf", client.upload("u", "a b.pdf", ByteArray(3_000).inputStream(), Call()) {})
+        assertEquals(listOf("a b.pdf" to 3_000L), client.files("u").map { it.getString("name") to it.getLong("size") })
+        client.removeFile("u", "a b.pdf")
+        assertTrue(client.files("u").isEmpty())
     }
 }

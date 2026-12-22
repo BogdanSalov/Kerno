@@ -15,7 +15,7 @@ use super::calc;
 use super::code::CodeConfig;
 use super::tasks::TaskStore;
 use super::undo::Journal;
-use crate::memory::MemoryStore;
+use crate::memory::{looks_like_code, MemoryStore, AGENT_KEY};
 use crate::web::{SearchHit, WebClient};
 
 /// Максимум символів результату інструмента, які бачить модель.
@@ -82,7 +82,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "memory_save",
         args: r#"{"fact": "..."}"#,
-        description: "remember a fact about the user for future conversations",
+        description: "remember a personal fact about the user for future conversations; never code, files or task progress",
         dangerous: false,
         web: false,
         code: false,
@@ -501,9 +501,13 @@ pub fn run_tool(
         }
         "memory_save" => {
             let fact = s_arg(args, "fact")?;
+            // Пам'ять спільна для всіх чатів: код звідси потрапляв би у відповіді на інші теми.
+            if looks_like_code(fact) {
+                bail!("це код, а не факт про користувача. Код зберігають у файл");
+            }
             // Ім'я, місто, вік мають свій ключ: нове значення замінює старе.
             let saved: Vec<String> = crate::memory::facts_to_keep(fact).into_iter().map(|(kind, text)| {
-                let (key, multi) = kind.unwrap_or_else(|| (format!("agent:{}", text.to_lowercase()), true));
+                let (key, multi) = kind.unwrap_or_else(|| (format!("{AGENT_KEY}{}", text.to_lowercase()), true));
                 let o = env.memory.write(&key, &clip(&text, 300), multi);
                 format!("збережено ({o:?})")
             }).collect();

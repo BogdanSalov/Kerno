@@ -4,18 +4,26 @@
 //!   виділяє твердження про користувача, а [`embed_text`] перетворює їх на вектор.
 //! - Перевірка: питання й гіпотетичні фрази не записуються; новий факт із тим самим
 //!   ключем (наприклад, ім'я) замінює старий, щоб не було суперечностей.
-//! - Читання: косинусна подібність, top-k, з урахуванням «сили» факту.
+//! - Читання: косинусна подібність, top-k, з урахуванням «сили» факту. Факт має ділити із запитом
+//!   змістовне слово: збіг самих лише прийменників не робить його доречним.
 //! - Ієрархія: робоча пам'ять — стан SSM; епізодична — факти останніх сесій;
 //!   семантична — підтверджені факти після консолідації («сну»).
 //! - Забування: епізодичні факти, до яких не звертались, слабшають і зникають.
 //!
 //! Сховище зберігається у JSON через serde.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::rank::stems;
 use crate::tensor::cosine;
+
+/// Початок ключа фактів, які зберіг агент, а не [`extract_facts`].
+pub const AGENT_KEY: &str = "agent:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemKind {
@@ -129,6 +137,34 @@ const PATTERNS: &[(&str, &str, bool)] = &[
 
 const HYPOTHETICAL: &[&str] = &["якщо", "якби", "можливо", "мабуть", "уяви", "if "];
 
+/// Вік: «мені 30», «мені вже 30 років», але не «напиши мені програму на 10 рядків».
+static AGE: LazyLock<Regex> = LazyLock::new(|| {
+    let filler = r"(?:(?:вже|уже|зараз|лише|тільки|скоро|майже|буде|є|виповни\p{L}*)\s+)*";
+    Regex::new(&format!(
+        r"\bмені\s+{filler}\d{{1,3}}\s+(?:рок|рік|літ)|(?:^|[,;:—–-]\s*|\s(?:і|й|та|а)\s+)мені\s+{filler}\d{{1,3}}(?:\s*[,.!;]|\s+(?:і|й|та|а|але)\s|\s*$)"
+    ))
+    .expect("вираз перевірено тестами")
+});
+
+/// Слова про самого користувача: з ними доречний будь-який факт, який він про себе сказав.
+const PERSONAL: &[&str] = &["я", "мене", "мені", "мій", "моя", "моє", "мої", "мого", "моєї", "моїх", "i", "me", "my"];
+
+fn is_personal(text: &str) -> bool {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| PERSONAL.contains(&w))
+}
+
+/// Фрагмент програми, а не твердження.
+pub fn looks_like_code(text: &str) -> bool {
+    text.contains("```")
+        || text.contains("#include")
+        || text.contains(['{', '}'])
+        || text.contains("();")
+        || text.contains("\n    ")
+        || text.contains("\n\t")
+}
+
 /// «Мала модель-екстрактор»: виділяє з репліки користувача твердження про нього.
 /// Повертає (ключ, текст факту, multi).
 pub fn extract_facts(user_text: &str) -> Vec<(String, String, bool)> {
@@ -143,12 +179,14 @@ pub fn extract_facts(user_text: &str) -> Vec<(String, String, bool)> {
             continue; // гіпотетичне — не записуємо
         }
         let mut found: Vec<(usize, &str, bool)> = PATTERNS.iter().filter_map(|&(pat, key, multi)| {
-            let pos = low.match_indices(pat).map(|(pos, _)| pos).find(|&pos| {
-                let whole = !low[..pos].chars().next_back().is_some_and(char::is_alphanumeric);
-                // «мені …» — лише якщо далі вік: «мені 25», «мені вже 25 років».
-                let mut next = low[pos + pat.len()..].split_whitespace().filter(|w| !matches!(*w, "вже" | "зараз" | "виповнилося" | "виповнилось"));
-                whole && (key != "age" || next.next().is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit())))
-            })?;
+            let pos = if key == "age" {
+                // «мені …» — лише якщо далі вік.
+                let age = AGE.find(&low)?;
+                age.start() + age.as_str().find(pat)?
+            } else {
+                // Лише з початку слова: у «реалізація з циклом» немає «я з ».
+                low.match_indices(pat).map(|(i, _)| i).find(|&i| !low[..i].ends_with(char::is_alphanumeric))?
+            };
             Some((pos, key, multi))
         }).collect();
         // «Я живу в Дніпрі, мені 25 років і мене звати Богдан» — три факти: кожен має оновлюватися окремо.
@@ -231,10 +269,15 @@ impl MemoryStore {
 
     pub fn retrieve(&mut self, query: &str, k: usize) -> Vec<Recalled> {
         let q = embed_text(query, self.dim);
+        let asked: HashSet<String> = stems(query).into_iter().collect();
+        let personal = is_personal(query);
         let mut scored: Vec<(f32, usize)> = self
             .facts
             .iter()
             .enumerate()
+            .filter(|(_, f)| {
+                (personal && !f.key.starts_with(AGENT_KEY)) || stems(&f.text).iter().any(|s| asked.contains(s))
+            })
             .map(|(i, f)| {
                 let boost = if f.kind == MemKind::Semantic {
                     1.1
@@ -307,6 +350,18 @@ impl MemoryStore {
     pub fn load_or_new(path: &Path, dim: usize) -> Self {
         let mut m: MemoryStore = crate::storage::load_json(path)
             .unwrap_or_else(|| MemoryStore::new(dim));
+        // Давніші версії записували як факти прохання («напиши мені … на 10 елементів») і код.
+        m.facts.retain(|f| {
+            let valid = if f.key.starts_with(AGENT_KEY) {
+                !looks_like_code(&f.text)
+            } else {
+                extract_facts(&f.text).iter().any(|(key, ..)| *key == f.key)
+            };
+            if !valid {
+                tracing::info!("прибираю з пам'яті те, що не є фактом про користувача: {}", f.text);
+            }
+            valid
+        });
         for f in m.facts.iter_mut() {
             f.emb = embed_text(&f.text, m.dim);
         }
@@ -364,6 +419,51 @@ mod tests {
         // Гіпотетичне й питання не записуються.
         assert!(extract_facts("Якби мене звати Іван...").is_empty());
         assert!(extract_facts("Мене звати Іван?").is_empty());
+    }
+
+    #[test]
+    fn requests_are_not_facts() {
+        for text in [
+            "напиши мені сортування бульбашкою в c++ на 10 елементів",
+            "Дай мені 5 прикладів",
+            "Потрібна реалізація з циклом",
+        ] {
+            assert!(extract_facts(text).is_empty(), "{text}");
+        }
+        for text in ["Мені 30", "Привіт, мені 30 років!", "Мені вже 30, і я люблю каву", "Зараз мені 30 років"] {
+            assert_eq!(extract_facts(text)[0].0, "age", "{text}");
+        }
+    }
+
+    #[test]
+    fn recall_needs_a_shared_topic() {
+        let mut m = MemoryStore::new(256);
+        write_all(&mut m, "Мене звати Богдан. Я живу в Києві. Мені 30 років.");
+        m.write("agent:1", "Код сортування бульбашкою в C++ збережено в sort.cpp", true);
+        assert!(m.retrieve("як думаєш в чому причина війни в Україні", 3).is_empty());
+        for (query, fact) in [
+            ("Як мене звуть?", "Богдан"),
+            ("Де я живу?", "Києві"),
+            ("Яка погода в Києві?", "Києві"),
+            ("Скільки мені років?", "30"),
+            ("Де код сортування?", "sort.cpp"),
+        ] {
+            assert!(m.retrieve(query, 1).iter().any(|r| r.text.contains(fact)), "{query}");
+        }
+    }
+
+    #[test]
+    fn loading_drops_old_requests_and_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.json");
+        let mut m = MemoryStore::new(256);
+        write_all(&mut m, "Мене звати Богдан. Я люблю Rust.");
+        m.write("age", "напиши мені сортування бульбашкою в c++ на 10 елементів", false);
+        m.write("agent:1", "void bubbleSort(int a[], int n) { }", true);
+        m.write("agent:2", "Користувач п'є чай без цукру", true);
+        m.save(&path).unwrap();
+        let left: Vec<String> = MemoryStore::load_or_new(&path, 256).facts.into_iter().map(|f| f.text).collect();
+        assert_eq!(left, ["Мене звати Богдан", "Я люблю Rust", "Користувач п'є чай без цукру"]);
     }
 
     #[test]

@@ -54,6 +54,7 @@ impl App {
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 12 }))
             .show(ui, |ui| column(ui, |ui| self.composer(ui)));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 })).show(ui, |ui| self.chat_log(ui));
+        self.dropped_files(&ctx);
         self.show_drawer(&ctx);
         self.show_dialog(&ctx);
         self.show_toasts(&ctx);
@@ -72,7 +73,7 @@ impl App {
                 let open = self.settings.side_open && self.docks(Drawer::Side);
                 let tasks = self.open_tasks();
                 let label = if tasks > 0 { format!("Панель · {tasks}") } else { "Панель".into() };
-                if ui.add(egui::Button::selectable(open, label)).on_hover_text("Задачі, пам'ять і модель (Ctrl+J)").clicked() {
+                if ui.add(egui::Button::selectable(open, label)).on_hover_text("Задачі, файли, пам'ять і модель (Ctrl+J)").clicked() {
                     self.toggle(Drawer::Side);
                 }
                 let chat = self.cur();
@@ -353,6 +354,7 @@ impl App {
 
     /// Тека проєкту, модель і пошук для наступного повідомлення.
     fn options(&mut self, ui: &mut egui::Ui) {
+        self.attach_button(ui);
         self.workspace_menu(ui);
         self.model_menu(ui);
         if self.web_available() && ui.add(egui::Button::selectable(self.search_web, "Інтернет")).on_hover_text("Дозволити пошук, коли він потрібен для відповіді").clicked() {
@@ -513,13 +515,14 @@ impl App {
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (tab, name) in [(SideTab::Tasks, "Задачі"), (SideTab::Memory, "Пам'ять"), (SideTab::Model, "Модель")] {
+            for (tab, name) in [(SideTab::Tasks, "Задачі"), (SideTab::Files, "Файли"), (SideTab::Memory, "Пам'ять"), (SideTab::Model, "Модель")] {
                 ui.selectable_value(&mut self.settings.side_tab, tab, name);
             }
         });
         ui.separator();
         egui::ScrollArea::vertical().id_salt(self.settings.side_tab as u8).auto_shrink([false, false]).show(ui, |ui| match self.settings.side_tab {
             SideTab::Tasks => self.tasks_tab(ui),
+            SideTab::Files => self.files_tab(ui),
             SideTab::Memory => self.memory_tab(ui),
             SideTab::Model => self.model_tab(ui),
         });
@@ -699,6 +702,14 @@ impl App {
                         None => {}
                     }
                 }
+                Dialog::RemoveFile(name) => match question(ui, &format!("Прибрати «{name}» з Kerno?"), "Зникне лише копія на комп'ютері із сервером. Ваш файл лишиться.", "Прибрати") {
+                    Some(true) => {
+                        self.remove_file(ctx, std::mem::take(name));
+                        done = true;
+                    }
+                    Some(false) => done = true,
+                    None => {}
+                },
                 Dialog::ClearMemory => match question(ui, "Стерти всю пам'ять?", "Kerno забуде все, що знає про вас, у всіх чатах. Повернути це не можна.", "Стерти") {
                     Some(true) => {
                         self.clear_memory(ctx);
@@ -906,7 +917,7 @@ fn welcome(ui: &mut egui::Ui, chat: &Chat) -> Option<String> {
     ui.vertical_centered(|ui| {
         ui.label(RichText::new("Чим допомогти?").heading().strong());
         if chat.workspace.is_empty() {
-            ui.label(RichText::new("Щоб працювати з кодом або документами, виберіть теку під полем вводу").weak());
+            ui.label(RichText::new("Щоб працювати з кодом або документами, виберіть теку або додайте файл під полем вводу").weak());
         }
         ui.add_space(8.0);
         for text in examples {
@@ -1222,7 +1233,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame(&ctx, 300.0, |_| {});
         let font = egui::FontId::proportional(14.0);
-        let missing: Vec<_> = ["☰", "…", "⚙", "✖", "■", "⏷", "🛠", "📁", "👍", "👎", "•", "⬆", "·"]
+        let missing: Vec<_> = ["☰", "…", "⚙", "✖", "■", "⏷", "🛠", "📁", "📎", "👍", "👎", "•", "⬆", "·"]
             .into_iter()
             .filter(|icon| !ctx.fonts_mut(|f| f.has_glyphs(&font, icon)))
             .collect();

@@ -3,6 +3,8 @@ package ua.kerno.app
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -13,7 +15,7 @@ class ServerError(message: String, val code: Int = 0) : IOException(message)
 /** З'єднання не встановилося: запит до сервера не дійшов. */
 class Unreachable(message: String) : IOException(message)
 
-/** Зв'язок обірвався посеред запиту; завдання агента на сервері від цього не зупиняється. */
+/** Зв'язок обірвався посеред запиту; сервер від цього роботу не зупиняє. */
 class ConnectionLost(message: String) : IOException(message)
 
 class Cancelled : IOException("Зупинено")
@@ -28,9 +30,18 @@ class Call {
     var cancelled = false
         private set
 
+    /** Сервер знає цей запит за ключем: з'єднання можна закрити й приєднатися знову. */
+    @Volatile
+    var joined = false
+
+    /** Коли востаннє щось надійшло (мс Unix: на відміну від nanoTime, цей час іде й уві сні телефона). */
+    @Volatile
+    var heard = System.currentTimeMillis()
+
     fun attach(c: HttpURLConnection) = synchronized(lock) {
         if (cancelled) throw Cancelled()
         connection = c
+        heard = System.currentTimeMillis()
     }
 
     /** Закриває з'єднання, тож викликати не з головного потоку. */
@@ -43,10 +54,17 @@ class Call {
         c?.disconnect()
     }
 
-    /** Повторити підключення зараз, не чекаючи паузи (додаток знову на екрані). */
-    fun retryNow() = synchronized(lock) {
-        wake = true
-        lock.notifyAll()
+    /**
+     * Підключитися зараз, не чекаючи паузи (додаток знову на екрані). З'єднання, яке мовчить, хоча сервер
+     * озивається щосекунди, вже мертве: закриваємо його. Тому викликати не з головного потоку.
+     */
+    fun retryNow() {
+        val dead = synchronized(lock) {
+            wake = true
+            lock.notifyAll()
+            connection.takeIf { joined && System.currentTimeMillis() - heard > SILENCE }
+        }
+        dead?.disconnect()
     }
 
     fun pause(millis: Long) = synchronized(lock) {
@@ -58,6 +76,10 @@ class Call {
             lock.wait(left)
         }
         if (cancelled) throw Cancelled()
+    }
+
+    private companion object {
+        const val SILENCE = 5_000L
     }
 }
 
@@ -71,7 +93,7 @@ class Client(
 ) {
     private fun connect(
         method: String, path: String, body: JSONObject?, stream: Boolean, call: Call?,
-        connectMs: Int = 10_000, readMs: Int = 60_000,
+        connectMs: Int = 10_000, readMs: Int = 60_000, file: ((OutputStream) -> Unit)? = null,
     ): HttpURLConnection {
         val c = open(URL(base + path))
         call?.attach(c)
@@ -90,6 +112,11 @@ class Client(
             c.setRequestProperty("Content-Type", "application/json")
             // Фіксована довжина не дає HttpURLConnection мовчки повторити POST.
             c.setFixedLengthStreamingMode(bytes.size)
+        } else if (file != null) {
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/octet-stream")
+            // Частинами, щоб великий файл не займав пам'ять телефона, а його розмір можна було не знати наперед.
+            c.setChunkedStreamingMode(0)
         }
         try {
             c.connect()
@@ -98,9 +125,20 @@ class Client(
             if (call?.cancelled == true) throw Cancelled()
             throw Unreachable("Немає з'єднання з $base")
         }
-        lossy(call) {
-            bytes?.let { b -> c.outputStream.use { it.write(b) } }
-            c.responseCode
+        try {
+            lossy(call) {
+                bytes?.let { b -> c.outputStream.use { it.write(b) } }
+                file?.let { write ->
+                    val out = c.outputStream
+                    write(out)
+                    // Лише після повного файлу: закритий раніше потік сервер прийняв би за цілий, але коротший файл.
+                    out.close()
+                }
+                c.responseCode
+            }
+        } catch (e: IOException) {
+            c.disconnect()
+            throw e
         }
         return c
     }
@@ -125,9 +163,9 @@ class Client(
 
     private fun text(
         method: String, path: String, body: JSONObject? = null, call: Call? = null,
-        connectMs: Int = 10_000, readMs: Int = 60_000,
+        connectMs: Int = 10_000, readMs: Int = 60_000, file: ((OutputStream) -> Unit)? = null,
     ): String {
-        val c = connect(method, path, body, false, call, connectMs, readMs)
+        val c = connect(method, path, body, false, call, connectMs, readMs, file)
         try {
             check(c, call)
             return lossy(call) { c.inputStream.use { it.readBytes().decodeToString() } }
@@ -147,6 +185,33 @@ class Client(
     fun get(path: String, call: Call? = null): JSONObject = json(text("GET", path, call = call))
 
     fun post(path: String, body: JSONObject): JSONObject = json(text("POST", path, body))
+
+    fun files(user: String): List<JSONObject> =
+        get("/api/files?user_id=" + encode(user)).optJSONArray("files")?.objects().orEmpty()
+
+    fun removeFile(user: String, name: String): JSONObject =
+        json(text("DELETE", "/api/files?user_id=${encode(user)}&name=${encode(name)}"))
+
+    /** Надсилає файл і повертає ім'я, під яким його збережено. `sent` отримує кількість надісланих байтів. */
+    fun upload(user: String, name: String, input: InputStream, call: Call, sent: (Long) -> Unit): String {
+        val saved = json(text("POST", "/api/files?user_id=${encode(user)}&name=${encode(name)}", call = call) { out ->
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = try {
+                    input.read(buffer)
+                } catch (e: IOException) {
+                    throw ServerError("Файл не читається на телефоні")
+                }
+                if (n < 0) break
+                total += n
+                if (total > MAX_FILE) throw ServerError(TOO_BIG)
+                out.write(buffer, 0, n)
+                sent(total)
+            }
+        })
+        return saved.text("name") ?: name
+    }
 
     private fun json(text: String) = try {
         JSONObject(text)
@@ -182,6 +247,7 @@ class Client(
                     if (c.contentType != STREAM) return JSONObject(reader.readText())
                     while (true) {
                         val line = reader.readLine() ?: break
+                        call.heard = System.currentTimeMillis()
                         if (line.isBlank()) continue
                         val event = JSONObject(line)
                         when (event.optString("kind")) {
@@ -201,18 +267,21 @@ class Client(
     }
 
     /**
-     * Запускає завдання агента (`path` і `body`) або приєднується до вже запущеного (`path == null`).
-     * Після обриву зв'язку підключається знову, бо завдання триває на сервері.
+     * Запускає завдання агента чи відповідь чату (`path` і `body`) або приєднується до вже запущеного (`path == null`).
+     * Після обриву зв'язку підключається знову, бо сервер працює далі.
      */
-    fun runAgent(
-        user: String, requestId: String, path: String?, body: JSONObject?, call: Call, update: (JSONObject) -> Unit,
+    fun runJob(
+        user: String, requestId: String, agent: Boolean, path: String?, body: JSONObject?, call: Call, update: (JSONObject) -> Unit,
     ): JSONObject {
         var started = path == null
         var lost: IOException? = null
         if (path != null) {
             try {
                 return stream(path, JSONObject(body.toString()).put("request_id", requestId), call) {
-                    if (it.optString("kind") == "job") started = true
+                    if (it.optString("kind") == "job") {
+                        started = true
+                        call.joined = true
+                    }
                     update(it)
                 }
             } catch (e: ConnectionLost) {
@@ -223,21 +292,22 @@ class Client(
         var delay = 1_000L
         while (true) {
             if (lost != null) {
-                update(stage("Зв'язок втрачено, завдання триває на сервері. Підключаюся знову…"))
+                update(stage(if (agent) "Зв'язок втрачено, завдання триває на сервері. Підключаюся знову…" else "Зв'язок втрачено. Підключаюся знову, щоб забрати відповідь…"))
                 call.pause(delay)
                 delay = (delay * 2).coerceAtMost(15_000)
             }
             try {
                 val state = get(job, call)
-                if (state.optString("state") == "saved" && started) return state.getJSONObject("result")
+                if (agent && state.optString("state") == "saved" && started) return state.getJSONObject("result")
                 if (state.optString("request_id") != requestId) {
-                    throw ServerError(lost?.message ?: "Завдання більше немає на сервері")
+                    throw ServerError(lost?.message ?: if (agent) "Завдання більше немає на сервері" else "Цієї відповіді вже немає на сервері")
                 }
                 when (state.optString("state")) {
                     "done" -> return state.getJSONObject("result")
                     "error" -> throw ServerError(state.optString("error", "Помилка сервера"))
                 }
                 delay = 1_000
+                call.joined = true
                 return stream(job, null, call, update)
             } catch (e: ConnectionLost) {
                 lost = e
@@ -249,6 +319,10 @@ class Client(
 
     companion object {
         const val STREAM = "application/x-ndjson"
+
+        /** Стільки приймає сервер. */
+        const val MAX_FILE = 50L * 1024 * 1024
+        const val TOO_BIG = "Файл більший за 50 МБ"
 
         fun encode(s: String): String = URLEncoder.encode(s, "UTF-8")
 

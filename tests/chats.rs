@@ -111,3 +111,23 @@ fn chats_share_memory_but_not_workspace() {
     assert!(e.facts("bogdan~a").is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn new_chat_does_not_get_a_task_from_a_deleted_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(dir.path());
+    let question = "як думаєш в чому причина війни в Україні";
+
+    e.chat("bogdan~old", "напиши мені сортування бульбашкою в c++ на 10 елементів").unwrap();
+    let reply = e.chat("bogdan~new", question).unwrap();
+    assert!(reply.recalled.is_empty(), "{:?}", reply.recalled);
+    assert!(e.facts("bogdan~new").is_empty(), "прохання — не факт про користувача");
+
+    // Нотатка агента про ту саму роботу лишається в пам'яті, але згадується лише до речі.
+    let note = serde_json::json!({"fact": "Код сортування бульбашкою в C++ збережено в sort.cpp"});
+    e.agent_tool("bogdan~old", "memory_save", &note).unwrap();
+    let reply = e.chat("bogdan~new", question).unwrap();
+    assert!(reply.recalled.is_empty(), "{:?}", reply.recalled);
+    let reply = e.chat("bogdan~new", "Де лежить код сортування?").unwrap();
+    assert_eq!(reply.recalled.len(), 1);
+}
