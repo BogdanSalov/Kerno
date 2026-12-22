@@ -1246,7 +1246,7 @@ impl Engine {
         history.drain(..removed);
         sess.hybrid_history_len = sess.hybrid_history_len.saturating_sub(removed);
         let t_prefill = Instant::now();
-        let (logits, lcp) = hf.model.prefill(state, &ids, lora_ref);
+        let (logits, lcp) = hf.model.prefill_checked(state, &ids, lora_ref, |_, _| crate::progress::check())?;
         let prefill_millis = t_prefill.elapsed().as_millis();
         let t_gen = Instant::now();
         // Speculative decoding, якщо є draft-модель (з LoRA — теж: перевіряє адаптована модель).

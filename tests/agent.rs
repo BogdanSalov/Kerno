@@ -521,3 +521,28 @@ fn reply_limit_leaves_half_of_a_small_context_to_the_request() {
     assert_eq!(r.stats.generated_tokens, 12);
     assert!(r.warnings[0].contains("перших 6 із 18"), "{:?}", r.warnings);
 }
+
+/// «Стоп» зупиняє саму модель, а не лише показ: інакше вона дописувала б відповідь до кінця,
+/// і наступне повідомлення чекало б на неї.
+#[test]
+fn stopping_a_chat_reply_stops_the_model() {
+    use std::{cell::Cell, rc::Rc};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut e = engine(tmp.path(), Some(model_dir("stop-chat")));
+    let full = e.chat("u", "Привіт").unwrap();
+    assert!(full.stats.generated_tokens > 2, "{}", full.stats.generated_tokens);
+
+    let wrote = Rc::new(Cell::new(false));
+    let seen = Rc::clone(&wrote);
+    let cut = kerno::progress::with_stream(
+        move |event| seen.set(seen.get() || event["kind"] == "text"),
+        move || wrote.get(),
+        || e.chat("v", "Привіт"),
+    ).unwrap();
+    assert_eq!(cut.stats.generated_tokens, 1);
+    assert!(cut.warnings.is_empty(), "{:?}", cut.warnings);
+
+    // Поки модель читає запит, показувати ще нічого, тож відповіді немає зовсім.
+    assert!(kerno::progress::with_stream(|_| {}, || true, || e.chat("w", "Привіт")).is_err());
+    assert!(e.chat("v", "Ще раз").is_ok());
+}

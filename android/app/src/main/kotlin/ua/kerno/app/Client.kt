@@ -13,7 +13,7 @@ class ServerError(message: String, val code: Int = 0) : IOException(message)
 /** З'єднання не встановилося: запит до сервера не дійшов. */
 class Unreachable(message: String) : IOException(message)
 
-/** Зв'язок обірвався посеред запиту; завдання агента на сервері від цього не зупиняється. */
+/** Зв'язок обірвався посеред запиту; сервер від цього роботу не зупиняє. */
 class ConnectionLost(message: String) : IOException(message)
 
 class Cancelled : IOException("Зупинено")
@@ -28,9 +28,18 @@ class Call {
     var cancelled = false
         private set
 
+    /** Сервер знає цей запит за ключем: з'єднання можна закрити й приєднатися знову. */
+    @Volatile
+    var joined = false
+
+    /** Коли востаннє щось надійшло (мс Unix: на відміну від nanoTime, цей час іде й уві сні телефона). */
+    @Volatile
+    var heard = System.currentTimeMillis()
+
     fun attach(c: HttpURLConnection) = synchronized(lock) {
         if (cancelled) throw Cancelled()
         connection = c
+        heard = System.currentTimeMillis()
     }
 
     /** Закриває з'єднання, тож викликати не з головного потоку. */
@@ -43,10 +52,17 @@ class Call {
         c?.disconnect()
     }
 
-    /** Повторити підключення зараз, не чекаючи паузи (додаток знову на екрані). */
-    fun retryNow() = synchronized(lock) {
-        wake = true
-        lock.notifyAll()
+    /**
+     * Підключитися зараз, не чекаючи паузи (додаток знову на екрані). З'єднання, яке мовчить, хоча сервер
+     * озивається щосекунди, вже мертве: закриваємо його. Тому викликати не з головного потоку.
+     */
+    fun retryNow() {
+        val dead = synchronized(lock) {
+            wake = true
+            lock.notifyAll()
+            connection.takeIf { joined && System.currentTimeMillis() - heard > SILENCE }
+        }
+        dead?.disconnect()
     }
 
     fun pause(millis: Long) = synchronized(lock) {
@@ -58,6 +74,10 @@ class Call {
             lock.wait(left)
         }
         if (cancelled) throw Cancelled()
+    }
+
+    private companion object {
+        const val SILENCE = 5_000L
     }
 }
 
@@ -182,6 +202,7 @@ class Client(
                     if (c.contentType != STREAM) return JSONObject(reader.readText())
                     while (true) {
                         val line = reader.readLine() ?: break
+                        call.heard = System.currentTimeMillis()
                         if (line.isBlank()) continue
                         val event = JSONObject(line)
                         when (event.optString("kind")) {
@@ -201,18 +222,21 @@ class Client(
     }
 
     /**
-     * Запускає завдання агента (`path` і `body`) або приєднується до вже запущеного (`path == null`).
-     * Після обриву зв'язку підключається знову, бо завдання триває на сервері.
+     * Запускає завдання агента чи відповідь чату (`path` і `body`) або приєднується до вже запущеного (`path == null`).
+     * Після обриву зв'язку підключається знову, бо сервер працює далі.
      */
-    fun runAgent(
-        user: String, requestId: String, path: String?, body: JSONObject?, call: Call, update: (JSONObject) -> Unit,
+    fun runJob(
+        user: String, requestId: String, agent: Boolean, path: String?, body: JSONObject?, call: Call, update: (JSONObject) -> Unit,
     ): JSONObject {
         var started = path == null
         var lost: IOException? = null
         if (path != null) {
             try {
                 return stream(path, JSONObject(body.toString()).put("request_id", requestId), call) {
-                    if (it.optString("kind") == "job") started = true
+                    if (it.optString("kind") == "job") {
+                        started = true
+                        call.joined = true
+                    }
                     update(it)
                 }
             } catch (e: ConnectionLost) {
@@ -223,21 +247,22 @@ class Client(
         var delay = 1_000L
         while (true) {
             if (lost != null) {
-                update(stage("Зв'язок втрачено, завдання триває на сервері. Підключаюся знову…"))
+                update(stage(if (agent) "Зв'язок втрачено, завдання триває на сервері. Підключаюся знову…" else "Зв'язок втрачено. Підключаюся знову, щоб забрати відповідь…"))
                 call.pause(delay)
                 delay = (delay * 2).coerceAtMost(15_000)
             }
             try {
                 val state = get(job, call)
-                if (state.optString("state") == "saved" && started) return state.getJSONObject("result")
+                if (agent && state.optString("state") == "saved" && started) return state.getJSONObject("result")
                 if (state.optString("request_id") != requestId) {
-                    throw ServerError(lost?.message ?: "Завдання більше немає на сервері")
+                    throw ServerError(lost?.message ?: if (agent) "Завдання більше немає на сервері" else "Цієї відповіді вже немає на сервері")
                 }
                 when (state.optString("state")) {
                     "done" -> return state.getJSONObject("result")
                     "error" -> throw ServerError(state.optString("error", "Помилка сервера"))
                 }
                 delay = 1_000
+                call.joined = true
                 return stream(job, null, call, update)
             } catch (e: ConnectionLost) {
                 lost = e
