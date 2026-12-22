@@ -87,7 +87,18 @@ cargo xtask help          # усі параметри (--no-gui, --train, --no-a
 
 У теці: `kerno`, `kerno-gui`, `kerno-tools`, `kerno.toml` (з `kerno.toml.example`, пошук увімкнено),
 `configs/`, порожні `models/` і `data/`, `start.sh` (сервер + вікно чату), `server.sh` (лише сервер),
-`install-shortcut.sh` (додає Kerno з іконкою до меню програм) і README із запуском. Моделі не включаються: їх кладуть у `models/`, кожну в окрему підтеку.
+`install-shortcut.sh` (додає Kerno з іконкою до меню програм), `autostart.sh`, `update.sh` і README із запуском. Моделі не включаються: їх кладуть у `models/`, кожну в окрему підтеку.
+
+### Автозапуск і оновлення
+
+У теці образу (Linux із systemd):
+
+```bash
+./autostart.sh --lan      # сервер стартує разом із комп'ютером; --status — стан і код, --remove — вимкнути
+./update.sh               # git pull, збірка з тими самими параметрами й перезапуск сервера
+```
+
+Поки модель відповідає, комп'ютер не засинає через бездіяльність. Докладніше: [`packaging/README.md`](packaging/README.md).
 
 ### Android-додаток в образі
 

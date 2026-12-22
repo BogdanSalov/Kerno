@@ -42,6 +42,7 @@ use axum::extract::{Query, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 
 mod access;
+mod awake;
 mod files;
 mod github;
 mod jobs;
@@ -944,6 +945,11 @@ async fn agent_resume(
     Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?)
 }
 
+/// Чи можна зараз перезапустити сервер, не обірвавши відповіді: це питає update.sh.
+async fn activity(State(st): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({ "active": st.jobs.active() }))
+}
+
 async fn agent_stop(State(st): State<AppState>, Json(r): Json<UserReq>) -> impl IntoResponse {
     Json(serde_json::json!({ "stopped": st.jobs.stop(&r.user_id) }))
 }
@@ -1388,7 +1394,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let jobs = Arc::new(jobs::Jobs::default());
+    let jobs = Arc::new(jobs::Jobs::new(awake::Awake::system()));
     // Відкриті маршрути: сторінка чату без даних, перевірка й упізнавання сервера.
     let open = Router::new()
         .route(
@@ -1417,6 +1423,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/agent/stop", post(agent_stop))
         .route("/api/agent/undo", post(agent_undo))
         .route("/api/agent/job", get(agent_job))
+        .route("/api/activity", get(activity))
         .route("/api/agent/tool", post(agent_tool))
         .route("/api/files", get(files::list).delete(files::remove)
             .post(files::upload).layer(axum::extract::DefaultBodyLimit::max(kerno::agent::docs::MAX_FILE as usize)))

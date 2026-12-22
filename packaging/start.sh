@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 # Запуск Kerno: сервер у фоні + вікно чату. Закрили вікно — сервер (і SearXNG) зупиняються.
+# Якщо сервер уже працює (наприклад, через ./autostart.sh), відкривається лише вікно, а сервер лишається.
 # Параметри передаються серверу: ./start.sh --threads 6
 set -uo pipefail
-cd "$(dirname "$(readlink -f "$0")")"
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+. ./common.sh
 
-PORT="${KERNO_PORT:-8080}"
+if service_active || kerno_running; then
+    [ $# -eq 0 ] || echo "Сервер уже працює, тому параметри «$*» не застосовано. Для автозапуску їх задають так: ./autostart.sh $*" >&2
+    if service_active && ! wait_for_service; then
+        echo "Сервер зупинився. Журнал: journalctl --user -u kerno" >&2
+        exit 1
+    fi
+    exec ./kerno-gui --server "http://127.0.0.1:$PORT"
+fi
+
 mkdir -p data
 ./kerno --settings kerno.toml --port "$PORT" "$@" > >(tee -a data/server.log) 2>&1 &
 SERVER=$!
