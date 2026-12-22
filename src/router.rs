@@ -15,38 +15,85 @@ pub struct Route {
     pub reasons: Vec<String>,
     /// Запиту потрібні свіжі дані з інтернету (або в ньому є посилання).
     pub needs_web: bool,
+    pub web: WebNeed,
 }
 
-const WEB_WORDS: &[&str] = &[
-    "знайди",
-    "пошукай",
-    "загугли",
-    "погугли",
-    "в інтернеті",
-    "в мережі",
-    "новин",
-    "сьогодні",
-    "зараз",
-    "поточн",
-    "останні",
-    "останній",
-    "свіж",
-    "курс ",
-    "курс валют",
-    "погода",
-    "прогноз",
-    "ціна",
-    "скільки коштує",
-    "хто виграв",
-    "розклад",
-    "search",
-    "google",
-    "news",
-    "latest",
-    "today",
-    "weather",
-    "price",
+/// Чи потрібен запиту інтернет. Прапорець «Пошук в інтернеті» лише дозволяє пошук, а вирішує роутер.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebNeed {
+    /// Розмова, прохання щось запам'ятати, написати чи порахувати, питання про самого користувача.
+    No,
+    /// Питання про факт: пошук зробить відповідь надійнішою, якщо людина його дозволила.
+    Useful,
+    /// У повідомленні є посилання: читаємо саме його, без пошуку.
+    Link,
+    /// Свіжі дані або пряме прохання пошукати.
+    Needed,
+}
+
+/// Пряме прохання пошукати.
+const SEARCH_WORDS: &[&str] = &["пошукай", "загугли", "погугли", "в інтернеті", "у інтернеті", "в мережі", "search the web", "google"];
+
+/// Відповідь на таке швидко старіє.
+const FRESH_WORDS: &[&str] = &[
+    "новин", "погод", "прогноз", "курс валют", "курс долар", "курс євро", "курс гривні", "курс біткоїн", "ціна ", "ціни ", "скільки коштує", "хто виграв",
+    "розклад", "news", "latest", "weather", "price",
 ];
+
+/// Ці слова просять свіжих даних лише в питанні: «я сьогодні втомився» шукати не треба.
+const NOW_WORDS: &[&str] = &["сьогодні", "зараз", "поточн", "останні", "свіж", "today", "current"];
+
+const FACT_WORDS: &[&str] = &["коли", "хто", "де", "скільки", "який", "яка", "яке", "які", "якого", "якому", "якій", "що", "when", "who", "where", "which", "what", "how many"];
+
+/// Робота з текстом, який уже є в людини або якого ще немає.
+const WRITING: &[&str] = &["переклади", "виправ", "напиши", "склади", "придумай", "перефразуй", "скороти", "перекажи", "порадь", "translate", "write", "fix"];
+
+const ABOUT_CHAT: &[&str] = &[
+    "я", "мене", "мені", "мій", "моя", "моє", "мої", "моїх", "мого", "моєї", "ти", "тебе", "тобі", "твій", "твоя", "твоє", "твої", "ми", "нас", "ви", "вас", "i", "my", "me", "you", "your",
+];
+
+pub fn web_need(query: &str) -> WebNeed {
+    let words: Vec<String> = query.split_whitespace().map(crate::agent::when::normalize).filter(|w| !w.is_empty()).collect();
+    let text = format!(" {} ", words.join(" "));
+    // Початок слова: «погод» не має збігтися з «нагодуй», а «google» — з адресою.
+    let has = |options: &[&str]| options.iter().any(|w| text.contains(&format!(" {w}")));
+    if words.first().is_some_and(|w| w.starts_with("запам'ятай") || w == "запамятай" || w == "remember") {
+        return WebNeed::No;
+    }
+    if has(SEARCH_WORDS) {
+        return WebNeed::Needed;
+    }
+    if query.contains("http://") || query.contains("https://") {
+        return WebNeed::Link;
+    }
+    let first = words.first().map(String::as_str).unwrap_or_default();
+    let personal = words.iter().any(|w| ABOUT_CHAT.contains(&w.as_str()));
+    let asks = query.contains('?') || words.iter().take(3).any(|w| FACT_WORDS.contains(&w.as_str())) || text.contains(" how many ");
+    let work = WRITING.iter().any(|w| first.starts_with(w)) || route_role(query, false, false) == Role::Code;
+    // «Мене звати Богдан, мені подобається прогноз погоди» — розповідь про себе, а не запит.
+    if work || (personal && !asks) {
+        return WebNeed::No;
+    }
+    if has(FRESH_WORDS) {
+        return WebNeed::Needed;
+    }
+    let lookup = ["знайди", "search", "find"].contains(&first);
+    if personal || !(asks || lookup) {
+        return WebNeed::No;
+    }
+    if lookup || has(NOW_WORDS) {
+        return WebNeed::Needed;
+    }
+    let concept = ["що таке", "що означає", "що значить", "що робити", "що краще", "what is a ", "what does", "how to"].iter().any(|p| text.starts_with(&format!(" {p}")));
+    let small_talk = ["як справи", "що нового", "що робиш", "хто там"].iter().any(|p| text.contains(p));
+    let fact = words.iter().take(3).any(|w| FACT_WORDS.contains(&w.as_str())) || text.contains(" how many ");
+    let sum = text.contains(" скільки буде ");
+    if !fact || concept || small_talk || sum || crate::agent::dispatch::is_follow_up(query) {
+        return WebNeed::No;
+    }
+    WebNeed::Useful
+}
 
 const HARD_WORDS: &[&str] = &[
     "чому",
@@ -107,19 +154,12 @@ pub fn route(query: &str) -> Route {
         reasons.push("є код".into());
     }
 
-    let mut needs_web = false;
-    let web_hits: Vec<&str> = WEB_WORDS
-        .iter()
-        .copied()
-        .filter(|w| q.contains(w))
-        .collect();
-    if !web_hits.is_empty() {
-        needs_web = true;
-        reasons.push(format!("потрібен пошук: {}", web_hits.join(", ")));
-    }
-    if q.contains("http://") || q.contains("https://") {
-        needs_web = true;
-        reasons.push("є посилання".into());
+    let web = web_need(query);
+    match web {
+        WebNeed::No => {}
+        WebNeed::Useful => reasons.push("питання про факт".into()),
+        WebNeed::Link => reasons.push("є посилання".into()),
+        WebNeed::Needed => reasons.push("потрібен пошук".into()),
     }
 
     let complexity = if score >= 2 {
@@ -131,7 +171,8 @@ pub fn route(query: &str) -> Route {
         complexity,
         score,
         reasons,
-        needs_web,
+        needs_web: matches!(web, WebNeed::Link | WebNeed::Needed),
+        web,
     }
 }
 
@@ -154,6 +195,30 @@ mod tests {
             route("Скільки буде 17*23+4?").complexity,
             Complexity::Complex
         );
+    }
+
+    #[test]
+    fn search_starts_only_when_the_message_needs_it() {
+        for (need, messages) in [
+            (WebNeed::No, &[
+                "запам'ятай що я живу в Дніпрі мені 25 років і мене звати Богдан", "Запам’ятай, що сьогодні я купив новий ноутбук за 30000",
+                "Привіт!", "Привіт, як справи?", "Дякую", "Як мене звати?", "Скільки мені років?", "Де я живу?", "Хто ти?", "Я сьогодні дуже втомився",
+                "Напиши вірш про зиму", "Переклади англійською: яка сьогодні погода", "Поясни, чому небо синє", "Що таке рекурсія?", "Скільки буде 17*23+4?",
+                "Виправ помилку компіляції в main.rs", "А в якому році?", "Мене звати Богдан, мені 25 років",
+            ][..]),
+            (WebNeed::Useful, &[
+                "Коли коронували Вільгельма Завойовника королем Англії", "Хто написав «Тіні забутих предків»?", "Скільки людей живе у Львові?", "Яка висота Говерли?",
+            ]),
+            (WebNeed::Needed, &[
+                "яка сьогодні погода", "Яка погода у мене в місті?", "Пошукай рецепт борщу", "Які останні новини?", "Курс долара", "Знайди розклад потягів Дніпро — Київ",
+                "Скільки коштує iPhone 17?", "Хто зараз президент Франції?",
+            ]),
+            (WebNeed::Link, &["Перекажи https://example.com/page"]),
+        ] {
+            for message in messages {
+                assert_eq!(web_need(message), need, "{message}");
+            }
+        }
     }
 }
 

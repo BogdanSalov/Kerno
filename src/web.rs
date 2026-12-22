@@ -6,23 +6,22 @@
 //! Як це працює в діалозі:
 //! 1. роутер ([`crate::router`]) помічає, що запиту потрібні свіжі дані або в ньому є посилання;
 //! 2. робиться пошук, завантажуються кілька перших сторінок (і посилання з повідомлення);
-//! 3. текст ріжеться на уривки, найрелевантніші за ембедінгом ідуть у модель як memory tokens
-//!    (той самий cross-attention, що й для фактів пам'яті), а джерела показуються в чаті.
+//! 3. `sources` вибирає з тексту речення, що відповідають на запит, і прибирає повтори; модель
+//!    читає лише їх, а перелік джерел під відповіддю показує програма.
 //!
 //! Безпека: завантажуються лише http(s); адреси в локальній мережі й localhost заборонені
 //! (захист від SSRF), якщо не задано `allow_private`; розмір і час відповіді обмежені.
 
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::memory::embed_text;
-use crate::tensor::cosine;
+use crate::sources::{self, Kind, Text};
 
 #[derive(Clone, Debug)]
 pub struct WebConfig {
@@ -74,8 +73,12 @@ pub struct Passage {
 pub struct WebResult {
     pub query: String,
     pub hits: Vec<SearchHit>,
+    /// Що читає модель: уривок n узято з `hits[n]`, і на нього вказує номер `[n + 1]` у відповіді.
     pub passages: Vec<Passage>,
     pub errors: Vec<String>,
+    /// Скільки тривали пошук і завантаження сторінок.
+    #[serde(default)]
+    pub millis: u64,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +87,8 @@ struct SearxResponse {
     results: Vec<SearchHit>,
 }
 
+/// Скільки різних сторінок потрапляє у відповідь.
+const MAX_SOURCES: usize = 4;
 const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct WebClient {
@@ -129,7 +134,7 @@ fn is_private(ip: IpAddr) -> bool {
     }
 }
 
-/// Видимий текст HTML-сторінки без скриптів, стилів і навігації.
+/// Видимий текст HTML-сторінки без скриптів, стилів і навігації, по рядку на абзац.
 pub fn html_to_text(html: &str) -> (String, String) {
     let doc = Html::parse_document(html);
     let title = Selector::parse("title")
@@ -141,7 +146,12 @@ pub fn html_to_text(html: &str) -> (String, String) {
     let skip = [
         "script", "style", "noscript", "nav", "header", "footer", "aside", "form", "svg",
     ];
+    let blocks = [
+        "p", "div", "li", "tr", "br", "section", "article", "table", "ul", "ol", "dl", "dt", "dd", "blockquote", "pre",
+        "h1", "h2", "h3", "h4", "h5", "h6", "figure", "figcaption", "main", "body",
+    ];
     let mut out = String::new();
+    let mut block = None;
     if let Some(root) = doc.select(&body_sel).next() {
         for node in root.descendants() {
             if let Some(t) = node.value().as_text() {
@@ -153,14 +163,21 @@ pub fn html_to_text(html: &str) -> (String, String) {
                 if !hidden {
                     let t = t.trim();
                     if !t.is_empty() {
-                        out.push_str(t);
-                        out.push(' ');
+                        // Заголовок і абзац без крапки між ними не мають злитися в одне речення.
+                        let own = node.ancestors()
+                            .find(|a| a.value().as_element().is_some_and(|e| blocks.contains(&e.name())))
+                            .map(|a| a.id());
+                        if own != block && !out.is_empty() {
+                            out.push('\n');
+                        }
+                        block = own;
+                        out.extend(t.split_whitespace().flat_map(|w| [w, " "]));
                     }
                 }
             }
         }
     }
-    (title, out.split_whitespace().collect::<Vec<_>>().join(" "))
+    (title, out.lines().map(str::trim).collect::<Vec<_>>().join("\n"))
 }
 
 /// Ріже текст на уривки ~`size` символів по межах речень.
@@ -304,19 +321,20 @@ impl WebClient {
         )
     }
 
-    /// Пошук + завантаження сторінок + відбір найрелевантніших уривків.
-    pub fn research(&self, query: &str, extra_urls: &[String], top_passages: usize) -> WebResult {
-        self.research_with_search(query, extra_urls, top_passages, false)
+    /// Пошук + завантаження сторінок + відбір речень, не більше `budget` символів.
+    pub fn research(&self, query: &str, extra_urls: &[String], budget: usize) -> WebResult {
+        self.research_with_search(query, extra_urls, budget, false)
     }
 
     pub(crate) fn research_with_search(
-        &self, query: &str, extra_urls: &[String], top_passages: usize, force_search: bool,
+        &self, query: &str, extra_urls: &[String], budget: usize, force_search: bool,
     ) -> WebResult {
         let mut res = WebResult {
             query: query.to_string(),
             ..Default::default()
         };
-        let mut docs: Vec<(String, String)> = Vec::new(); // (url, текст)
+        let started = Instant::now();
+        let mut texts: Vec<Text> = Vec::new();
         for u in extra_urls {
             match self.fetch(u) {
                 Ok((title, text)) => {
@@ -325,7 +343,7 @@ impl WebClient {
                         url: u.clone(),
                         snippet: text.chars().take(200).collect(),
                     });
-                    docs.push((u.clone(), text));
+                    texts.push(Text { url: u.clone(), text, kind: Kind::Link });
                 }
                 Err(e) => res.errors.push(format!("{u}: {e:#}")),
             }
@@ -335,42 +353,22 @@ impl WebClient {
                 Ok(hits) => {
                     for h in &hits {
                         if !h.snippet.is_empty() {
-                            docs.push((h.url.clone(), format!("{}. {}", h.title, h.snippet)));
+                            texts.push(Text { url: h.url.clone(), text: h.snippet.clone(), kind: Kind::Snippet });
                         }
                     }
                     for h in hits.iter().take(self.cfg.fetch_pages) {
                         match self.fetch(&h.url) {
-                            Ok((_, text)) => docs.push((h.url.clone(), text)),
+                            Ok((_, text)) => texts.push(Text { url: h.url.clone(), text, kind: Kind::Page }),
                             Err(e) => res.errors.push(format!("{}: {e:#}", h.url)),
                         }
                     }
-                    for hit in hits {
-                        if !res.hits.iter().any(|current| current.url == hit.url) {
-                            res.hits.push(hit);
-                        }
-                    }
+                    res.hits.extend(hits);
                 }
                 Err(e) => res.errors.push(format!("пошук: {e:#}")),
             }
         }
-        let q = embed_text(query, 256);
-        let mut passages: Vec<Passage> = docs
-            .iter()
-            .flat_map(|(url, text)| {
-                chunk_text(text, 400)
-                    .into_iter()
-                    .map(move |c| (url.clone(), c))
-            })
-            .filter(|(_, c)| c.chars().count() > 40)
-            .map(|(url, text)| {
-                let score = cosine(&q, &embed_text(&text, 256));
-                Passage { text, url, score }
-            })
-            .collect();
-        passages.sort_by(|a, b| b.score.total_cmp(&a.score));
-        passages.dedup_by(|a, b| a.text == b.text);
-        passages.truncate(top_passages);
-        res.passages = passages;
+        res.passages = sources::select(query, &mut res.hits, &texts, budget, MAX_SOURCES);
+        res.millis = started.elapsed().as_millis() as u64;
         res
     }
 }
@@ -417,7 +415,7 @@ mod tests {
             ..Default::default()
         };
         let c = WebClient::new(cfg.clone()).unwrap();
-        let r = c.research("столиця України Київ", &[], 3);
+        let r = c.research("столиця України Київ", &[], 900);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.hits.len(), 1);
         assert!(
@@ -431,7 +429,7 @@ mod tests {
             .all(|p| !p.text.contains("var x") && !p.text.contains("меню")));
 
         let with_link = c.research_with_search(
-            "столиця України Київ", &[format!("{base}/other")], 3, true,
+            "столиця України Київ", &[format!("{base}/other")], 900, true,
         );
         assert!(with_link.errors.is_empty(), "{:?}", with_link.errors);
         assert!(with_link.hits.iter().any(|h| h.url == format!("{base}/page")));

@@ -58,6 +58,14 @@ pub struct GenParams<'a> {
     pub k: usize,
     /// Вимикати draft-модель, якщо з нею повільніше, ніж без неї (заміряється на ходу).
     pub adaptive: bool,
+    /// Чи вистачить уже написаного: модель зупиняється, ніби сама закінчила відповідь.
+    pub enough: Option<&'a dyn Fn(&[u32]) -> bool>,
+}
+
+impl GenParams<'_> {
+    fn enough(&self, out: &[u32]) -> bool {
+        self.enough.is_some_and(|enough| enough(out))
+    }
 }
 
 const MAX_K: usize = 6;
@@ -91,6 +99,10 @@ pub fn generate(
             }
             out.push(t);
             crate::progress::tokens(&out);
+            stats.finished = p.enough(&out);
+            if stats.finished {
+                break;
+            }
             logits = model.feed_lora(state, &[t], lora);
             stats.passes += 1;
         }
@@ -150,6 +162,10 @@ pub fn generate(
                 }
                 out.push(t);
                 crate::progress::tokens(&out);
+                stats.finished = p.enough(&out);
+                if stats.finished {
+                    break;
+                }
                 logits = model.feed_lora(state, &[t], lora);
                 stats.passes += 1;
             }
@@ -196,7 +212,8 @@ pub fn generate(
                 acc += 1;
                 out.push(t);
                 crate::progress::tokens(&out);
-                if out.len() >= p.max_new {
+                stats.finished = p.enough(&out);
+                if stats.finished || out.len() >= p.max_new {
                     stats.accepted += acc;
                     state.truncate(base + 1 + acc);
                     break 'gen;
@@ -228,6 +245,10 @@ pub fn generate(
         }
         out.push(t);
         crate::progress::tokens(&out);
+        stats.finished = p.enough(&out);
+        if stats.finished {
+            break;
+        }
         pending = t;
     }
     (out, stats)

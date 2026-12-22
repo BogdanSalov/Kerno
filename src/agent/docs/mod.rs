@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::code::CodeConfig;
 use super::tools::{clip, MAX_OBSERVATION};
-use super::when::normalize;
+use crate::rank::{bm25, stems};
 use crate::web::chunk_text;
 pub use extract::{check, Document, MAX_FILE};
 use extract::{EXTENSIONS, TABLES};
@@ -110,30 +110,6 @@ fn open(path: &Path) -> Result<Arc<Document>> {
     Ok(doc)
 }
 
-const STOP: &[&str] = &[
-    "що", "як", "які", "який", "яка", "яке", "це", "цей", "ця", "цьому", "той", "для", "про", "або", "але", "при", "над", "під", "від",
-    "чи", "коли", "де", "хто", "мене", "мені", "мій", "його", "він", "вона", "вони", "буде", "було", "був", "була", "бути", "так", "також",
-    "скільки", "знайди", "покажи", "скажи", "поясни", "напиши", "прочитай", "документ", "документі", "документа", "документу", "файл", "файлі",
-    "файлу", "the", "and", "for", "what", "with", "from", "this", "that", "are", "is",
-];
-
-/// Груба основа слова: початок без кінцевих голосних, спільний для відмінків
-/// («договір» і «договору» ділять «догов», «плата» й «плату» — «плат»).
-pub(crate) fn stems(text: &str) -> Vec<String> {
-    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '’' | 'ʼ')))
-        .map(normalize)
-        .filter(|w| w.chars().any(char::is_numeric) || (w.chars().count() > 2 && !STOP.contains(&w.as_str())))
-        .map(|w| if w.chars().any(char::is_numeric) { w } else {
-            // Чергування «Київ — Києва», «Львів — Львова», «рік — року» зводимо до однієї літери.
-            let mut stem: Vec<char> = w.replace('\'', "").replace('ї', "є").replace('і', "о").chars().take(5).collect();
-            while stem.len() > 2 && stem.last().is_some_and(|c| "аеиіїоуюяєйь".contains(*c)) {
-                stem.pop();
-            }
-            stem.into_iter().collect()
-        })
-        .collect()
-}
-
 struct Chunk<'d> {
     file: &'d str,
     place: &'d str,
@@ -143,23 +119,8 @@ struct Chunk<'d> {
 
 /// Уривки, найближчі до запиту, за BM25.
 fn best<'c, 'd>(chunks: &'c [Chunk<'d>], query: &str) -> Vec<&'c Chunk<'d>> {
-    let terms: HashSet<String> = stems(query).into_iter().collect();
-    let average = chunks.iter().map(|c| c.stems.len()).sum::<usize>().max(1) as f64 / chunks.len().max(1) as f64;
-    let mut frequency: HashMap<&str, usize> = HashMap::new();
-    for chunk in chunks {
-        for stem in chunk.stems.iter().map(String::as_str).collect::<HashSet<_>>() {
-            *frequency.entry(stem).or_default() += 1;
-        }
-    }
-    let mut scored: Vec<(f64, usize)> = chunks.iter().enumerate().filter_map(|(i, chunk)| {
-        let score: f64 = terms.iter().map(|term| {
-            let tf = chunk.stems.iter().filter(|s| *s == term).count() as f64;
-            let df = frequency.get(term.as_str()).copied().unwrap_or(0) as f64;
-            let idf = (1.0 + (chunks.len() as f64 - df + 0.5) / (df + 0.5)).ln();
-            idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * chunk.stems.len() as f64 / average))
-        }).sum();
-        (score > 0.0).then_some((score, i))
-    }).collect();
+    let scores = bm25(&chunks.iter().map(|c| c.stems.as_slice()).collect::<Vec<_>>(), query);
+    let mut scored: Vec<(f64, usize)> = scores.into_iter().zip(0..).filter(|(score, _)| *score > 0.0).collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, i)| &chunks[i]).collect()
 }

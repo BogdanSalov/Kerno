@@ -12,6 +12,7 @@
 //! - [`pipeline`]: повний цикл обробки запиту;
 //! - [`agent`]: агент ReAct з інструментами й constrained decoding;
 //! - [`checkpoint`]: завантаження навчених ваг;
+//! - `sources`: відбір речень із вебджерел і перелік джерел без моделі;
 //! - [`models`]: каталог моделей з kerno.toml і перемикання на льоту;
 //! - [`projects`]: проєкти агента за назвою, теки для них створює сервер;
 //! - `train` (feature `train`): BPE, модель на candle, претрейн, дистиляція, SFT.
@@ -35,9 +36,11 @@ pub mod pipeline;
 pub mod pool;
 pub mod projects;
 pub mod quant;
+mod rank;
 pub mod router;
 pub mod searxng;
 pub mod sessions;
+mod sources;
 pub mod speculative;
 pub mod ssm;
 mod storage;

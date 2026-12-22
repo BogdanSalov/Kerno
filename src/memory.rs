@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::docs::stems;
+use crate::rank::stems;
 use crate::tensor::cosine;
 
 /// Початок ключа фактів, які зберіг агент, а не [`extract_facts`].
@@ -178,18 +178,48 @@ pub fn extract_facts(user_text: &str) -> Vec<(String, String, bool)> {
         if HYPOTHETICAL.iter().any(|h| low.contains(h)) {
             continue; // гіпотетичне — не записуємо
         }
-        for &(pat, key, multi) in PATTERNS {
-            // Лише з початку слова: у «реалізація з циклом» немає «я з ».
-            let found = low.match_indices(pat).any(|(i, _)| !low[..i].ends_with(char::is_alphanumeric));
-            if found {
-                if key == "age" && !AGE.is_match(&low) {
-                    continue; // «мені …» — лише якщо далі вік
-                }
-                let text = s.trim_end_matches(['.', '!']).to_string();
-                out.push((key.to_string(), text, multi));
-                break;
-            }
+        let mut found: Vec<(usize, &str, bool)> = PATTERNS.iter().filter_map(|&(pat, key, multi)| {
+            let pos = if key == "age" {
+                // «мені …» — лише якщо далі вік.
+                let age = AGE.find(&low)?;
+                age.start() + age.as_str().find(pat)?
+            } else {
+                // Лише з початку слова: у «реалізація з циклом» немає «я з ».
+                low.match_indices(pat).map(|(i, _)| i).find(|&i| !low[..i].ends_with(char::is_alphanumeric))?
+            };
+            Some((pos, key, multi))
+        }).collect();
+        // «Я живу в Дніпрі, мені 25 років і мене звати Богдан» — три факти: кожен має оновлюватися окремо.
+        found.sort_by_key(|f| f.0);
+        if low.len() != s.len() {
+            found.truncate(1); // позиції в малих літерах не збігаються з оригіналом
         }
+        for (i, &(pos, key, multi)) in found.iter().enumerate() {
+            let start = if i == 0 { 0 } else { pos };
+            let end = found.get(i + 1).map_or(s.len(), |next| next.0);
+            let mut text = s[start..end].trim_end_matches(['.', '!', ',', ';', ' ']);
+            if end < s.len() {
+                for joint in [" і", " й", " та", " а", " а також", " and"] {
+                    text = text.strip_suffix(joint).unwrap_or(text).trim_end_matches([',', ' ']);
+                }
+            }
+            out.push((key.to_string(), text.to_string(), multi));
+        }
+    }
+    out
+}
+
+/// Факти з прохання «запам'ятай, що…»: відомі види окремо, а решта тексту (None) — як є.
+pub fn facts_to_keep(text: &str) -> Vec<(Option<(String, bool)>, String)> {
+    let known = extract_facts(text);
+    let mut rest = text.to_owned();
+    for (_, fact, _) in &known {
+        rest = rest.replacen(fact.as_str(), "", 1);
+    }
+    let rest = if known.is_empty() { text } else { rest.trim_matches(|c: char| !c.is_alphanumeric()) };
+    let mut out: Vec<_> = known.into_iter().map(|(key, fact, multi)| (Some((key, multi)), fact)).collect();
+    if out.is_empty() || rest.split_whitespace().count() >= 3 {
+        out.push((None, rest.to_owned()));
     }
     out
 }
@@ -361,6 +391,22 @@ mod tests {
         assert!(r[0].text.contains("Богдан"), "{r:?}");
         let r = m.retrieve("Де я живу?", 1);
         assert!(r[0].text.contains("Києві"), "{r:?}");
+    }
+
+    #[test]
+    fn one_sentence_may_hold_several_facts() {
+        let mut m = MemoryStore::new(256);
+        write_all(&mut m, "я живу в Дніпрі мені 25 років і мене звати Богдан");
+        let facts: Vec<_> = m.facts.iter().map(|f| (f.key.as_str(), f.text.as_str())).collect();
+        assert_eq!(facts, [("city", "я живу в Дніпрі"), ("age", "мені 25 років"), ("name", "мене звати Богдан")]);
+        write_all(&mut m, "Я живу у Києві.");
+        assert_eq!(m.facts.len(), 3, "нове місто замінює лише старе місто");
+        assert!(m.facts.iter().all(|f| !f.text.contains("Дніпрі")));
+        assert_eq!(extract_facts("Мені подобається Rust 2021")[0].0, "likes");
+
+        let kept = facts_to_keep("мене звати Богдан. Пароль від Wi-Fi на холодильнику");
+        assert_eq!(kept[1], (None, "Пароль від Wi-Fi на холодильнику".into()));
+        assert_eq!(facts_to_keep("код 10.5 від дверей"), [(None, "код 10.5 від дверей".into())]);
     }
 
     #[test]
