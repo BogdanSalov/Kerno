@@ -42,6 +42,8 @@ pub struct RolesConfig {
     pub code: Option<(String, HfOptions)>,
     /// Тека моделей: з неї можна вибрати будь-яку HF-модель для окремого повідомлення.
     pub models_dir: Option<PathBuf>,
+    /// Параметри для моделей, вибраних з `models_dir` (`dir` підставляється).
+    pub hf_template: HfOptions,
     pub keep_loaded: KeepLoaded,
     /// Корінь LoRA-адаптерів: `<root>/<модель>/<користувач>/`. None — `EngineConfig::adapters_dir`.
     pub adapters_root: Option<PathBuf>,
@@ -183,6 +185,11 @@ impl HfPool {
 
     pub fn role_slot(&self, role: Role) -> Option<usize> {
         self.slots.iter().position(|s| s.role == Some(role))
+    }
+
+    /// Модель, яка відповідала останньою (навіть якщо її вже вивантажено).
+    pub fn last_used(&self) -> Option<usize> {
+        (0..self.slots.len()).filter(|&i| self.slots[i].last_used > 0).max_by_key(|&i| self.slots[i].last_used)
     }
 
     pub fn add(&mut self, name: String, opts: HfOptions, role: Option<Role>) -> usize {

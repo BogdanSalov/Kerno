@@ -232,6 +232,7 @@ fn roles_routing_and_hf_lora_end_to_end() {
             chat_name: "chat-m".into(),
             code: Some(("code-m".into(), code_opts)),
             models_dir: None,
+            hf_template: HfOptions::default(),
             keep_loaded: KeepLoaded::One,
             adapters_root: Some(work.join("adapters")),
         },
@@ -293,6 +294,67 @@ fn roles_routing_and_hf_lora_end_to_end() {
     for d in [chat_dir, code_dir, work] {
         let _ = std::fs::remove_dir_all(d);
     }
+}
+
+/// Рушій із вбудованою моделлю і текою, де лежать готові моделі `names`.
+fn builtin_engine(work: &Path, names: &[&str]) -> Engine {
+    let models = work.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    for name in names {
+        std::fs::rename(model_dir(&format!("builtin-{}-{name}", work.file_name().unwrap().to_string_lossy())), models.join(name)).unwrap();
+    }
+    let roles = kerno::pool::RolesConfig {
+        models_dir: Some(models),
+        hf_template: HfOptions { max_new: 8, quant: kerno::hf::HfQuant::None, ..Default::default() },
+        ..Default::default()
+    };
+    engine_with(work, None, roles)
+}
+
+#[test]
+fn model_can_be_chosen_per_message_when_server_started_with_builtin() {
+    let work = tempfile::tempdir().unwrap();
+    let mut e = builtin_engine(work.path(), &["alpha", "beta"]);
+    assert!(e.info().agent.available);
+
+    // Моделей кілька і жодної не вибрано: людина бачить, з чого вибрати.
+    for error in [
+        e.chat("u", "Hello").unwrap_err(),
+        e.chat_with("u", "Hello", Some("chat")).unwrap_err(),
+        e.agent("u", "Describe the number two").unwrap_err(),
+    ] {
+        let error = error.to_string();
+        assert!(error.contains("alpha, beta") && error.contains("default_model = \"alpha\""), "{error}");
+    }
+
+    let chosen = e.chat_with("u", "Hello", Some("beta")).unwrap();
+    assert_eq!(chosen.model.as_deref(), Some("beta"));
+    assert!(chosen.stats.generated_tokens <= 8);
+    // «Авто» далі відповідає вибраною моделлю, а гібрид лишається доступним за явним вибором.
+    assert_eq!(e.chat("u", "Hello").unwrap().model.as_deref(), Some("beta"));
+    assert_eq!(e.chat_with("u", "Hello", Some(kerno::models::BUILTIN)).unwrap().model, None);
+    let agent = e.agent_with("u", "Describe the number two", Some("alpha")).unwrap();
+    assert_eq!(agent.model.as_deref(), Some("alpha"));
+
+    // Завдання на вибраній моделі продовжується й після перезапуску сервера.
+    assert!(agent.resumable, "{:?}: {}", agent.status, agent.answer);
+    drop(e);
+    let mut e = builtin_engine(work.path(), &[]);
+    let resumed = e.agent_resume("u", &agent.run_id).unwrap();
+    assert_eq!(resumed.model.as_deref(), Some("alpha"));
+    assert!(!resumed.answer.contains("не знайдено"), "{}", resumed.answer);
+}
+
+#[test]
+fn auto_uses_the_only_model_when_server_started_with_builtin() {
+    let work = tempfile::tempdir().unwrap();
+    let mut e = builtin_engine(work.path(), &["only"]);
+    assert_eq!(e.chat("u", "Hello").unwrap().model.as_deref(), Some("only"));
+
+    let empty = tempfile::tempdir().unwrap();
+    let mut e = builtin_engine(empty.path(), &[]);
+    assert!(!e.info().agent.available);
+    assert_eq!(e.chat("u", "Hello").unwrap().model, None);
 }
 
 #[test]

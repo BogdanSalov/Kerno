@@ -143,6 +143,23 @@ pub struct HfOptions {
     pub draft: Option<PathBuf>,
 }
 
+/// Ті самі значення, що й типові параметри сервера.
+impl Default for HfOptions {
+    fn default() -> Self {
+        HfOptions {
+            dir: PathBuf::new(),
+            scale: ScaleMode::Auto,
+            sampling: Sampling::default(),
+            system: None,
+            max_new: 2048,
+            quant: HfQuant::default(),
+            max_ctx: 0,
+            kv: KvPrecision::default(),
+            draft: None,
+        }
+    }
+}
+
 /// Скільки чатів тримають KV-кеш одночасно. В інших кеш звільняється (історія лишається,
 /// і при поверненні в чат вона подається в модель заново).
 pub const HOT_CHATS: usize = 3;
@@ -513,7 +530,7 @@ impl Engine {
             roles: self.roles_info(),
             web_available: self.web.is_some(),
             agent: AgentInfo {
-                available: !self.pool.slots.is_empty(),
+                available: !self.pool.slots.is_empty() || (!self.trained && !self.hf_entries().is_empty()),
                 tools: tools::specs(self.web.is_some(), self.cfg.agent.code.is_some()).into_iter()
                     .filter(|tool| crate::agent::AgentProfile::General.allows(tool.name)).collect(),
                 max_steps: self.cfg.agent.limits.max_steps,
@@ -775,30 +792,8 @@ impl Engine {
             Some(r) if r.eq_ignore_ascii_case("chat") => Role::Chat,
             Some(r) if r.eq_ignore_ascii_case("code") => Role::Code,
             Some(name) => {
-                if let Some(i) = self.pool.find(name) {
-                    return Ok(Some((i, self.pool.slots[i].role.unwrap_or(Role::Chat))));
-                }
-                let entry = crate::models::scan(self.cfg.roles.models_dir.as_deref())
-                    .into_iter()
-                    .find(|m| m.name == name)
-                    .ok_or_else(|| anyhow::anyhow!("модель «{name}» не знайдено в теці моделей"))?;
-                anyhow::ensure!(
-                    entry.kind == crate::models::Kind::Hf,
-                    "для окремого повідомлення можна вибрати лише готову модель (HF); «{name}» — {:?}",
-                    entry.kind
-                );
-                let template = self
-                    .cfg
-                    .hf
-                    .clone()
-                    .or_else(|| self.cfg.roles.code.as_ref().map(|c| c.1.clone()))
-                    .ok_or_else(|| anyhow::anyhow!("немає параметрів HF-моделей"))?;
-                let opts = HfOptions {
-                    dir: entry.dir.clone().expect("тека моделі"),
-                    ..template
-                };
-                let i = self.pool.add(entry.name, opts, None);
-                return Ok(Some((i, Role::Chat)));
+                let i = self.named_slot(name)?;
+                return Ok(Some((i, self.pool.slots[i].role.unwrap_or(Role::Chat))));
             }
             None => route_role(text, agent, workspace),
         };
@@ -809,14 +804,62 @@ impl Engine {
                 .role_slot(Role::Code)
                 .or_else(|| self.pool.role_slot(Role::Chat)),
         };
-        // Агенту потрібна готова модель: якщо розмовна — гібрид, беремо модель для коду.
-        let slot = if agent {
-            slot.or_else(|| self.pool.role_slot(Role::Code))
-                .or_else(|| (!self.pool.slots.is_empty()).then_some(0))
-        } else {
-            slot
+        // Агенту потрібна готова модель, а невчений гібрид відповідає випадковим текстом.
+        let slot = match slot {
+            None if agent || !self.trained => self.substitute_slot()?,
+            slot => slot,
         };
         Ok(slot.map(|i| (i, role)))
+    }
+
+    /// Готова модель за іменем: з пулу або з теки моделей.
+    fn named_slot(&mut self, name: &str) -> anyhow::Result<usize> {
+        if let Some(i) = self.pool.find(name) {
+            return Ok(i);
+        }
+        let entry = crate::models::scan(self.cfg.roles.models_dir.as_deref())
+            .into_iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| anyhow::anyhow!("модель «{name}» не знайдено в теці моделей"))?;
+        anyhow::ensure!(
+            entry.kind == crate::models::Kind::Hf,
+            "для окремого повідомлення можна вибрати лише готову модель (HF); «{name}» — {:?}",
+            entry.kind
+        );
+        Ok(self.add_from_dir(entry))
+    }
+
+    /// Додає в пул модель з теки моделей (завантажиться за першого звернення).
+    fn add_from_dir(&mut self, entry: crate::models::ModelEntry) -> usize {
+        let opts = HfOptions {
+            dir: entry.dir.expect("тека моделі"),
+            ..self.cfg.roles.hf_template.clone()
+        };
+        self.pool.add(entry.name, opts, None)
+    }
+
+    /// Готові моделі з теки моделей.
+    fn hf_entries(&self) -> Vec<crate::models::ModelEntry> {
+        let mut list = crate::models::scan(self.cfg.roles.models_dir.as_deref());
+        list.retain(|m| m.kind == crate::models::Kind::Hf);
+        list
+    }
+
+    /// Готова модель, коли основна не задана: остання, що вже відповідала, модель для коду або
+    /// єдина в теці моделей. Якщо їх кілька, вибір лишається людині. None — готових моделей немає.
+    fn substitute_slot(&mut self) -> anyhow::Result<Option<usize>> {
+        if let Some(i) = self.pool.last_used().or_else(|| self.pool.role_slot(Role::Code)) {
+            return Ok(Some(i));
+        }
+        let mut entries = self.hf_entries();
+        anyhow::ensure!(
+            entries.len() <= 1,
+            "не вибрано, яка модель відповідає. Виберіть її у списку «Модель»: {}. \
+             Щоб вибір діяв і після перезапуску, додайте на початок kerno.toml рядок default_model = \"{}\"",
+            entries.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "),
+            entries[0].name
+        );
+        Ok(entries.pop().map(|m| self.add_from_dir(m)))
     }
 
     /// Модель зі слота (довантажується за потреби; кеші K/V вивантажених моделей скидаються).
@@ -1615,7 +1658,7 @@ impl Engine {
         crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Помічник: {}", profile.label())}));
         let (idx, _role) = self.pick_slot(model, task, Some(coding))?.ok_or_else(|| {
             anyhow::anyhow!(
-                "агент працює лише з готовою моделлю (--hf-model): невчена гібридна модель не вміє викликати інструменти"
+                "агент працює лише з готовою моделлю (--hf-model або models_dir у kerno.toml): невчена гібридна модель не вміє викликати інструменти"
             )
         })?;
         let research = Instant::now();
@@ -1940,10 +1983,8 @@ impl Engine {
         web: Option<&WebClient>,
         save: &dyn Fn(&AgentRun, AgentStatus),
     ) -> anyhow::Result<AgentStatus> {
-        let idx = self
-            .pool
-            .find(name)
-            .ok_or_else(|| anyhow::anyhow!("модель {name} більше не доступна"))?;
+        // Після перезапуску вибраної моделі ще немає в пулі.
+        let idx = self.named_slot(name)?;
         if self.pool.slots[idx].bundle.is_none() {
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Завантажується модель {name}…")}));
         }
