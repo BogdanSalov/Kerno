@@ -230,12 +230,36 @@ class Hub(context: Context) {
         reply.stage = "Kerno думає…"
         calls[reply] = call
         changed(chat)
-        background({ client.route(body) }) { result ->
+        val update = { status: String ->
+            main.post {
+                if (calls[reply] === call) {
+                    reply.stage = status
+                    listener?.progress(chat, reply)
+                }
+            }
+            Unit
+        }
+        background({
+            val route = client.route(body)
+            route to route.repo?.let { client.createProject(it, call, update) }
+        }) { result ->
             // Поки сервер вирішував, повідомлення зупинили або чат видалили.
             if (calls[reply] !== call) return@background
             calls -= reply
             reply.live = false
-            result.onSuccess { helper ->
+            result.onSuccess { (route, project) ->
+                if (project != null) {
+                    chat.workspace = project.optString("workspace")
+                    chat.updated = System.currentTimeMillis()
+                    reply.stage = ""
+                    reply.text = project.optString("message")
+                    changed(chat)
+                    listener?.infoChanged()
+                    // Те, що просили зробити з репозиторієм, виконується вже в новому проєкті.
+                    route.task?.let { send(chat, it) }
+                    return@background
+                }
+                val helper = route.helper
                 reply.agent = helper != null
                 if (helper != null) body.put("helper", helper)
                 run(chat, reply, if (helper != null) "/api/agent" else "/api/chat", body)
@@ -362,6 +386,7 @@ class Hub(context: Context) {
             message.stage = ""
             message.error = "Зупинено"
             changed(chat)
+            network.execute(call::cancel)
             return
         }
         val client = current()
