@@ -287,10 +287,16 @@ class Hub(private val context: Context) {
                     chat.updated = System.currentTimeMillis()
                     reply.stage = ""
                     reply.text = project.optString("message")
-                    changed(chat)
+                    val task = route.task
+                    if (task != null) {
+                        // Те, що просили зробити з репозиторієм, виконується вже в новому проєкті. Без changed() між
+                        // запитами: ReplyService зупинилася б, а у згорнутому додатку її не можна запустити знову.
+                        send(chat, task)
+                    } else {
+                        changed(chat)
+                        finished(chat, reply)
+                    }
                     listener?.infoChanged()
-                    // Те, що просили зробити з репозиторієм, виконується вже в новому проєкті.
-                    route.task?.let { send(chat, it) }
                     return@background
                 }
                 val helper = route.helper

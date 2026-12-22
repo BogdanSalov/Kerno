@@ -218,6 +218,7 @@ class Client(
         while (true) {
             try {
                 val answer = json(text("POST", path, body.put("progress", true), call))
+                call.alive = System.currentTimeMillis()
                 if (!answer.optBoolean("pending")) return answer
                 lost = 0
                 update(answer.optString("message"))
