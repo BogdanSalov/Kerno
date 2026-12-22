@@ -66,7 +66,11 @@ class Hub(context: Context) {
         Server(name, j.getString("base"), j.text("token"))
     }
 
-    fun client(server: Server) = Client(server.base, server.token, lan::open)
+    fun client(server: Server) = Client(server.base, server.token, ::open)
+
+    private fun open(url: java.net.URL) = if (Demo.handles(url)) Demo.open(url) else lan.open(url)
+
+    val demo get() = server?.base == Demo.BASE
 
     private fun current(): Client = client(checkNotNull(server))
 
@@ -82,7 +86,7 @@ class Hub(context: Context) {
 
     /** Перевіряє адресу й код. ServerError з кодом 401 означає, що потрібен (інший) код. */
     fun connect(base: String, code: String?, done: (Result<Server>) -> Unit) = background({
-        val hello = Client(base, null, lan::open).hello()
+        val hello = Client(base, null, ::open).hello()
         val token = code?.trim()?.ifEmpty { null } ?: saved(hello.name)?.token
         if (hello.auth && token == null) throw ServerError("", 401)
         val next = Server(hello.name, base, token)
@@ -90,7 +94,8 @@ class Hub(context: Context) {
         next to (client.get("/api/info") to runCatching { client.get("/api/models") }.getOrNull())
     }) { result ->
         result.onSuccess { (next, data) ->
-            prefs.edit()
+            // Демо не запам'ятовується: наступний запуск знову шукає комп'ютер.
+            if (base != Demo.BASE) prefs.edit()
                 .putString("server:${next.name}", JSONObject().put("base", next.base).put("token", next.token).toString())
                 .putString("last", next.name)
                 .apply()
@@ -107,7 +112,7 @@ class Hub(context: Context) {
         val open = calls.values.toList()
         calls.clear()
         network.execute { open.forEach(Call::cancel) }
-        prefs.edit().remove("last").apply()
+        if (!demo) prefs.edit().remove("last").apply()
         server = null
         info = null
         models = null

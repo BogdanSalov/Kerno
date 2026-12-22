@@ -30,6 +30,11 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity) {
 
     override val view: View = activity.column {
         put(context.topBar(title, back, context.iconButton(R.drawable.ic_more, "Меню чату", click = ::menu)))
+        if (hub.demo) put(context.label("Демо: відповіді заготовлені, модель не працює", 13, R.color.warn).apply {
+            gravity = Gravity.CENTER
+            setPadding(context.dp(12), context.dp(6), context.dp(12), context.dp(6))
+            setBackgroundColor(context.getColor(R.color.warn_bg))
+        })
         put(scroll, height = 0, weight = 1f)
         put(HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
