@@ -481,8 +481,9 @@ struct Shards {
 impl Shards {
     fn from_gguf(gguf: &crate::gguf::Gguf) -> Self {
         use crate::gguf::Encoding;
+        let gemma = gguf.metadata.get("general.architecture").and_then(Value::as_str) == Some("gemma3");
         let index = gguf.tensors.iter().filter_map(|(name, t)| {
-            let name = gguf_tensor_name(name)?;
+            let name = gguf_tensor_name(name, gemma)?;
             let (dtype, gguf_quant) = match t.encoding {
                 Encoding::F32 => (Dtype::F32, None),
                 Encoding::F16 => (Dtype::F16, None),
@@ -1337,7 +1338,7 @@ fn libm_erf(x: f32) -> f32 {
 const PREFIXES: &[&str] = &["model.", "model.language_model.", "language_model.model.", ""];
 const HEADS: &[&str] = &["lm_head.weight", "language_model.lm_head.weight"];
 
-fn gguf_tensor_name(name: &str) -> Option<String> {
+fn gguf_tensor_name(name: &str, gemma: bool) -> Option<String> {
     let top = match name {
         "token_embd.weight" => Some("model.embed_tokens.weight"),
         "output_norm.weight" => Some("model.norm.weight"),
@@ -1352,6 +1353,10 @@ fn gguf_tensor_name(name: &str) -> Option<String> {
     let (proj, field) = tail.rsplit_once('.')?;
     let proj = match proj {
         "attn_norm" => "input_layernorm",
+        // Gemma має «сендвіч»-норми: ffn_norm стоїть перед FFN, а норма після уваги окрема.
+        "ffn_norm" if gemma => "pre_feedforward_layernorm",
+        "post_attention_norm" if gemma => "post_attention_layernorm",
+        "post_ffw_norm" if gemma => "post_feedforward_layernorm",
         "ffn_norm" => "post_attention_layernorm",
         "attn_q" => "self_attn.q_proj",
         "attn_k" => "self_attn.k_proj",
@@ -1382,8 +1387,10 @@ fn gguf_config(gguf: &crate::gguf::Gguf) -> Result<HfConfig> {
         "llama" => "LlamaForCausalLM",
         "qwen2" => "Qwen2ForCausalLM",
         "qwen3" => "Qwen3ForCausalLM",
+        "gemma3" => "Gemma3ForCausalLM",
         _ => bail!("GGUF: архітектура {arch:?} поки не підтримується"),
     };
+    let gemma = arch == "gemma3";
     ensure!(num("expert_count").unwrap_or(0) == 0, "GGUF: MoE поки не підтримується");
     let (hidden, heads) = (nn("embedding_length")?, nn("attention.head_count")?);
     let kv_heads = num("attention.head_count_kv").unwrap_or(heads);
@@ -1409,13 +1416,22 @@ fn gguf_config(gguf: &crate::gguf::Gguf) -> Result<HfConfig> {
         "num_hidden_layers":nn("block_count")?,
         "vocab_size":vocab,
         "max_position_embeddings":nn("context_length")?,
-        "rms_norm_eps":field("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).unwrap_or(1e-5),
-        "rope_theta":field("rope.freq_base").and_then(Value::as_f64).unwrap_or(10_000.0),
+        "rms_norm_eps":field("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).unwrap_or(if gemma { 1e-6 } else { 1e-5 }),
+        "rope_theta":field("rope.freq_base").and_then(Value::as_f64).unwrap_or(if gemma { 1_000_000.0 } else { 10_000.0 }),
         "tie_word_embeddings":!gguf.tensors.contains_key("output.weight"),
         "bos_token_id":m.get("tokenizer.ggml.bos_token_id").and_then(Value::as_u64).filter(|&id| id < vocab as u64),
         "eos_token_id":eos,
         "sliding_window":num("attention.sliding_window").filter(|&n| n > 0)
     });
+    if gemma {
+        // query_pre_attn_scalar у GGUF не записують: для 27B (62 шари) це hidden / heads, для решти — head_dim.
+        config["query_pre_attn_scalar"] = if num("block_count") == Some(62) { hidden / heads } else { head_dim }.into();
+        config["rope_local_base_freq"] = field("rope.freq_base_swa").and_then(Value::as_f64).unwrap_or(10_000.0).into();
+        config["final_logit_softcapping"] = field("final_logit_softcapping").cloned().unwrap_or_default();
+        if field("attention.sliding_window_pattern").is_some() {
+            config["sliding_window_pattern"] = nn("attention.sliding_window_pattern")?.into();
+        }
+    }
     match field("rope.scaling.type").and_then(Value::as_str).unwrap_or("none") {
         "none" => {}
         "linear" => {
@@ -1427,7 +1443,10 @@ fn gguf_config(gguf: &crate::gguf::Gguf) -> Result<HfConfig> {
     }
     ensure!(num("block_count").is_some_and(|n| n <= gguf.tensors.len() as u64 / 7),
         "GGUF: не вистачає тензорів для вказаної кількості шарів");
-    HfConfig::from_json(&config)
+    let mut cfg = HfConfig::from_json(&config)?;
+    // Конвертер llama.cpp уже додав 1 до ваг RMSNorm у Gemma.
+    cfg.norm_offset = 0.0;
+    Ok(cfg)
 }
 
 impl HfModel {
@@ -1500,7 +1519,9 @@ impl HfModel {
         }
         for i in 0..cfg.layers {
             let prefix = format!("model.layers.{i}");
-            for name in ["input_layernorm", "post_attention_layernorm"] {
+            let gemma = cfg.family == "gemma3";
+            let sandwich: &[_] = if gemma { &["pre_feedforward_layernorm", "post_feedforward_layernorm"] } else { &[] };
+            for name in ["input_layernorm", "post_attention_layernorm"].iter().chain(sandwich) {
                 shape(&format!("{prefix}.{name}.weight"), &[cfg.hidden])?;
             }
             let q = cfg.heads * cfg.head_dim;
@@ -1522,7 +1543,7 @@ impl HfModel {
             }
             for name in ["q_norm", "k_norm"] {
                 let name = format!("{prefix}.self_attn.{name}.weight");
-                if st.has(&name) || cfg.family == "qwen3" {
+                if st.has(&name) || gemma || cfg.family == "qwen3" {
                     shape(&name, &[cfg.head_dim])?;
                 }
             }
@@ -2140,22 +2161,33 @@ impl HfTokenizer {
         let meta = &gguf.metadata;
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         let companion = path.with_extension("tokenizer.json");
-        let sidecar = if companion.is_file() { companion } else { dir.join("tokenizer.json") };
-        let mut tok = match crate::gguf::tokenizer(meta) {
-            Ok(tok) => Self::with_stop(tok, None, String::new(), String::new(), cfg),
-            Err(error) if sidecar.is_file() => {
-                let side = Self::load_from_file(&sidecar, dir, cfg)
-                    .with_context(|| format!("вбудований токенізатор: {error:#}"))?;
-                if let Some(pieces) = meta.get("tokenizer.ggml.tokens").and_then(Value::as_array) {
-                    let types = meta.get("tokenizer.ggml.token_type").and_then(Value::as_array);
-                    ensure!(pieces.iter().enumerate().all(|(i, tok)| {
-                        types.and_then(|a| a.get(i)).and_then(Value::as_u64) == Some(5)
-                            || side.tok.id_to_token(i as u32).as_deref() == tok.as_str()
-                    }), "{} не відповідає словнику моделі GGUF", sidecar.display());
-                }
-                side
+        let from_file = |file: &Path| -> Result<Self> {
+            let side = Self::load_from_file(file, dir, cfg)?;
+            if let Some(pieces) = meta.get("tokenizer.ggml.tokens").and_then(Value::as_array) {
+                let types = meta.get("tokenizer.ggml.token_type").and_then(Value::as_array);
+                ensure!(pieces.iter().enumerate().all(|(i, tok)| {
+                    let (side, tok) = (side.tok.id_to_token(i as u32), tok.as_str());
+                    match types.and_then(|a| a.get(i)).and_then(Value::as_u64) {
+                        Some(5) => true,
+                        // Пробіли в user-defined токенах GGUF записано і як « », і як «▁».
+                        Some(4) => side.map(|s| s.replace('▁', " ")) == tok.map(|s| s.replace('▁', " ")),
+                        _ => side.as_deref() == tok,
+                    }
+                }), "{} не відповідає словнику моделі GGUF", file.display());
             }
-            Err(error) => return Err(error).context("додайте сумісний tokenizer.json поруч з GGUF"),
+            Ok(side)
+        };
+        // Файл з назвою моделі важливіший за вбудований словник: у GGUF немає порядку злиття BPE,
+        // тож для моделей зі зміненим словником (Lapa) він відновлюється лише приблизно.
+        let mut tok = if companion.is_file() {
+            from_file(&companion)?
+        } else {
+            match crate::gguf::tokenizer(meta) {
+                Ok(tok) => Self::with_stop(tok, None, String::new(), String::new(), cfg),
+                Err(error) if dir.join("tokenizer.json").is_file() => from_file(&dir.join("tokenizer.json"))
+                    .with_context(|| format!("вбудований токенізатор: {error:#}"))?,
+                Err(error) => return Err(error).context("додайте сумісний tokenizer.json поруч з GGUF"),
+            }
         };
         ensure!(tok.tok.get_vocab_size(true) <= cfg.vocab, "словник GGUF більший за матрицю ембедінгів");
         if let Some(template) = meta.get("tokenizer.chat_template").and_then(Value::as_str).filter(|t| !t.is_empty()) {
