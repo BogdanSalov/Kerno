@@ -44,7 +44,8 @@ case "${1:-}" in
 --headless)
     echo "Потрібен пароль sudo, щоб змінити системні налаштування живлення."
     # Служба працює поза сеансом, тож без цього правила systemd не дозволяє їй перезавантаження.
-    sudo install -d /etc/polkit-1/rules.d /etc/systemd/logind.conf.d
+    # Не install -d: він змінив би права наявної теки, а у Fedora /etc/polkit-1/rules.d навмисно закрита.
+    sudo mkdir -p /etc/polkit-1/rules.d /etc/systemd/logind.conf.d
     sudo tee "$POLKIT_FILE" >/dev/null <<RULE
 // Створив autostart.sh --headless: Kerno може перезавантажити комп'ютер на вимогу адміністратора.
 polkit.addRule(function(action, subject) {

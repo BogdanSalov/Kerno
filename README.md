@@ -75,7 +75,10 @@ cargo run --release -- --help           # усі параметри
   а нові репозиторії з іншого пристрою завантажуються лише публічні (див. «Репозиторії GitHub»).
 
 **Якщо телефон не бачить сервер:**
-- дозвольте порт у брандмауері: `sudo ufw allow 8080/tcp` в Ubuntu або «Приватні мережі» у вікні Windows;
+- дозвольте порт у брандмауері:
+  - Ubuntu: `sudo ufw allow 8080/tcp`;
+  - Fedora: `sudo firewall-cmd --permanent --add-port=8080/tcp && sudo firewall-cmd --reload`;
+  - Windows: «Приватні мережі» у вікні запиту;
 - вимкніть VPN на телефоні й комп'ютері;
 - гостьовий Wi-Fi часто ізолює пристрої один від одного, тоді використайте точку доступу телефона.
 
@@ -90,7 +93,8 @@ cargo run --release -- --help           # усі параметри
    - сервер за роутером: у роутері передайте зовнішній порт 443 (TCP) на порт 8443 сервера;
    - публічна адреса на самому сервері: задайте `https_port = 443` і дозвольте звичайним програмам цей порт:
      `echo 'net.ipv4.ip_unprivileged_port_start=443' | sudo tee /etc/sysctl.d/50-kerno.conf && sudo sysctl --system`;
-   - брандмауер: `sudo ufw allow 8443/tcp` (або `443/tcp`). Порт 8080 в інтернет не відкривайте.
+   - брандмауер: `sudo ufw allow 8443/tcp` в Ubuntu або
+     `sudo firewall-cmd --permanent --add-port=8443/tcp && sudo firewall-cmd --reload` у Fedora (чи `443/tcp`). Порт 8080 в інтернет не відкривайте.
 3. **Налаштування** в `kerno.toml`:
 
    ```toml
