@@ -21,9 +21,9 @@
 //!   POST   /api/agent              {"user_id", "message"} → кроки агента й відповідь (потрібна --hf-model)
 //!   POST   /api/agent/confirm      {"user_id", "run_id", "approve": true|false} — рішення щодо небезпечної дії
 //!   POST   /api/agent/resume       {"user_id", "run_id"} — продовжити зупинене завдання
-//!   POST   /api/agent/stop         {"user_id"} — зупинити завдання чату
+//!   POST   /api/agent/stop         {"user_id"} — зупинити завдання або відповідь чату
 //!   POST   /api/agent/undo         {"user_id", "run_id"} — повернути файли до стану перед завданням
-//!   GET    /api/agent/job?user_id= завдання чату: активне, завершене або збережене на диску
+//!   GET    /api/agent/job?user_id= завдання або відповідь чату: активні, завершені чи збережені на диску
 //!   POST   /api/agent/tool         {"user_id", "tool", "args": {...}} — викликати інструмент напряму
 //!   GET    /api/files?user_id=     документи користувача; POST ?name= з вмістом у тілі — додати, DELETE ?name= — прибрати
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
@@ -409,7 +409,7 @@ struct ChatReq {
     /// Помічник, якого вибрав /api/dispatch.
     #[serde(default)]
     helper: Option<kerno::agent::AgentProfile>,
-    /// Ключ завдання агента, за яким клієнт знайде його після обриву зв'язку.
+    /// Ключ, за яким клієнт знайде завдання агента або відповідь чату після обриву зв'язку.
     #[serde(default)]
     request_id: Option<String>,
 }
@@ -493,11 +493,19 @@ async fn reply_with_progress<T: Send + serde::Serialize + 'static>(
 }
 
 async fn chat(
-    State(AppState { engine: e, .. }): State<AppState>,
+    State(AppState { engine: e, jobs, .. }): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<ChatReq>,
 ) -> Result<Response, AppError> {
     let msg = checked_message(&req.message)?;
+    // Клієнт із ключем повернеться по відповідь, тож сервер дописує її й без нього.
+    // Без ключа знайти її не можна, і закрите з'єднання означає «Стоп».
+    if req.request_id.is_some() {
+        let job = jobs.start(jobs::Kind::Chat, e, &req.user_id.clone(), msg.clone(), req.request_id.clone(), move |e| {
+            e.chat_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, req.web_search)
+        })?;
+        return Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?);
+    }
     reply_with_progress(&headers, e, move |e| e.chat_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, req.web_search)).await
 }
 
@@ -805,7 +813,7 @@ async fn agent(
     } else {
         None
     };
-    let job = jobs.start(e, &req.user_id.clone(), msg.clone(), req.request_id.clone(), move |e| {
+    let job = jobs.start(jobs::Kind::Agent, e, &req.user_id.clone(), msg.clone(), req.request_id.clone(), move |e| {
         if let Some(ws) = ws {
             e.set_workspace(&req.user_id, ws);
         }
@@ -872,13 +880,28 @@ fn restore_workspace(engine: &mut Engine, policy: &WorkspacePolicy, user: &str) 
     Ok(())
 }
 
+/// Текст незавершеного завдання агента. Останнім у чаті могло бути й звичайне повідомлення.
+async fn agent_task(st: &AppState, user_id: &str) -> String {
+    if let Some(job) = st.jobs.get(user_id).filter(|job| job.kind == jobs::Kind::Agent) {
+        return job.task.clone();
+    }
+    unfinished(st, user_id).await.map(|(task, _)| task).unwrap_or_default()
+}
+
+/// Незавершене завдання агента, збережене на диску.
+async fn unfinished(st: &AppState, user_id: &str) -> Option<(String, kerno::agent::AgentReply)> {
+    let (dir, user) = (st.models.base.agent.dir.clone(), user_id.to_owned());
+    tokio::task::spawn_blocking(move || Engine::unfinished_in(&dir, &user)).await.ok().flatten()
+}
+
 async fn agent_confirm(
-    State(AppState { engine: e, workspaces, jobs, .. }): State<AppState>,
+    State(st): State<AppState>,
     headers: HeaderMap,
     Json(r): Json<ConfirmReq>,
 ) -> Result<Response, AppError> {
-    let task = jobs.get(&r.user_id).map(|job| job.task.clone()).unwrap_or_default();
-    let job = jobs.start(e, &r.user_id.clone(), task, r.request_id, move |e| {
+    let task = agent_task(&st, &r.user_id).await;
+    let AppState { engine: e, workspaces, jobs, .. } = st;
+    let job = jobs.start(jobs::Kind::Agent, e, &r.user_id.clone(), task, r.request_id, move |e| {
         restore_workspace(e, &workspaces, &r.user_id)?;
         e.agent_confirm(&r.user_id, &r.run_id, r.approve)
     })?;
@@ -886,12 +909,13 @@ async fn agent_confirm(
 }
 
 async fn agent_resume(
-    State(AppState { engine: e, workspaces, jobs, .. }): State<AppState>,
+    State(st): State<AppState>,
     headers: HeaderMap,
     Json(r): Json<ResumeReq>,
 ) -> Result<Response, AppError> {
-    let task = jobs.get(&r.user_id).map(|job| job.task.clone()).unwrap_or_default();
-    let job = jobs.start(e, &r.user_id.clone(), task, r.request_id, move |e| {
+    let task = agent_task(&st, &r.user_id).await;
+    let AppState { engine: e, workspaces, jobs, .. } = st;
+    let job = jobs.start(jobs::Kind::Agent, e, &r.user_id.clone(), task, r.request_id, move |e| {
         restore_workspace(e, &workspaces, &r.user_id)?;
         e.agent_resume(&r.user_id, &r.run_id)
     })?;
@@ -910,7 +934,7 @@ struct UndoReq {
 }
 
 async fn agent_undo(State(st): State<AppState>, Json(r): Json<UndoReq>) -> Result<impl IntoResponse, AppError> {
-    if st.jobs.get(&r.user_id).is_some_and(|job| job.active()) {
+    if st.jobs.get(&r.user_id).is_some_and(|job| job.kind == jobs::Kind::Agent && job.active()) {
         return Err(anyhow::anyhow!("агент ще працює в цьому чаті. Спершу зупиніть його").into());
     }
     let dir = st.models.base.agent.dir.clone();
@@ -920,18 +944,26 @@ async fn agent_undo(State(st): State<AppState>, Json(r): Json<UndoReq>) -> Resul
     Ok(Json(serde_json::json!({ "files": files })))
 }
 
-/// Завдання агента в цьому чаті: активне, щойно завершене або збережене до перезапуску.
+/// Завдання агента або відповідь у цьому чаті: активне, щойно завершене або збережене до перезапуску.
 async fn agent_job(
     State(st): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<UserReq>,
 ) -> Result<Response, AppError> {
     if let Some(job) = st.jobs.get(&q.user_id) {
-        return Ok(if wants_stream(&headers) { job.follow() } else { Json(job.snapshot()).into_response() });
+        if wants_stream(&headers) {
+            return Ok(job.follow());
+        }
+        let mut view = job.snapshot();
+        if job.kind == jobs::Kind::Chat {
+            // Звичайне повідомлення не скасовує завдання, яке чекає дозволу або продовження.
+            if let Some((task, reply)) = unfinished(&st, &q.user_id).await {
+                view["unfinished"] = serde_json::json!({ "task": task, "result": reply });
+            }
+        }
+        return Ok(Json(view).into_response());
     }
-    let dir = st.models.base.agent.dir.clone();
-    let saved = tokio::task::spawn_blocking(move || Engine::unfinished_in(&dir, &q.user_id)).await?;
-    Ok(Json(match saved {
+    Ok(Json(match unfinished(&st, &q.user_id).await {
         Some((task, reply)) => serde_json::json!({ "state": "saved", "task": task, "result": reply }),
         None => serde_json::json!({ "state": "none" }),
     }).into_response())

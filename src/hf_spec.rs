@@ -25,7 +25,7 @@ pub struct SpecStats {
     pub accepted: usize,
     /// Проходів великої моделі.
     pub passes: usize,
-    /// Модель сама закінчила відповідь стоп-токеном; false — відповідь обірвав ліміт.
+    /// Модель сама закінчила відповідь стоп-токеном або її зупинив користувач; false — обірвав ліміт.
     pub finished: bool,
 }
 
@@ -81,6 +81,9 @@ pub fn generate(
     }) = draft
     else {
         while out.len() < p.max_new {
+            if stopped(&out, &mut stats) {
+                break;
+            }
             let t = sample(&mut logits, recent(state), p.sampling, rng);
             stats.finished = p.stop.contains(&t);
             if stats.finished || state.pos() >= p.max_ctx {
@@ -126,6 +129,9 @@ pub fn generate(
     let (mut spec_time, mut spec_tokens, mut spec_passes) = (0f64, 0usize, 0usize);
     let mut synchronized = false;
     'gen: while out.len() < p.max_new {
+        if stopped(&out, &mut stats) {
+            break;
+        }
         if p.adaptive && spec_passes >= 3 && (spec_tokens as f64 / spec_time) < 0.95 / single {
             misses = usize::MAX;
         }
@@ -134,6 +140,9 @@ pub fn generate(
             logits = model.feed_lora(state, &[pending], lora);
             stats.passes += 1;
             while out.len() < p.max_new {
+                if stopped(&out, &mut stats) {
+                    break;
+                }
                 let t = sample(&mut logits, recent(state), p.sampling, rng);
                 stats.finished = p.stop.contains(&t);
                 if stats.finished || state.pos() >= p.max_ctx {
@@ -222,6 +231,13 @@ pub fn generate(
         pending = t;
     }
     (out, stats)
+}
+
+/// Користувач зупинив відповідь: написане лишається, і попереджати про обрив не треба.
+fn stopped(out: &[u32], stats: &mut SpecStats) -> bool {
+    let stop = !out.is_empty() && crate::progress::cancelled();
+    stats.finished |= stop;
+    stop
 }
 
 /// Останні 64 токени стану до позиції `n` (контекст штрафу за повтори).
