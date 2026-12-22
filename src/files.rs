@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use axum::Json;
-use kerno::agent::docs::{Library, EXTENSIONS};
+use kerno::agent::docs::{self, Library};
 use kerno::pipeline::Engine;
 use serde::Deserialize;
 
@@ -30,8 +30,7 @@ fn list_in(dir: &Path) -> Vec<serde_json::Value> {
 fn file_name(name: &str) -> anyhow::Result<String> {
     let name: String = name.chars().filter(|c| !c.is_control() && !"/\\:*?\"<>|[]".contains(*c)).collect();
     let name = name.trim().trim_start_matches('.').to_owned();
-    let extension = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
-    anyhow::ensure!(EXTENSIONS.contains(&extension.as_str()), "такий файл Kerno не читає. Підходять: {}", EXTENSIONS.join(", "));
+    anyhow::ensure!(!name.is_empty(), "файл без назви");
     anyhow::ensure!(name.len() <= 200, "задовга назва файлу");
     Ok(name)
 }
@@ -41,12 +40,13 @@ fn save(dir: &Path, name: &str, body: &[u8]) -> anyhow::Result<String> {
     use std::io::Write;
     let name = file_name(name)?;
     anyhow::ensure!(!body.is_empty(), "файл порожній");
+    docs::check(&name, body)?;
     std::fs::create_dir_all(dir)?;
     let used: u64 = std::fs::read_dir(dir)?.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
     anyhow::ensure!(used + body.len() as u64 <= MAX_TOTAL, "документи займають понад {} МБ: приберіть зайві", MAX_TOTAL / 1024 / 1024);
-    let (stem, extension) = name.rsplit_once('.').expect("розширення перевірено");
+    let (stem, extension) = name.rfind('.').map_or((name.as_str(), ""), |dot| name.split_at(dot));
     for n in 1..1000 {
-        let name = if n == 1 { name.clone() } else { format!("{stem} ({n}).{extension}") };
+        let name = if n == 1 { name.clone() } else { format!("{stem} ({n}){extension}") };
         match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name)) {
             Ok(mut file) => {
                 if let Err(error) = file.write_all(body) {
@@ -75,7 +75,7 @@ fn dir(st: &AppState, user: &str) -> PathBuf {
 pub async fn list(State(st): State<AppState>, Query(q): Query<FileQuery>) -> Result<impl IntoResponse, AppError> {
     let dir = dir(&st, &q.user_id);
     let files = tokio::task::spawn_blocking(move || list_in(&dir)).await?;
-    Ok(Json(serde_json::json!({ "files": files, "types": EXTENSIONS })))
+    Ok(Json(serde_json::json!({ "files": files })))
 }
 
 pub async fn upload(State(st): State<AppState>, Query(q): Query<FileQuery>, body: Bytes) -> Result<impl IntoResponse, AppError> {
@@ -103,8 +103,9 @@ mod tests {
         assert_eq!(save(&docs, "Договір.pdf", b"2").unwrap(), "Договір (2).pdf");
         assert_eq!(std::fs::read(docs.join("Договір.pdf")).unwrap(), b"1");
         assert_eq!(list_in(&docs).len(), 2);
-        for bad in ["run.sh", ".pdf", "", "noext"] {
-            assert!(save(&docs, bad, b"1").is_err(), "{bad}");
-        }
+        assert_eq!(save(&docs, "Makefile", b"1").unwrap(), "Makefile");
+        assert_eq!(save(&docs, "Makefile", b"2").unwrap(), "Makefile (2)");
+        assert!(save(&docs, "../..", b"1").is_err() && save(&docs, "", b"1").is_err());
+        assert!(save(&docs, "photo.jpg", b"\xff\xd8\0").is_err());
     }
 }

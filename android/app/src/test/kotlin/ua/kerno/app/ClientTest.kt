@@ -147,4 +147,59 @@ class ClientTest {
     fun foreignServerIsNotKerno() {
         assertThrows(ServerError::class.java) { serve(reply("<html>router</html>")).hello() }
     }
+
+    /** Приймає одне надсилання файлу: заголовок запиту, вміст і чи дійшов він до кінця. */
+    private fun receiveFile(answer: String, check: (Client) -> Unit): Triple<String, ByteArray, Boolean> {
+        val server = ServerSocket(0).also { socket = it }
+        val body = java.io.ByteArrayOutputStream()
+        var head = ""
+        var whole = false
+        val receiver = thread(isDaemon = true) {
+            server.accept().use { s ->
+                val input = s.getInputStream()
+                fun line() = buildString { while (true) { val c = input.read(); if (c < 0 || c == 10) break; if (c != 13) append(c.toChar()) } }
+                head = generateSequence { line() }.takeWhile { it.isNotEmpty() }.joinToString("\n")
+                runCatching {
+                    while (true) {
+                        val size = line().toInt(16)
+                        body.write(input.readNBytes(size))
+                        line()
+                        if (size == 0) break
+                    }
+                    whole = true
+                    s.getOutputStream().write(reply(answer).toByteArray())
+                }
+            }
+        }
+        check(Client("http://127.0.0.1:${server.localPort}", "AB2C-D3EF") { it.openConnection() as HttpURLConnection })
+        receiver.join(5_000)
+        return Triple(head, body.toByteArray(), whole)
+    }
+
+    @Test
+    fun fileIsSentByteForByte() {
+        val bytes = ByteArray(200_000) { (it * 31).toByte() }
+        val progress = mutableListOf<Long>()
+        val (head, body, whole) = receiveFile("""{"name":"звіт (2).bin"}""") { client ->
+            assertEquals("звіт (2).bin", client.upload("u", "звіт.bin", bytes.inputStream(), Call()) { progress += it })
+        }
+        assertTrue(head, head.startsWith("POST /api/files?user_id=u&name=%D0%B7%D0%B2%D1%96%D1%82.bin "))
+        assertTrue("Authorization: Bearer AB2C-D3EF" in head)
+        assertTrue(whole && body.contentEquals(bytes))
+        assertEquals(200_000L, progress.last())
+    }
+
+    @Test
+    fun brokenFileIsNotTakenForAShorterOne() {
+        val broken = object : java.io.InputStream() {
+            var left = 100_000
+            override fun read() = if (left-- > 0) 1 else throw java.io.IOException("cloud")
+            override fun read(b: ByteArray, off: Int, len: Int) = if (left > 0) minOf(len, left).also { left -= it } else throw java.io.IOException("cloud")
+        }
+        val (_, _, whole) = receiveFile("{}") { client ->
+            val error = assertThrows(ServerError::class.java) { client.upload("u", "a", broken, Call()) {} }
+            assertEquals("Файл не читається на телефоні", error.message)
+        }
+        assertTrue(!whole)
+    }
 }

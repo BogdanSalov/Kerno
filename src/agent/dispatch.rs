@@ -197,6 +197,15 @@ mod tests {
     }
 
     #[test]
+    fn added_files_of_any_kind_are_read() {
+        let at = Situation { documents: vec!["script.py".into(), "журнал сервера.log".into(), "Makefile".into()], ..home() };
+        for task in ["Поясни, що робить script.py", "Яка помилка в журнал сервера.log?", "Що збирає makefile?"] {
+            assert_eq!(choose(task, &at), Some(Documents), "{task}");
+        }
+        assert_eq!(choose("Напиши вірш про зиму", &at), None);
+    }
+
+    #[test]
     fn work_goes_to_the_right_helper() {
         for (task, helper) in [
             ("Що в договорі оренди сказано про заставу?", Documents),

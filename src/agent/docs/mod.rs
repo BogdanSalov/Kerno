@@ -18,7 +18,8 @@ use super::code::CodeConfig;
 use super::tools::{clip, MAX_OBSERVATION};
 use super::when::normalize;
 use crate::web::chunk_text;
-pub use extract::{Document, EXTENSIONS, MAX_FILE};
+pub use extract::{check, Document, MAX_FILE};
+use extract::{EXTENSIONS, TABLES};
 pub use table::number;
 
 const MAX_LISTED: usize = 200;
@@ -44,7 +45,7 @@ impl Library<'_> {
     /// Імена файлів відносно теки, з розміром. Спершу додані користувачем.
     pub fn list(&self) -> Vec<(String, u64)> {
         let readable = |name: &str| EXTENSIONS.contains(&extract::extension(Path::new(name)).as_str());
-        let mut out: Vec<(String, u64)> = super::tools::list_sandbox(self.uploads).into_iter().filter(|(n, _)| readable(n)).collect();
+        let mut out: Vec<(String, u64)> = super::tools::list_sandbox(self.uploads);
         if let Some(project) = self.project {
             let known: HashSet<String> = out.iter().map(|f| f.0.clone()).collect();
             out.extend(project.files().into_iter().filter(|(n, _)| readable(n) && !known.contains(n)));
@@ -69,7 +70,7 @@ impl Library<'_> {
         let near: Vec<&String> = files.iter().map(|f| &f.0).filter(|f| !wanted.is_empty() && f.to_lowercase().contains(&wanted)).collect();
         match near[..] {
             [one] => self.path(one).map(|p| (one.clone(), p)).with_context(|| format!("{one} не знайдено")),
-            _ if files.is_empty() => bail!("документів немає: додайте файл кнопкою «Документ» або задайте теку проєкту"),
+            _ if files.is_empty() => bail!("документів немає: додайте файл кнопкою «Файл» або задайте теку проєкту"),
             _ => bail!("документа «{name}» немає. Є: {}", names(&files, 20)),
         }
     }
@@ -168,7 +169,7 @@ fn search(library: Library, query: &str, path: Option<&str>) -> Result<String> {
         Some(name) => vec![library.resolve(name)?],
         None => library.list().into_iter().take(MAX_SEARCHED).filter_map(|(n, _)| Some((n.clone(), library.path(&n)?))).collect(),
     };
-    ensure!(!files.is_empty(), "документів немає: додайте файл кнопкою «Документ» або задайте теку проєкту");
+    ensure!(!files.is_empty(), "документів немає: додайте файл кнопкою «Файл» або задайте теку проєкту");
     let mut failed = Vec::new();
     let mut docs = Vec::new();
     for (name, file) in &files {
@@ -344,7 +345,7 @@ pub fn mentioned(files: &[String], text: &str) -> Vec<String> {
 
 /// Підрахунок, який однозначно підходить рівно до однієї з таблиць.
 fn calculation(library: Library, files: &[String], task: &str) -> Option<Value> {
-    let mut queries = files.iter().filter(|f| ["xlsx", "xls", "ods", "csv", "tsv"].contains(&extract::extension(Path::new(f)).as_str())).take(MAX_GUESSED).filter_map(|name| {
+    let mut queries = files.iter().filter(|f| TABLES.contains(&extract::extension(Path::new(f)).as_str())).take(MAX_GUESSED).filter_map(|name| {
         let doc = open(&library.path(name)?).ok()?;
         let [table] = &doc.tables[..] else { return None };
         // Слова з назви файлу — не умова: «витрати листопад» у питанні лише називають таблицю.
@@ -506,6 +507,33 @@ mod tests {
         assert_eq!(quote(found, "За скільки днів попередити про розірвання?"), Some(("договір.pdf, с. 3".into(), "Орендар може розірвати договір, попередивши за 60 днів.".into())));
         assert_eq!(quote(found, "Яка погода?"), None);
         assert_eq!(computed_value("Сума «Сума» (де Місто=Київ): 1300 (рядків: 2)"), Some("1300"));
+    }
+
+    #[test]
+    fn any_text_file_is_read_by_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let script: String = (1..=300).map(|n| format!("# крок {n}\n    x = {n}\n")).collect();
+        for (name, text) in [("script.py", script.as_bytes()), ("Makefile", b"all:\n\tcargo build\n"), ("data.json", b"{\"a\": 1}")] {
+            check(name, text).unwrap();
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        assert_eq!(lib(dir.path()).list().len(), 3);
+        let code = run(lib(dir.path()), "doc_read", &json!({"path": "script.py"})).unwrap();
+        assert!(code.starts_with("[script.py, рядки 1–") && code.contains("# крок 1\n    x = 1\n"), "{code}");
+        let (win, ..) = encoding_rs::WINDOWS_1251.encode("Привіт із журналу");
+        check("old.log", &win).unwrap();
+        check("report.pdf", b"%PDF\0").unwrap();
+        for (name, bytes) in [("photo.jpg", &b"\xff\xd8\xff\xe0\0\x10JFIF"[..]), ("a.zip", b"PK\x03\x04"), ("b.rtf", b"{\\rtf1 x}")] {
+            assert!(check(name, bytes).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn slides_from_libreoffice() {
+        let dir = tempfile::tempdir().unwrap();
+        zip(&dir.path().join("План.odp"), &[("content.xml", r#"<o xmlns:text="t" xmlns:draw="d"><draw:page><draw:frame><text:p>Відкриття о десятій</text:p></draw:frame></draw:page></o>"#)]);
+        let found = run(lib(dir.path()), "doc_summary", &json!({"path": "План.odp"})).unwrap();
+        assert!(found.contains("Відкриття о десятій"), "{found}");
     }
 
     #[test]

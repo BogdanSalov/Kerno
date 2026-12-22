@@ -21,6 +21,12 @@ pub enum Event {
     Undone { chat: String, idx: usize, res: Result<Value, String> },
     /// «Стоп» надіслано (помилка — лише якщо сервер недоступний).
     AgentStop { chat: String, idx: usize, res: Result<Value, String> },
+    Files(Result<Value, String>),
+    /// Вибрано у системному вікні (порожньо — вікно закрили).
+    FilesChosen(Vec<std::path::PathBuf>),
+    /// Файл надіслано: ім'я, під яким його збережено на сервері.
+    FileSent { name: String, res: Result<String, String> },
+    FileRemoved(Result<Value, String>),
     Tasks(Result<Value, String>),
     /// Дія із задачами з бічної панелі (додати, виконати).
     TaskAction(Result<Value, String>),
@@ -285,6 +291,19 @@ impl Client {
 
     pub fn tasks(&self, user: &str) -> Result<Value, String> {
         self.get(&format!("/api/tasks?user_id={}", encode(user)))
+    }
+
+    pub fn files(&self, user: &str) -> Result<Value, String> {
+        self.get(&format!("/api/files?user_id={}", encode(user)))
+    }
+
+    pub fn upload(&self, user: &str, name: &str, bytes: &[u8]) -> Result<Value, String> {
+        let url = self.url(&format!("/api/files?user_id={}&name={}", encode(user), encode(name)));
+        Self::handle(self.agent.post(&url).header("Content-Type", "application/octet-stream").send(bytes))
+    }
+
+    pub fn remove_file(&self, user: &str, name: &str) -> Result<Value, String> {
+        self.delete(&format!("/api/files?user_id={}&name={}", encode(user), encode(name)))
     }
 
     pub fn end_session(&self, user: &str) -> Result<Value, String> {

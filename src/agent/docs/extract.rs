@@ -1,4 +1,4 @@
-//! Текст із файлів: PDF, Word, OpenDocument, PowerPoint, Excel, CSV, HTML і звичайний текст.
+//! Текст із файлів: PDF, Word, OpenDocument, PowerPoint, Excel, CSV, HTML і будь-які текстові файли.
 //! Кожна частина пам'ятає своє місце (сторінка, розділ, рядки), щоб відповідь могла на нього послатися.
 
 use std::io::Read;
@@ -11,10 +11,12 @@ use quick_xml::events::Event;
 
 use super::table::Table;
 
-/// Розширення, які Kerno вважає документами.
+/// Розширення, які Kerno вважає документами в теці проєкту. Доданий користувачем файл може мати будь-яке:
+/// якщо для нього немає окремого розбору, вирішує вміст.
 pub const EXTENSIONS: &[&str] = &[
-    "pdf", "docx", "odt", "pptx", "xlsx", "xls", "ods", "csv", "tsv", "txt", "md", "html", "htm",
+    "pdf", "docx", "docm", "odt", "pptx", "pptm", "ppsx", "odp", "xlsx", "xlsm", "xlsb", "xls", "ods", "csv", "tsv", "txt", "md", "html", "htm",
 ];
+pub const TABLES: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods", "csv", "tsv"];
 pub const MAX_FILE: u64 = 50 * 1024 * 1024;
 /// Скільки тексту береться з одного файлу. Для архівів це ще й захист від zip-бомби.
 const MAX_TEXT: u64 = 64 * 1024 * 1024;
@@ -45,20 +47,38 @@ pub fn load(path: &Path) -> Result<Document> {
     ensure!(size <= MAX_FILE, "файл більший за {} МБ", MAX_FILE / 1024 / 1024);
     let document = match extension(path).as_str() {
         "pdf" => pdf(path)?,
-        "docx" => docx(path)?,
-        "odt" => odt(path)?,
-        "pptx" => pptx(path)?,
-        "xlsx" | "xls" | "ods" => sheets(path)?,
+        "docx" | "docm" => docx(path)?,
+        "odt" | "odp" => odt(path)?,
+        "pptx" | "pptm" | "ppsx" => pptx(path)?,
+        "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => sheets(path)?,
         "csv" | "tsv" => csv(&decode(&std::fs::read(path)?))?,
         "html" | "htm" => plain(&crate::web::html_to_text(&decode(&std::fs::read(path)?)).1),
         "txt" | "md" => plain(&decode(&std::fs::read(path)?)),
-        other => bail!("формат «{other}» не підтримується. Підходять: {}", EXTENSIONS.join(", ")),
+        _ => {
+            let bytes = std::fs::read(path)?;
+            check_text(&bytes)?;
+            by_lines(&decode(&bytes))
+        }
     };
     ensure!(
         document.parts.iter().any(|p| !p.text.trim().is_empty()),
         "у файлі немає тексту. Якщо це скан, його спершу треба розпізнати (OCR)"
     );
     Ok(document)
+}
+
+/// Чи зможе Kerno прочитати файл із такою назвою і вмістом. Пошкоджений документ знайдеться лише під час читання.
+pub fn check(name: &str, bytes: &[u8]) -> Result<()> {
+    if EXTENSIONS.contains(&extension(Path::new(name)).as_str()) { Ok(()) } else { check_text(bytes) }
+}
+
+/// Текст упізнається за вмістом: у зображеннях, архівах і програмах є керівні символи, у тексті їх немає.
+fn check_text(bytes: &[u8]) -> Result<()> {
+    // RTF складається з друкованих символів, але це розмітка, а не текст.
+    let marked = encoding_rs::Encoding::for_bom(bytes).is_some();
+    let binary = |b: &u8| *b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b) || *b == 0x7f;
+    ensure!((marked || !bytes.iter().any(binary)) && !bytes.starts_with(b"{\\rtf"), "Kerno не може прочитати текст із цього файлу");
+    Ok(())
 }
 
 /// UTF-8, UTF-16 з міткою або Windows-1251, у якому Excel часто зберігає український CSV.
@@ -283,6 +303,22 @@ fn plain(text: &str) -> Document {
         }
         crate::web::chunk_text(&p.text, PART / 2).into_iter().map(|text| Paragraph { heading: false, text }).collect()
     }).collect())
+}
+
+/// Код, журнали, налаштування: відступи й порожні рядки зберігаються, місце — номери рядків.
+fn by_lines(text: &str) -> Document {
+    let mut parts: Vec<Part> = Vec::new();
+    let (mut part, mut first) = (String::new(), 1);
+    let lines = text.lines().count();
+    for (n, line) in text.lines().enumerate() {
+        part.push_str(line);
+        part.push('\n');
+        if part.len() > PART || n + 1 == lines {
+            parts.push(Part { place: format!("рядки {first}–{}", n + 1), text: std::mem::take(&mut part) });
+            first = n + 2;
+        }
+    }
+    Document { parts, ..Default::default() }
 }
 
 fn docx(path: &Path) -> Result<Document> {

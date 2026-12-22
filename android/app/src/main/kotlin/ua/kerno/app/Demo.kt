@@ -6,6 +6,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -118,9 +119,19 @@ object Demo {
             "web" to if (body.optBoolean("web_search")) obj("hits" to hits) else null)))
     }
 
-    private fun query(url: URL) = url.query.orEmpty().substringAfter("user_id=", "").let { java.net.URLDecoder.decode(it, "UTF-8") }
+    private fun param(url: URL, name: String) = url.query.orEmpty().split('&').firstOrNull { it.startsWith("$name=") }
+        ?.let { java.net.URLDecoder.decode(it.substringAfter('='), "UTF-8") }.orEmpty()
 
-    private fun answer(url: URL, body: JSONObject, pause: (Long) -> Unit): Any? {
+    /** Назва й розмір доданих файлів: сам вміст у демо нікуди не йде. */
+    private val files = ConcurrentHashMap<String, Long>()
+
+    private fun files(method: String, name: String, size: Long) = when (method) {
+        "POST" -> obj("name" to name).also { files[name] = size }
+        "DELETE" -> obj("ok" to true).also { files -= name }
+        else -> obj("files" to JSONArray(files.toSortedMap().map { (name, size) -> obj("name" to name, "size" to size) }))
+    }
+
+    private fun answer(url: URL, method: String, body: JSONObject, size: Long, pause: (Long) -> Unit): Any? {
         val user = body.optString("user_id")
         val request = body.optString("request_id")
         return when (url.path) {
@@ -132,6 +143,7 @@ object Demo {
             "/api/models" -> obj("models" to JSONArray())
             "/api/workspace" -> obj("roots" to JSONArray(listOf("/home/demo/shop")))
             "/api/feedback" -> obj("ok" to true)
+            "/api/files" -> files(method, param(url, "name"), size)
             "/api/session/end" -> obj("consolidation" to obj("total" to 0))
             "/api/chat" -> chat(body, pause)
             "/api/agent" -> work(Task().also { tasks[user] = it }, request, pause)
@@ -139,7 +151,7 @@ object Demo {
             "/api/agent/confirm" -> decide(body.optBoolean("approve"), tasks.getOrPut(user) { Task() }.also { it.stopped = false }, request, pause)
             "/api/agent/stop" -> obj("stopped" to (tasks[user]?.also { it.stopped = true } != null))
             // Після виходу з демо посеред завдання: показати зроблене й дати продовжити.
-            "/api/agent/job" -> obj("state" to "saved", "result" to (tasks[query(url)]?.done ?: 0).let { done ->
+            "/api/agent/job" -> obj("state" to "saved", "result" to (tasks[param(url, "user_id")]?.done ?: 0).let { done ->
                 if (done == steps.size) waiting() else reply("Stopped", "", steps.take(done))
             })
             else -> null
@@ -148,6 +160,11 @@ object Demo {
 
     private class Connection(url: URL) : HttpURLConnection(url) {
         private val body = ByteArrayOutputStream()
+        private var size = 0L
+        private val counter = object : OutputStream() {
+            override fun write(b: Int) { size++ }
+            override fun write(b: ByteArray, off: Int, len: Int) { size += len }
+        }
         @Volatile private var closed = false
         private var input: InputStream? = null
 
@@ -159,12 +176,12 @@ object Demo {
         override fun connect() { connected = true }
         override fun disconnect() { closed = true }
         override fun usingProxy() = false
-        override fun getOutputStream() = body
+        override fun getOutputStream(): OutputStream = if (url.path == "/api/files") counter else body
 
         override fun getResponseCode(): Int {
             if (input == null) {
                 val sent = body.toString("UTF-8")
-                val reply = answer(url, if (sent.isEmpty()) JSONObject() else JSONObject(sent), ::pause)
+                val reply = answer(url, method, if (sent.isEmpty()) JSONObject() else JSONObject(sent), size, ::pause)
                 responseCode = if (reply == null) 404 else 200
                 @Suppress("UNCHECKED_CAST")
                 input = if (reply is Sequence<*>) Events((reply as Sequence<JSONObject>).iterator())

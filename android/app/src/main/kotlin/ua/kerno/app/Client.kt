@@ -3,6 +3,8 @@ package ua.kerno.app
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -91,7 +93,7 @@ class Client(
 ) {
     private fun connect(
         method: String, path: String, body: JSONObject?, stream: Boolean, call: Call?,
-        connectMs: Int = 10_000, readMs: Int = 60_000,
+        connectMs: Int = 10_000, readMs: Int = 60_000, file: ((OutputStream) -> Unit)? = null,
     ): HttpURLConnection {
         val c = open(URL(base + path))
         call?.attach(c)
@@ -110,6 +112,11 @@ class Client(
             c.setRequestProperty("Content-Type", "application/json")
             // Фіксована довжина не дає HttpURLConnection мовчки повторити POST.
             c.setFixedLengthStreamingMode(bytes.size)
+        } else if (file != null) {
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/octet-stream")
+            // Частинами, щоб великий файл не займав пам'ять телефона, а його розмір можна було не знати наперед.
+            c.setChunkedStreamingMode(0)
         }
         try {
             c.connect()
@@ -118,9 +125,20 @@ class Client(
             if (call?.cancelled == true) throw Cancelled()
             throw Unreachable("Немає з'єднання з $base")
         }
-        lossy(call) {
-            bytes?.let { b -> c.outputStream.use { it.write(b) } }
-            c.responseCode
+        try {
+            lossy(call) {
+                bytes?.let { b -> c.outputStream.use { it.write(b) } }
+                file?.let { write ->
+                    val out = c.outputStream
+                    write(out)
+                    // Лише після повного файлу: закритий раніше потік сервер прийняв би за цілий, але коротший файл.
+                    out.close()
+                }
+                c.responseCode
+            }
+        } catch (e: IOException) {
+            c.disconnect()
+            throw e
         }
         return c
     }
@@ -145,9 +163,9 @@ class Client(
 
     private fun text(
         method: String, path: String, body: JSONObject? = null, call: Call? = null,
-        connectMs: Int = 10_000, readMs: Int = 60_000,
+        connectMs: Int = 10_000, readMs: Int = 60_000, file: ((OutputStream) -> Unit)? = null,
     ): String {
-        val c = connect(method, path, body, false, call, connectMs, readMs)
+        val c = connect(method, path, body, false, call, connectMs, readMs, file)
         try {
             check(c, call)
             return lossy(call) { c.inputStream.use { it.readBytes().decodeToString() } }
@@ -167,6 +185,33 @@ class Client(
     fun get(path: String, call: Call? = null): JSONObject = json(text("GET", path, call = call))
 
     fun post(path: String, body: JSONObject): JSONObject = json(text("POST", path, body))
+
+    fun files(user: String): List<JSONObject> =
+        get("/api/files?user_id=" + encode(user)).optJSONArray("files")?.objects().orEmpty()
+
+    fun removeFile(user: String, name: String): JSONObject =
+        json(text("DELETE", "/api/files?user_id=${encode(user)}&name=${encode(name)}"))
+
+    /** Надсилає файл і повертає ім'я, під яким його збережено. `sent` отримує кількість надісланих байтів. */
+    fun upload(user: String, name: String, input: InputStream, call: Call, sent: (Long) -> Unit): String {
+        val saved = json(text("POST", "/api/files?user_id=${encode(user)}&name=${encode(name)}", call = call) { out ->
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = try {
+                    input.read(buffer)
+                } catch (e: IOException) {
+                    throw ServerError("Файл не читається на телефоні")
+                }
+                if (n < 0) break
+                total += n
+                if (total > MAX_FILE) throw ServerError(TOO_BIG)
+                out.write(buffer, 0, n)
+                sent(total)
+            }
+        })
+        return saved.text("name") ?: name
+    }
 
     private fun json(text: String) = try {
         JSONObject(text)
@@ -274,6 +319,10 @@ class Client(
 
     companion object {
         const val STREAM = "application/x-ndjson"
+
+        /** Стільки приймає сервер. */
+        const val MAX_FILE = 50L * 1024 * 1024
+        const val TOO_BIG = "Файл більший за 50 МБ"
 
         fun encode(s: String): String = URLEncoder.encode(s, "UTF-8")
 
