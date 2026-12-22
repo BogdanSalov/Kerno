@@ -18,6 +18,9 @@ class Message(val mine: Boolean, var text: String = "") {
     var steps = JSONArray()
     var pending: JSONObject? = null
     var resumable = false
+    /** Файли, які агент змінив і які можна повернути. */
+    var changed = JSONArray()
+    var undone = false
     var rating = 0
     var model: String? = null
     var web: JSONArray? = null
@@ -45,7 +48,26 @@ class Message(val mine: Boolean, var text: String = "") {
         pending = r.optJSONObject("pending")
         resumable = r.optBoolean("resumable")
         runId = r.text("run_id")
+        changed = r.optJSONArray("changed_files") ?: JSONArray()
+        undone = r.optBoolean("undone")
         common(r)
+    }
+
+    /** Правки скасовано: продовжувати це завдання вже не можна. */
+    fun undone() {
+        undone = true
+        changed = JSONArray()
+        pending = null
+        resumable = false
+    }
+
+    /** План великого завдання: пункт і чи його виконано. */
+    fun plan(): List<Pair<String, Boolean>> {
+        val all = steps.objects()
+        val items = all.firstOrNull { it.optString("tool") == "plan" }?.optJSONObject("args")?.optJSONArray("steps") ?: return emptyList()
+        if (items.length() < 2) return emptyList()
+        val done = if (status == "Answered" && !live) items.length() else all.count { it.optString("tool") == "plan_step" }
+        return (0 until items.length()).map { items.optString(it) to (it < done) }
     }
 
     /** Відповідь `/api/chat`. */
@@ -68,6 +90,7 @@ class Message(val mine: Boolean, var text: String = "") {
         .put("error", error).put("request_id", requestId).put("run_id", runId).put("turn_id", turnId)
         .put("status", status).put("steps", steps).put("pending", pending).put("resumable", resumable)
         .put("rating", rating).put("model", model).put("web", web).put("tokens", tokens).put("millis", millis)
+        .put("changed", changed).put("undone", undone)
 
     companion object {
         fun fromJson(j: JSONObject) = Message(j.optBoolean("mine"), j.optString("text")).apply {
@@ -87,6 +110,8 @@ class Message(val mine: Boolean, var text: String = "") {
             web = j.optJSONArray("web")
             tokens = j.optInt("tokens")
             millis = j.optLong("millis")
+            changed = j.optJSONArray("changed") ?: JSONArray()
+            undone = j.optBoolean("undone")
         }
     }
 }

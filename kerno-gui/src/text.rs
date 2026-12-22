@@ -200,7 +200,8 @@ impl<'a> Step<'a> {
 
     /// Один рядок для згорнутого вигляду.
     pub fn title(&self) -> String {
-        let tool = self.call.split_whitespace().next().unwrap_or("");
+        // Службові кроки (план, перевірка) підписано словами, інструменти — ім'ям з аргументами.
+        let tool = self.call.split(" {").next().unwrap_or("");
         let thought = self.thought.lines().next().unwrap_or("");
         match (thought.is_empty(), tool.is_empty()) {
             (false, false) => format!("{}. {thought} · {tool}", self.number),
@@ -275,6 +276,7 @@ mod tests {
             {"n":1, "thought":"Знайду функцію", "tool":"code_read", "args":{"path":"a.rs"}, "ok":true, "observation":"рядок\n→ ще"},
             {"n":2, "tool":"run", "args":{}, "ok":false, "observation":"код 1"},
             {"n":3, "thought":"Готово", "answer":"ok"},
+            {"n":4, "tool":"verify", "args":{"command":"cargo test"}, "ok":true, "observation":"код 0", "answer":"ok"},
         ]});
         let lines = crate::api::agent_steps(&run);
         let first = Step::parse(&lines[0]);
@@ -284,6 +286,7 @@ mod tests {
         let second = Step::parse(&lines[1]);
         assert_eq!((second.title().as_str(), second.failed), ("2. run", true));
         assert!(Step::parse(&lines[2]).answer);
+        assert_eq!(Step::parse(&lines[3]).title(), "4. перевірка змін: cargo test");
     }
 
     #[test]

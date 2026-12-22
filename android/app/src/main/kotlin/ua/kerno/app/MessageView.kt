@@ -74,6 +74,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         }
         message.error?.let { put(context.label(it, 15, R.color.error), top = if (message.text.isEmpty()) 0 else 8) }
         status?.let { put(context.label("Зупинка: $it", 14, R.color.warn), top = 6) }
+        if (message.undone) put(context.label("Зміни скасовано: файли такі, як були до завдання", 14, R.color.muted), top = 6)
         if (last) message.pending?.let { put(confirmation(it), top = 10) }
         if (message.agent && message.steps.length() > 0) {
             put(steps, top = 6)
@@ -81,6 +82,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         }
         message.web?.objects()?.takeIf { it.isNotEmpty() }?.let { put(sources(it), top = 8) }
         if (last) actions()?.let { put(it, top = 10) }
+        if (message.changed.length() > 0 && message.pending == null) put(context.button("Скасувати зміни", click = { askUndo() }), top = 10)
         if (message.turnId != null) put(footer(), top = 4)
     }
 
@@ -165,6 +167,13 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         }, top = 10)
     }
 
+    private fun askUndo() {
+        val files = (0 until message.changed.length()).joinToString("\n") { message.changed.optString(it) }
+        activity.dialog("Скасувати зміни агента?", activity.label("Файли стануть такими, як були до цього завдання:\n$files", 15, R.color.muted), "Повернути") {
+            hub.undo(chat, message, activity::toast)
+        }
+    }
+
     private fun actions(): View? = when {
         message.detached -> activity.button("Підключитися знову", primary = true) { hub.reattach(chat, message) }
         message.resumable -> activity.button("Продовжити", primary = true) { hub.resume(chat, message) }
@@ -214,6 +223,13 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         stepsShown = version
         steps.removeAllViews()
         if (all.isEmpty()) return
+        val plan = message.plan()
+        if (plan.isNotEmpty()) {
+            steps.put(activity.label("План: виконано ${plan.count { it.second }} з ${plan.size}", 14, R.color.muted, bold = true), top = 6)
+            plan.forEachIndexed { i, (text, done) ->
+                steps.put(activity.label("${i + 1}. $text", 14, if (done) R.color.ok else R.color.text), top = 2)
+            }
+        }
         steps.put(link("${if (stepsOpen) "▾" else "▸"} Кроки агента: ${all.size}") {
             stepsOpen = !stepsOpen
             renderSteps()
@@ -229,7 +245,13 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
             val args = s.optJSONObject("args")
             val target = listOf("path", "query", "name", "cmd", "command").firstNotNullOfOrNull { args?.optString(it)?.ifEmpty { null } }
             val failed = seen != null && !s.optBoolean("ok")
-            put(context.label(tool + (target?.let { "  $it" } ?: "") + if (failed) "  (помилка)" else "", 13, if (failed) R.color.error else R.color.muted, mono = true), top = 2)
+            val name = when (tool) {
+                "plan" -> "план"
+                "plan_step" -> "крок плану ${args?.optInt("done")} з ${args?.optInt("of")}"
+                "verify" -> "перевірка змін:"
+                else -> tool
+            }
+            put(context.label(name + (target?.let { "  $it" } ?: "") + if (failed) "  (помилка)" else "", 13, if (failed) R.color.error else R.color.muted, mono = true), top = 2)
         }
         val log = s.text("full_log") ?: seen
         if (log != null) {
@@ -247,6 +269,6 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
     }
 
     private companion object {
-        val STATUS = mapOf("StepLimit" to "ліміт кроків", "TimeLimit" to "ліміт часу", "Error" to "помилка", "Stopped" to "за вашим запитом")
+        val STATUS = mapOf("StepLimit" to "ліміт кроків", "TimeLimit" to "ліміт часу", "Error" to "помилка", "Stopped" to "за вашим запитом", "ChecksFailed" to "тести не проходять")
     }
 }

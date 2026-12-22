@@ -16,12 +16,15 @@ pub mod calc;
 pub mod code;
 pub mod grammar;
 pub mod profiles;
+pub(crate) mod plan;
 mod project_reports;
 pub(crate) mod saved;
 pub use profiles::AgentProfile;
 pub mod tasks;
 pub mod tools;
 mod text_blocks;
+pub mod undo;
+pub mod verify;
 pub(crate) mod workspace_tasks;
 
 use std::path::Path;
@@ -44,6 +47,8 @@ pub const STEP_PREFIX: &str = "{\"thought\": \"";
 const MAX_EXTENSIONS: usize = 4;
 /// Скільки однакових викликів поспіль без жодної правки між ними означають, що модель зациклилась.
 const MAX_REPEATS: usize = 5;
+/// Після скількох невдалих перевірок агент зупиняється й чесно каже, що тести не проходять.
+const MAX_FAILED_CHECKS: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -55,6 +60,10 @@ pub struct Limits {
     pub max_step_tokens: usize,
     /// Виконувати небезпечні дії без підтвердження.
     pub auto_approve: bool,
+    /// Запускати тести проєкту, перш ніж прийняти відповідь після правок коду.
+    pub verify: bool,
+    /// Ділити великі завдання на кроки.
+    pub plan: bool,
 }
 
 impl Default for Limits {
@@ -64,6 +73,8 @@ impl Default for Limits {
             max_time: Duration::from_secs(180),
             max_step_tokens: 256,
             auto_approve: false,
+            verify: true,
+            plan: true,
         }
     }
 }
@@ -118,6 +129,8 @@ impl AgentStep {
 pub enum AgentStatus {
     /// Модель дала фінальну відповідь.
     Answered,
+    /// Відповідь є, але тести проєкту після правок не проходять: завдання не завершене.
+    ChecksFailed,
     /// Чекаємо підтвердження небезпечної дії.
     NeedsConfirmation,
     StepLimit,
@@ -158,6 +171,30 @@ pub struct AgentRun {
     /// Недописаний крок моделі. Наступний виклик продовжує його, а не починає спочатку.
     #[serde(default)]
     partial: Option<String>,
+    /// Від моделі чекаємо план; доки його немає, вона може й одразу взятися до роботи.
+    #[serde(default)]
+    pub(crate) planning: bool,
+    #[serde(default)]
+    plan: Vec<String>,
+    #[serde(default)]
+    plan_done: usize,
+    /// Файли проєкту, змінені після останньої успішної перевірки.
+    #[serde(default)]
+    unchecked: Vec<String>,
+    /// Відповідь, яка чекає на перевірку змін.
+    #[serde(default)]
+    draft: Option<Draft>,
+    #[serde(default)]
+    pub(crate) verification: Option<verify::Verification>,
+    #[serde(default)]
+    failed_checks: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Draft {
+    answer: String,
+    /// Рішення користувача про запуск тестів, якщо роль його потребує.
+    allowed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -180,6 +217,10 @@ pub struct AgentReply {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web: Option<crate::web::WebResult>,
+    /// Чим закінчилася перевірка змін у коді (None — перевіряти було нічого).
+    pub verification: Option<verify::Verification>,
+    /// Файли, які агент змінив і які можна повернути через /api/agent/undo.
+    pub changed_files: Vec<String>,
 }
 
 /// Мовна модель, яка робить один крок агента: повертає JSON-текст і кількість токенів.
@@ -326,9 +367,7 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
     // Усе, що змінюється від завдання до завдання, стоїть наприкінці: незмінний початок
     // промпту модель бере з кешу, а не читає щоразу заново.
     if plan {
-        s.push_str(
-            "\nThe task is complex: in the first \"thought\", write a short numbered plan (3-5 steps), then follow it.\n",
-        );
+        s.push_str(plan::INSTRUCTIONS);
     }
 
     s.push_str(&format!("\nCurrent date and time: {now}.\n"));
@@ -343,7 +382,7 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
 }
 
 /// Keep the role, arguments and write rules when examples and tool prose exceed the budget.
-pub(crate) fn compact_system_prompt(specs: &[ToolSpec], now: &str, context: &str) -> String {
+pub(crate) fn compact_system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool) -> String {
     let mut prompt = String::from(
         "Kerno agent. Start with one JSON object and reply in the user's language:\n\
          {\"thought\":\"...\",\"tool\":\"name\",\"args\":{...}} or {\"thought\":\"...\",\"answer\":\"...\"}.\n\
@@ -367,6 +406,9 @@ pub(crate) fn compact_system_prompt(specs: &[ToolSpec], now: &str, context: &str
         prompt.push_str(text_blocks::INSTRUCTIONS);
     }
     prompt.push_str(web_instructions(specs));
+    if plan {
+        prompt.push_str(plan::INSTRUCTIONS);
+    }
     prompt.push_str(&format!("Date: {now}.\n"));
     prompt.push_str(context);
     prompt
@@ -391,6 +433,13 @@ impl AgentRun {
             active_time: Duration::ZERO,
             step_base: 0,
             partial: None,
+            planning: false,
+            plan: vec![],
+            plan_done: 0,
+            unchecked: vec![],
+            draft: None,
+            verification: None,
+            failed_checks: 0,
         }
     }
 
@@ -398,7 +447,7 @@ impl AgentRun {
     pub(crate) fn resumable(&self, status: AgentStatus) -> bool {
         match status {
             AgentStatus::Answered | AgentStatus::NeedsConfirmation => false,
-            AgentStatus::StepLimit | AgentStatus::TimeLimit | AgentStatus::Stopped => true,
+            AgentStatus::StepLimit | AgentStatus::TimeLimit | AgentStatus::Stopped | AgentStatus::ChecksFailed => true,
             // Без жодного кроку повтор дасть ту саму помилку (наприклад, завдання не влазить у контекст).
             AgentStatus::Error => !self.steps.is_empty() || self.partial.is_some(),
         }
@@ -409,13 +458,196 @@ impl AgentRun {
         self.step_base = self.steps.len();
         self.active_time = Duration::ZERO;
         self.error = None;
+        self.failed_checks = 0;
+        if self.draft.is_none() && self.tests_fail() {
+            // Файли могли виправити вручну, тож наступна відповідь перевіряється знову.
+            self.verification = None;
+            self.tell("The project's tests still fail after your edits. Continue: find the cause, fix it with a minimal edit, then answer.".into());
+        }
+    }
+
+    fn tests_fail(&self) -> bool {
+        self.verification.as_ref().is_some_and(|v| v.state == verify::CheckState::Failed)
+    }
+
+    /// Повідомлення моделі від сервера. Два поспіль зливаються: шаблони чату чекають чергування ролей.
+    fn tell(&mut self, text: String) {
+        match self.messages.last_mut() {
+            Some((role, last)) if role == "user" => {
+                last.push_str("\n\n");
+                last.push_str(&text);
+            }
+            _ => self.messages.push(("user".into(), text)),
+        }
+    }
+
+    /// Результат кроку для користувача: у списку кроків і в потоці подій.
+    fn note(&mut self, observation: String) {
+        if let Some(step) = self.steps.last_mut() {
+            step.observation = Some(observation);
+            crate::progress::emit(|| serde_json::json!({"kind":"step", "step":step}));
+        }
+    }
+
+    /// Після запису файлу попередня перевірка вже нічого не доводить.
+    fn track_edit(&mut self) {
+        let Some(step) = self.steps.last().filter(|s| s.ok) else { return };
+        if !matches!(step.tool.as_deref(), Some("code_edit" | "code_edit_batch"))
+            || !step.observation.as_deref().is_some_and(|o| o.starts_with("Записано "))
+        {
+            return;
+        }
+        let args = step.args.as_ref().unwrap_or(&Value::Null);
+        let edits = args["edits"].as_array().into_iter().flatten().map(|e| &e["path"]);
+        let paths: Vec<String> = edits.chain([&args["path"]]).filter_map(Value::as_str).map(str::to_owned).collect();
+        self.unchecked.extend(paths);
+        self.unchecked.sort();
+        self.unchecked.dedup();
+        self.verification = None;
+    }
+
+    /// Модель сама запустила всі потрібні тести, і вони пройшли: другий запуск зайвий.
+    fn track_tests(&mut self, code: Option<&code::CodeConfig>, tool: &str, args: &Value) {
+        let (Some(code), "run" | "run_test") = (code, tool) else { return };
+        let verify::Scope::Checks(checks) = verify::scope(code, &self.unchecked) else { return };
+        let Ok(command) = tools::command_for_tool(code, tool, args) else { return };
+        let Some(step) = self.steps.last() else { return };
+        if verify::covered_by(code, &checks, &command, step.ok, step.full_log.as_deref().unwrap_or_default()) {
+            self.unchecked.clear();
+            self.verification = Some(verify::Verification { state: verify::CheckState::Passed, command, note: String::new() });
+        }
+    }
+
+    /// Позначає крок, яким модель відповіла, як службовий, або додає новий, якщо відповіла вона дією.
+    fn service_step(&mut self, tool: &str, args: Value) {
+        match self.steps.last_mut().filter(|s| s.tool.is_none()) {
+            Some(step) => {
+                step.tool = Some(tool.into());
+                step.args = Some(args);
+            }
+            None => {
+                let mut step = AgentStep::local(tool, args, String::new(), None, true, 0);
+                step.n = self.steps.len() + 1;
+                step.observation = None;
+                self.steps.push(step);
+            }
+        }
+    }
+
+    /// Модель відповіла (останній крок уже в списку). None — робота триває: далі наступний крок
+    /// плану або перевірка змін.
+    fn finish(&mut self, answer: String, code: Option<&code::CodeConfig>, limits: &Limits) -> Option<AgentStatus> {
+        if self.plan_done + 1 < self.plan.len() {
+            self.plan_done += 1;
+            self.service_step(plan::STEP, serde_json::json!({"done": self.plan_done, "of": self.plan.len()}));
+            self.note(answer);
+            self.tell(plan::instruction(&self.plan, self.plan_done));
+            return None;
+        }
+        if limits.verify && !self.tests_fail() {
+            match code.map(|code| (code, verify::scope(code, &self.unchecked))) {
+                Some((code, verify::Scope::Checks(checks))) => {
+                    self.service_step(verify::TOOL, serde_json::json!({"command": verify::label(&code.root, &checks)}));
+                    self.draft = Some(Draft { answer, allowed: None });
+                    return None;
+                }
+                Some((_, verify::Scope::NoTests)) => {
+                    self.verification = Some(verify::Verification::not_run("у проєкті не знайдено тестів для цього коду"));
+                }
+                Some((_, verify::Scope::Nothing)) | None => {}
+            }
+        }
+        Some(self.accept(answer))
+    }
+
+    fn accept(&mut self, answer: String) -> AgentStatus {
+        if let Some(step) = self.steps.last_mut() {
+            step.answer = Some(answer);
+        }
+        if self.tests_fail() { AgentStatus::ChecksFailed } else { AgentStatus::Answered }
+    }
+
+    /// Перевіряє зміни перед відповіддю, що чекає. None — тести впали, модель виправляє далі.
+    fn check(&mut self, draft: Draft, code: Option<&code::CodeConfig>) -> Option<AgentStatus> {
+        let checks = match code.map(|code| (code, verify::scope(code, &self.unchecked))) {
+            Some((code, verify::Scope::Checks(checks))) => Some((code, checks)),
+            _ => None,
+        };
+        let Some((code, checks)) = checks.filter(|_| draft.allowed != Some(false)) else {
+            let reason = if draft.allowed == Some(false) { "ви не дозволили запуск тестів" } else { "тести проєкту зникли" };
+            self.verification = Some(verify::Verification::not_run(reason));
+            self.draft = None;
+            self.note(format!("Перевірку не виконано: {reason}."));
+            return Some(self.accept(draft.answer));
+        };
+        if self.needs_confirmation() && draft.allowed.is_none() {
+            let command = verify::label(&code.root, &checks);
+            let description = format!("Запустити тести проєкту, щоб перевірити зміни: {command}\nТека: {}", code.root.display());
+            self.pending = Some((verify::TOOL.into(), serde_json::json!({"command": command}), description));
+            return Some(AgentStatus::NeedsConfirmation);
+        }
+        let started = Instant::now();
+        let (result, report) = verify::run(code, &checks);
+        if let Some(step) = self.steps.last_mut() {
+            step.millis += started.elapsed().as_millis();
+            step.ok = report.ok;
+            step.full_log = Some(report.log);
+        }
+        let stopped = if crate::progress::cancelled() {
+            Some(AgentStatus::Stopped)
+        } else if crate::progress::expired() {
+            Some(AgentStatus::TimeLimit)
+        } else {
+            None
+        };
+        if stopped.is_some() {
+            // Відповідь лишається чекати: після «Продовжити» перевірка почнеться знову.
+            self.note("Перевірку перервано.".into());
+            return stopped;
+        }
+        self.draft = None;
+        self.note(report.summary.clone());
+        let state = result.state;
+        self.verification = Some(result);
+        match state {
+            verify::CheckState::Passed => self.unchecked.clear(),
+            verify::CheckState::NotRun => {}
+            verify::CheckState::Failed => {
+                self.failed_checks += 1;
+                if self.failed_checks < MAX_FAILED_CHECKS {
+                    self.tell(format!(
+                        "Observation ({}):\n{}\nThe task is not finished: the project's tests fail after your edits. \
+                        Fix the cause with a minimal edit, then answer. If this failure is unrelated to your edits, answer again and say so.",
+                        verify::TOOL, clip(&report.summary, MAX_OBSERVATION)
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(self.accept(draft.answer))
+    }
+
+    /// Відповідь для чату: до слів моделі сервер додає те, що перевірив сам.
+    pub fn report(&self, status: AgentStatus) -> String {
+        let answer = self.answer(status);
+        let command = |v: &verify::Verification| if v.command.is_empty() { String::new() } else { format!(" ({})", v.command) };
+        match (&self.verification, status) {
+            (_, AgentStatus::NeedsConfirmation) => answer,
+            (Some(v), AgentStatus::ChecksFailed) => format!(
+                "⚠ Завдання не завершено: після змін тести не проходять{}. Можна продовжити або скасувати зміни.\n\n{answer}", command(v)
+            ),
+            (Some(v), AgentStatus::Answered) if v.state == verify::CheckState::Passed => format!("{answer}\n\n✓ Тести проходять{}.", command(v)),
+            (Some(v), AgentStatus::Answered) => format!("{answer}\n\nЗміни не перевірено: {}.", v.note),
+            (_, AgentStatus::Answered) => answer,
+            _ if self.tests_fail() => format!("{answer}\n\n⚠ Після змін тести не проходять."),
+            _ if self.unchecked.iter().any(|f| verify::is_code(f)) => format!("{answer}\n\nЗміни в коді ще не перевірено тестами."),
+            _ => answer,
+        }
     }
 
     fn observe(&mut self, tool: &str, obs: String) {
-        if let Some(s) = self.steps.last_mut() {
-            s.observation = Some(obs.clone());
-            crate::progress::emit(|| serde_json::json!({"kind":"step", "step":s}));
-        }
+        self.note(obs.clone());
+        self.track_edit();
         if matches!(tool, "code_edit" | "code_edit_batch")
             && self.steps.last().is_some_and(|s| s.ok)
         {
@@ -439,7 +671,8 @@ impl AgentRun {
 
     /// Фінальна відповідь, або пояснення, чому її немає.
     pub fn answer(&self, status: AgentStatus) -> String {
-        if let Some(a) = self.steps.iter().rev().find_map(|s| s.answer.clone()) {
+        let done = matches!(status, AgentStatus::Answered | AgentStatus::ChecksFailed);
+        if let Some(a) = self.steps.iter().rev().find_map(|s| s.answer.clone()).filter(|_| done) {
             return a;
         }
         match status {
@@ -465,7 +698,7 @@ impl AgentRun {
                 "Помилка агента: {}",
                 self.error.clone().unwrap_or_else(|| "невідома".into())
             ) + &self.completed_edits(),
-            AgentStatus::Answered => String::new(),
+            AgentStatus::Answered | AgentStatus::ChecksFailed => String::new(),
         }
     }
 
@@ -488,19 +721,25 @@ impl AgentRun {
             .pending
             .take()
             .ok_or_else(|| anyhow::anyhow!("немає дії, що чекає підтвердження"))?;
+        if let Some(draft) = self.draft.as_mut().filter(|_| tool == verify::TOOL) {
+            // Тести запустить `drive`: їх має бути видно як роботу й можна зупинити.
+            draft.allowed = Some(approve);
+            return Ok(());
+        }
         if approve {
             crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Виконується підтверджена дія · {tool}")}));
         }
         let batch = self.pending_batch.take();
         let outcome = match (approve, batch) {
             (false, _) => None,
-            (true, Some(batch)) => Some(batch.apply(env.code).map(ToolOutcome::Done)),
+            (true, Some(batch)) => Some(batch.apply(env.code, env.journal.as_ref()).map(ToolOutcome::Done)),
             (true, None) => Some(run_tool(env, &tool, &args, true)),
         };
         let (obs, ok) = match outcome {
             Some(Ok(ToolOutcome::Done(s))) => (s, true),
             Some(Ok(ToolOutcome::Report(report))) => {
                 self.record_report(&tool, report);
+                self.track_tests(env.code, &tool, &args);
                 return Ok(());
             }
             Some(Ok(ToolOutcome::NeedsConfirm(d))) => {
@@ -545,6 +784,12 @@ impl AgentRun {
             }
             if crate::progress::expired() {
                 return AgentStatus::TimeLimit;
+            }
+            if let Some(draft) = self.draft.clone() {
+                match self.check(draft, env.code) {
+                    Some(status) => return status,
+                    None => continue,
+                }
             }
             if self.stuck() {
                 self.error = Some("модель повторює ту саму дію без результату. Уточніть завдання або продовжіть його.".into());
@@ -633,11 +878,13 @@ impl AgentRun {
             });
             let tool = v.get("tool").and_then(Value::as_str).map(str::to_string);
             if let (Some(a), None) = (&answer, &tool) {
-                step.answer = Some(a.clone());
                 step.ok = true;
                 step.millis = ts.elapsed().as_millis();
                 self.steps.push(step);
-                return AgentStatus::Answered;
+                match self.finish(a.clone(), env.code, limits) {
+                    Some(status) => return status,
+                    None => continue,
+                }
             }
             let Some(tool) = tool else {
                 step.millis = ts.elapsed().as_millis();
@@ -673,6 +920,21 @@ impl AgentRun {
                 step.file_args = Some(args.clone());
             }
             step.args = display.get_mut("args").map(Value::take);
+            if tool == plan::TOOL && std::mem::take(&mut self.planning) {
+                let steps = plan::parse(&args);
+                step.ok = true;
+                step.args = Some(serde_json::json!({"steps": steps}));
+                step.millis = ts.elapsed().as_millis();
+                self.steps.push(step);
+                if steps.len() > 1 {
+                    self.note(plan::listing(&steps));
+                    self.tell(plan::instruction(&steps, 0));
+                    self.plan = steps;
+                } else {
+                    self.observe(plan::TOOL, "No plan is needed. Do the task now.".into());
+                }
+                continue;
+            }
             let create = tool == "code_edit"
                 && args["old"].as_str().unwrap_or("").is_empty()
                 && args["new"].is_string();
@@ -720,11 +982,15 @@ impl AgentRun {
                     });
                     self.observe(&tool, obs.clone());
                     if already_observed {
-                        self.steps.last_mut().unwrap().answer = Some(obs + &self.completed_edits());
-                        return AgentStatus::Answered;
+                        if let Some(status) = self.finish(obs + &self.completed_edits(), env.code, limits) {
+                            return status;
+                        }
                     }
                 }
-                Ok(ToolOutcome::Report(report)) => self.record_report(&tool, report),
+                Ok(ToolOutcome::Report(report)) => {
+                    self.record_report(&tool, report);
+                    self.track_tests(env.code, &tool, &args);
+                }
                 Ok(ToolOutcome::NeedsConfirm(desc)) => {
                     self.pending = Some((tool, args, desc));
                     return AgentStatus::NeedsConfirmation;
@@ -1061,6 +1327,10 @@ impl Llm for HfLlm<'_> {
                 continue;
             }
 
+            if plan::drop_finished_step(&mut msgs) {
+                continue;
+            }
+
             // Keep the current user message and attachment intact; shorten old tool output first.
             let mut shortened = 0;
             for (_, observation) in msgs.iter_mut().skip(2).filter(|(role, text)| {
@@ -1143,6 +1413,7 @@ mod tests {
             tasks_path: dir.join("tasks.json"),
             now: Local::now(),
             code: None,
+            journal: None,
         }
     }
 
@@ -1359,6 +1630,148 @@ mod tests {
             run.resolve_pending(&mut env, false).unwrap();
         }
         assert!(!dir.path().join("README.md").exists());
+    }
+
+    const OPS_TEST: &str = "import unittest\nfrom ops import add\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n";
+
+    /// Проєкт на Python з одним тестом, який зараз падає.
+    fn python_project() -> (tempfile::TempDir, code::CodeConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ops.py"), "def add(a, b):\n    return a - b\n").unwrap();
+        std::fs::write(dir.path().join("test_ops.py"), OPS_TEST).unwrap();
+        let code = code::CodeConfig::new(dir.path(), &[], Duration::from_secs(60)).unwrap();
+        (dir, code)
+    }
+
+    fn edit(old: &str, new: &str) -> String {
+        serde_json::json!({"thought":"edit", "tool":"code_edit", "args":{"path":"ops.py", "old":old, "new":new}}).to_string()
+    }
+
+    const DONE: &str = r#"{"thought":"done","answer":"Готово"}"#;
+
+    fn tools_used(run: &AgentRun) -> Vec<&str> {
+        run.steps.iter().map(|s| s.tool.as_deref().unwrap_or("-")).collect()
+    }
+
+    #[test]
+    fn answer_waits_until_the_tests_pass() {
+        let (dir, code) = python_project();
+        let mut memory = MemoryStore::new(32);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let limits = Limits { auto_approve: true, ..Default::default() };
+        let (wrong, right) = (edit("a - b", "a * b"), edit("a * b", "a + b"));
+        let mut model = Script(vec![&wrong, DONE, &right, DONE]);
+        let mut run = AgentRun::new("v".into(), "s".into(), "fix");
+        let status = run.drive(&mut model, &mut env, &limits);
+        assert_eq!(status, AgentStatus::Answered);
+        assert_eq!(tools_used(&run), ["code_edit", "verify", "code_edit", "verify"]);
+        assert!(!run.steps[1].ok && run.steps[1].answer.is_none(), "невдала перевірка не є відповіддю");
+        assert!(run.messages.iter().any(|(role, text)| role == "user" && text.contains("The task is not finished")));
+        assert_eq!(run.answer(status), "Готово");
+        assert_eq!(run.report(status), "Готово\n\n✓ Тести проходять (pytest).");
+        assert!(run.messages.windows(2).all(|w| w[0].0 != w[1].0), "ролі чергуються");
+    }
+
+    #[test]
+    fn failing_tests_are_never_reported_as_done() {
+        let (dir, code) = python_project();
+        let mut memory = MemoryStore::new(32);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let limits = Limits { auto_approve: true, ..Default::default() };
+        let (wrong, right) = (edit("a - b", "a * b"), edit("a * b", "a + b"));
+        // Друга відповідь без нової правки: тести вдруге не запускаються.
+        let mut model = Script(vec![&wrong, DONE, DONE, &right, DONE]);
+        let mut run = AgentRun::new("v".into(), "s".into(), "fix");
+        let status = run.drive(&mut model, &mut env, &limits);
+        assert_eq!(status, AgentStatus::ChecksFailed);
+        assert_eq!(tools_used(&run), ["code_edit", "verify", "-"]);
+        assert!(run.report(status).starts_with("⚠ Завдання не завершено") && run.resumable(status));
+
+        run.resume();
+        assert_eq!(run.answer(AgentStatus::Stopped).lines().next(), Some("Завдання зупинено. Виконано кроків: 3. Його можна продовжити з цього місця."));
+        assert_eq!(run.drive(&mut model, &mut env, &limits), AgentStatus::Answered);
+        assert!(run.messages.windows(2).all(|w| w[0].0 != w[1].0), "ролі чергуються");
+    }
+
+    #[test]
+    fn own_passing_tests_and_text_files_need_no_check() {
+        let (dir, code) = python_project();
+        let mut memory = MemoryStore::new(32);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let limits = Limits { auto_approve: true, ..Default::default() };
+        let right = edit("a - b", "a + b");
+        let mut model = Script(vec![&right, r#"{"tool":"run","args":{"command":"pytest"}}"#, DONE]);
+        let mut run = AgentRun::new("v".into(), "s".into(), "fix");
+        let status = run.drive(&mut model, &mut env, &limits);
+        assert_eq!(tools_used(&run), ["code_edit", "run", "-"], "{:?}", run.steps[1].observation);
+        assert!(run.report(status).contains("✓ Тести проходять"));
+
+        let mut model = Script(vec![r#"{"tool":"code_edit","args":{"path":"README.md","old":"","new":"text"}}"#, DONE]);
+        let mut run = AgentRun::new("d".into(), "s".into(), "document");
+        let status = run.drive(&mut model, &mut env, &limits);
+        assert_eq!((status, run.report(status).as_str(), run.steps.len()), (AgentStatus::Answered, "Готово", 2));
+    }
+
+    #[test]
+    fn specialist_asks_before_running_tests() {
+        for allow in [true, false] {
+            let (dir, code) = python_project();
+            let mut memory = MemoryStore::new(32);
+            let mut env = env(dir.path(), &mut memory);
+            env.code = Some(&code);
+            let right = edit("a - b", "a + b");
+            let mut model = Script(vec![&right, DONE]);
+            let mut run = AgentRun::new("v".into(), "s".into(), "fix");
+            run.profile = AgentProfile::TestDiagnosis;
+            assert_eq!(run.drive(&mut model, &mut env, &Limits::default()), AgentStatus::NeedsConfirmation);
+            run.resolve_pending(&mut env, true).unwrap();
+            assert_eq!(run.drive(&mut model, &mut env, &Limits::default()), AgentStatus::NeedsConfirmation);
+            let pending = run.pending_action().unwrap();
+            assert!(pending.tool == "verify" && pending.description.contains("pytest"));
+            run.resolve_pending(&mut env, allow).unwrap();
+            let status = run.drive(&mut model, &mut env, &Limits::default());
+            assert_eq!(status, AgentStatus::Answered);
+            let report = run.report(status);
+            assert!(report.contains(if allow { "✓ Тести проходять" } else { "ви не дозволили" }), "{report}");
+        }
+    }
+
+    #[test]
+    fn large_task_is_done_step_by_step() {
+        let (dir, code) = python_project();
+        let mut memory = MemoryStore::new(32);
+        let mut env = env(dir.path(), &mut memory);
+        env.code = Some(&code);
+        let limits = Limits { auto_approve: true, ..Default::default() };
+        let right = edit("a - b", "a + b");
+        let mut model = Script(vec![
+            r#"{"thought":"split","tool":"plan","args":{"steps":["fix add","describe it"]}}"#,
+            &right,
+            r#"{"thought":"ok","answer":"add fixed in ops.py"}"#,
+            DONE,
+        ]);
+        let mut run = AgentRun::new("p".into(), "s".into(), "task");
+        run.planning = true;
+        let status = run.drive(&mut model, &mut env, &limits);
+        assert_eq!(status, AgentStatus::Answered);
+        // Проміжні кроки тестів не запускають, лише остання відповідь.
+        assert_eq!(tools_used(&run), ["plan", "code_edit", "plan_step", "verify"]);
+        assert_eq!(run.steps[0].observation.as_deref(), Some("1. fix add\n2. describe it"));
+        assert_eq!(run.steps[2].observation.as_deref(), Some("add fixed in ops.py"));
+        assert_eq!(run.answer(status), "Готово");
+        assert!(run.messages.iter().any(|(_, t)| t.starts_with("Plan step 2 of 2: describe it")));
+        assert!(run.messages.windows(2).all(|w| w[0].0 != w[1].0), "ролі чергуються");
+
+        // Модель, яка не склала плану, працює без нього, а пізніше вигадати план чи перевірку не може.
+        let mut model = Script(vec![
+            r#"{"tool":"now","args":{}}"#, r#"{"tool":"verify","args":{}}"#, DONE,
+        ]);
+        let mut run = AgentRun::new("q".into(), "s".into(), "task");
+        assert_eq!(run.drive(&mut model, &mut env, &limits), AgentStatus::Answered);
+        assert!(run.steps[1].observation.as_deref().unwrap().contains("невідомий інструмент"));
     }
 
     #[test]
@@ -1745,7 +2158,7 @@ mod tests {
         let common = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
         assert!(common + 100 > a.len(), "{common} of {}", a.len());
         assert!(a.contains("2026-12-22 11:30") && a.contains("one"));
-        let compact = compact_system_prompt(&specs, "2026-12-22 11:30", "one");
+        let compact = compact_system_prompt(&specs, "2026-12-22 11:30", "one", false);
         assert!(compact.contains(r#"{"thought":"...","answer":"..."}"#) && compact.contains("2026-12-22 11:30"));
     }
 

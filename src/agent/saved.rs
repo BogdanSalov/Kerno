@@ -66,7 +66,7 @@ impl SavedRun {
             run_id: run.id.clone(),
             turn_id: None,
             status: self.status,
-            answer: run.answer(self.status),
+            answer: run.report(self.status),
             steps: run.steps.clone(),
             pending: run.pending_action(),
             resumable: run.resumable(self.status),
@@ -75,6 +75,8 @@ impl SavedRun {
             millis: run.active_time.as_millis(),
             model: Some(self.model.clone()),
             web: run.web.clone(),
+            verification: run.verification.clone(),
+            changed_files: vec![],
         }
     }
 }

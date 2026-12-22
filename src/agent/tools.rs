@@ -14,6 +14,7 @@ use serde_json::Value;
 use super::calc;
 use super::code::CodeConfig;
 use super::tasks::TaskStore;
+use super::undo::Journal;
 use crate::memory::{embed_text, MemoryStore};
 use crate::tensor::cosine;
 use crate::web::{chunk_text, WebClient};
@@ -274,6 +275,8 @@ pub struct ToolEnv<'a> {
     pub now: DateTime<Local>,
     /// Проєкт коду (None — інструменти коду вимкнені).
     pub code: Option<&'a CodeConfig>,
+    /// Куди записувати зміни файлів для відкату (None — власна дія користувача).
+    pub journal: Option<Journal>,
 }
 
 fn s_arg<'v>(args: &'v Value, k: &str) -> Result<&'v str> {
@@ -590,19 +593,15 @@ pub fn run_tool(
                     content.len()
                 )));
             }
-            if let Some(d) = p.parent() {
-                std::fs::create_dir_all(d)?;
-            }
-            if append {
-                use std::io::Write;
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&p)?
-                    .write_all(content.as_bytes())?;
-            } else {
-                std::fs::write(&p, content)?;
-            }
+            let mut body = if append && exists { std::fs::read(&p)? } else { vec![] };
+            body.extend_from_slice(content.as_bytes());
+            std::fs::create_dir_all(&env.sandbox)?;
+            Journal::write(env.journal.as_ref(), &env.sandbox, &[(&p, Some(&body))], || {
+                if let Some(d) = p.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+                Ok(std::fs::write(&p, &body)?)
+            })?;
             done(format!(
                 "{} {rel} ({new_len} байт)",
                 if append {
@@ -623,7 +622,7 @@ pub fn run_tool(
             if !confirmed {
                 return Ok(ToolOutcome::NeedsConfirm(format!("Видалити файл {rel}")));
             }
-            std::fs::remove_file(&p)?;
+            Journal::write(env.journal.as_ref(), &env.sandbox, &[(&p, None)], || Ok(std::fs::remove_file(&p)?))?;
             done(format!("видалено {rel}"))
         }
         "code_tree" | "code_search" | "code_symbol" | "code_read" | "code_edit" | "code_edit_batch" | "run" | "run_test"
@@ -740,7 +739,7 @@ pub fn run_tool(
                     if confirmed {
                         let log = batch.preview.clone();
                         Ok(ToolOutcome::Report(super::code::CommandResult {
-                            summary: batch.apply(Some(c))?,
+                            summary: batch.apply(Some(c), env.journal.as_ref())?,
                             log,
                             ok: true,
                         }))
@@ -770,10 +769,12 @@ pub fn run_tool(
                     if !confirmed {
                         return Ok(ToolOutcome::NeedsConfirm(format!("{}\n{}", p.display(), clip(&diff, 1500))));
                     }
-                    if let Some(d) = p.parent() {
-                        std::fs::create_dir_all(d)?;
-                    }
-                    std::fs::write(&p, body)?;
+                    Journal::write(env.journal.as_ref(), &c.root, &[(&p, Some(body.as_bytes()))], || {
+                        if let Some(d) = p.parent() {
+                            std::fs::create_dir_all(d)?;
+                        }
+                        Ok(std::fs::write(&p, &body)?)
+                    })?;
                     Ok(ToolOutcome::Report(super::code::CommandResult {
                         summary: format!("Записано {rel}"),
                         log: diff,
@@ -820,6 +821,7 @@ mod tests {
             tasks_path: dir.join("tasks.json"),
             now: Local::now(),
             code: None,
+            journal: None,
         }
     }
 

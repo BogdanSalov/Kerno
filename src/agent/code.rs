@@ -23,6 +23,8 @@ mod rust_analyzer;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::undo::Journal;
+
 /// Теки, які не показуються й не обшукуються.
 const SKIP_DIRS: &[&str] = &[
     "target",
@@ -117,7 +119,7 @@ impl PreparedBatch {
         Ok(())
     }
 
-    pub(super) fn apply(self, code: Option<&CodeConfig>) -> Result<String> {
+    pub(super) fn apply(self, code: Option<&CodeConfig>, journal: Option<&Journal>) -> Result<String> {
         anyhow::ensure!(
             code.is_some_and(|c| c.root == self.root),
             "workspace змінився після попереднього перегляду"
@@ -126,6 +128,11 @@ impl PreparedBatch {
         for edit in &self.edits {
             self.verify(edit)?;
         }
+        let files: Vec<_> = self.edits.iter().map(|e| (e.path.as_path(), Some(e.updated.as_bytes()))).collect();
+        Journal::write(journal, &self.root, &files, || self.write())
+    }
+
+    fn write(&self) -> Result<String> {
         let mut staged = Vec::with_capacity(self.edits.len());
         for edit in &self.edits {
             let parent = edit.path.parent().context("відсутня батьківська тека")?;
@@ -165,7 +172,8 @@ impl PreparedBatch {
     }
 }
 
-fn batch_original(root: &Path, path: &Path) -> Result<Option<String>> {
+/// Шлях веде до звичайного файлу всередині `root` (або файлу ще немає), без посилань.
+pub(super) fn ensure_plain(root: &Path, path: &Path) -> Result<()> {
     // Відкидаємо посилання на будь-якому рівні, щоб пакет не мав кількох імен для одного шляху.
     for part in path.ancestors().take_while(|p| *p != root) {
         match part.symlink_metadata() {
@@ -182,6 +190,11 @@ fn batch_original(root: &Path, path: &Path) -> Result<Option<String>> {
         root.canonicalize()? == root && root.is_dir(),
         "розташування workspace змінилося"
     );
+    Ok(())
+}
+
+fn batch_original(root: &Path, path: &Path) -> Result<Option<String>> {
+    ensure_plain(root, path)?;
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -669,6 +682,8 @@ impl CodeConfig {
             .stderr(Stdio::piped())
             .env("CARGO_TERM_COLOR", "never")
             .env("NO_COLOR", "1")
+            // Кеш Python звіряє час із точністю до секунди: одразу після правки він запустив би старий код.
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .spawn()
             .with_context(|| format!("не вдалося запустити {}", args[0]))?;
         let received = Arc::new(AtomicU64::new(0));

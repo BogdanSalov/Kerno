@@ -21,6 +21,7 @@
 //!   POST   /api/agent/confirm      {"user_id", "run_id", "approve": true|false} — рішення щодо небезпечної дії
 //!   POST   /api/agent/resume       {"user_id", "run_id"} — продовжити зупинене завдання
 //!   POST   /api/agent/stop         {"user_id"} — зупинити завдання чату
+//!   POST   /api/agent/undo         {"user_id", "run_id"} — повернути файли до стану перед завданням
 //!   GET    /api/agent/job?user_id= завдання чату: активне, завершене або збережене на диску
 //!   POST   /api/agent/tool         {"user_id", "tool", "args": {...}} — викликати інструмент напряму
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
@@ -254,6 +255,12 @@ struct Args {
     /// Виконувати небезпечні дії агента (перезапис і видалення) без підтвердження
     #[arg(long)]
     agent_auto_approve: bool,
+    /// Не запускати тести проєкту перед відповіддю агента, який змінив код
+    #[arg(long)]
+    agent_no_verify: bool,
+    /// Не ділити великі завдання агента на кроки
+    #[arg(long)]
+    agent_no_plan: bool,
     /// Тека проєкту коду для агента: вмикає інструменти code_tree, code_search, code_read,
     /// code_edit (з підтвердженням) і run (команди з білого списку)
     #[arg(long, env = "KERNO_AGENT_WORKSPACE")]
@@ -794,6 +801,24 @@ async fn agent_stop(State(st): State<AppState>, Json(r): Json<UserReq>) -> impl 
     Json(serde_json::json!({ "stopped": st.jobs.stop(&r.user_id) }))
 }
 
+#[derive(Deserialize)]
+struct UndoReq {
+    #[serde(default)]
+    user_id: String,
+    run_id: String,
+}
+
+async fn agent_undo(State(st): State<AppState>, Json(r): Json<UndoReq>) -> Result<impl IntoResponse, AppError> {
+    if st.jobs.get(&r.user_id).is_some_and(|job| job.active()) {
+        return Err(anyhow::anyhow!("агент ще працює в цьому чаті. Спершу зупиніть його").into());
+    }
+    let dir = st.models.base.agent.dir.clone();
+    let (user, run) = (r.user_id.clone(), r.run_id.clone());
+    let files = tokio::task::spawn_blocking(move || Engine::undo_in(&dir, &user, &run)).await??;
+    st.jobs.mark_undone(&r.user_id, &r.run_id);
+    Ok(Json(serde_json::json!({ "files": files })))
+}
+
 /// Завдання агента в цьому чаті: активне, щойно завершене або збережене до перезапуску.
 async fn agent_job(
     State(st): State<AppState>,
@@ -1106,6 +1131,8 @@ async fn main() -> anyhow::Result<()> {
                 max_time: seconds_or_unlimited(args.agent_timeout),
                 max_step_tokens: args.agent_step_tokens.max(16),
                 auto_approve: args.agent_auto_approve,
+                verify: !args.agent_no_verify,
+                plan: !args.agent_no_plan,
             },
             sampling: kerno::hf::Sampling {
                 temperature: args.agent_temperature,
@@ -1229,6 +1256,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/agent/confirm", post(agent_confirm))
         .route("/api/agent/resume", post(agent_resume))
         .route("/api/agent/stop", post(agent_stop))
+        .route("/api/agent/undo", post(agent_undo))
         .route("/api/agent/job", get(agent_job))
         .route("/api/agent/tool", post(agent_tool))
         .route("/api/tasks", get(tasks))
