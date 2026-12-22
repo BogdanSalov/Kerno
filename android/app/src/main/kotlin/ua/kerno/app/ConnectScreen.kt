@@ -40,7 +40,7 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
             val pad = context.dp(20)
             setPadding(pad, context.dp(28), pad, pad)
             put(context.label("Kerno", 30, bold = true))
-            put(context.label("Підключіть телефон до Kerno на комп'ютері в тій самій мережі.", 16, R.color.muted), top = 4)
+            put(context.label("Підключіть телефон до Kerno на комп'ютері в тій самій мережі або на сервері в інтернеті.", 16, R.color.muted), top = 4)
 
             put(context.row {
                 put(context.heading("Комп'ютери поруч"), 0, weight = 1f)
@@ -51,6 +51,7 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
             put(list, top = 4)
 
             put(context.heading("За адресою"), top = 28)
+            put(context.label("У локальній мережі або сервер в інтернеті, наприклад kerno.example.com.", 15, R.color.muted), top = 6)
             put(address, top = 10)
             put(error, top = 6)
             put(connect, top = 10)
@@ -85,7 +86,7 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
         if (auto && last != null) {
             state.text = "Підключаюся до ${last.name}…"
             setBusy(true)
-            hub.connect(last.base, null) { result ->
+            hub.connect(last.base, null, last.remote) { result ->
                 setBusy(false)
                 result.onSuccess { opened() }.onFailure { e ->
                     if (needsCode(e)) activity.askCode(last.base, last.name, e.message) { opened() }
@@ -129,7 +130,7 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
         refresh.isEnabled = false
         spinner.visibility = View.VISIBLE
         state.text = prefix + "Шукаю в мережі телефона…"
-        val ports = setOfNotNull(DEFAULT_PORT, hub.last?.let { java.net.URL(it.base).port.takeIf { p -> p > 0 } })
+        val ports = setOfNotNull(DEFAULT_PORT, hub.last?.base?.takeIf { it.startsWith("http://") }?.let { java.net.URL(it).port.takeIf { p -> p > 0 } })
         hub.background({
             hub.lan.scan(ports) { hello -> activity.runOnUiThread { if (id == scanning) add(hello) } }
         }) {

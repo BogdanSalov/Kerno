@@ -31,6 +31,9 @@ const TITLE: &str = "Kerno — чат";
 #[serde(default)]
 struct Settings {
     server: String,
+    /// Адреса з `--server` і та, на яку її замінено після реєстрації: ярлик із кодом не має
+    /// реєструвати пристрій під час кожного запуску.
+    signed: Option<(String, String)>,
     user: String,
     timeout_secs: u64,
     dark: bool,
@@ -52,7 +55,7 @@ enum SideTab {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { server: "http://127.0.0.1:8080".into(), user: "default".into(), timeout_secs: 300, dark: true, zoom: 1.0, show_chats: true, side_open: false, side_tab: SideTab::Tasks }
+        Self { server: "http://127.0.0.1:8080".into(), signed: None, user: "default".into(), timeout_secs: 300, dark: true, zoom: 1.0, show_chats: true, side_open: false, side_tab: SideTab::Tasks }
     }
 }
 
@@ -357,7 +360,11 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, cli: Cli) -> Self {
         let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
         if let Some(s) = cli.server {
-            settings.server = s;
+            let s = api::normalize_base(&s);
+            settings.server = match &settings.signed {
+                Some((from, to)) if *from == s => to.clone(),
+                _ => s,
+            };
         }
         if let Some(u) = cli.user {
             settings.user = u;
@@ -503,8 +510,11 @@ impl App {
     fn check_connection(&mut self, ctx: &egui::Context) {
         self.last_check = Instant::now();
         self.checking = true;
-        let c = Client::new(&self.settings.server, self.settings.timeout_secs.min(10));
-        api::spawn(&self.tx, ctx, move || Event::Health(c.health()));
+        let (server, timeout) = (self.settings.server.clone(), self.settings.timeout_secs.min(10));
+        api::spawn(&self.tx, ctx, move || {
+            let (signed, res) = Client::sign_in_and_check(&server, timeout);
+            Event::Health { server, signed, res }
+        });
     }
 
     fn refresh_data(&mut self, ctx: &egui::Context) {
@@ -1005,15 +1015,28 @@ impl App {
                 }
                 self.info = r.ok();
             }
-            Event::Health(r) => {
+            Event::Health { server, signed, res } => {
                 self.checking = false;
-                let before = std::mem::replace(&mut self.conn, match r {
+                if server != self.settings.server {
+                    // Поки тривала перевірка, адресу змінили.
+                    return;
+                }
+                let registered = signed.is_some();
+                if let Some(to) = signed {
+                    if self.draft.server == server {
+                        self.draft.server = to.clone();
+                    }
+                    self.settings.signed = Some((server, to.clone()));
+                    self.settings.server = to;
+                    self.client = Client::new(&self.settings.server, self.settings.timeout_secs);
+                }
+                let before = std::mem::replace(&mut self.conn, match res {
                     Ok(_) => Conn::Ok,
                     Err(e) => Conn::Err(e),
                 });
                 // Сервер з'явився пізніше за вікно або перезапустився: дочитуємо все, що пропустили.
                 let missed = before == Conn::Ok && self.info.is_none();
-                if self.conn == Conn::Ok && (matches!(before, Conn::Err(_)) || missed) {
+                if self.conn == Conn::Ok && (matches!(before, Conn::Err(_)) || missed || registered) {
                     self.refresh_data(ctx);
                 }
             }
@@ -1033,8 +1056,12 @@ impl App {
                     }
                 }
             }
-            Event::TestConn(addr, r) => {
-                self.test_result = Some(match r {
+            Event::TestConn { server, signed, res } => {
+                let addr = server.split('?').next().unwrap_or_default().trim_end_matches('/').to_string();
+                if let Some(to) = signed.filter(|_| api::normalize_base(&self.draft.server) == server) {
+                    self.draft.server = to;
+                }
+                self.test_result = Some(match res {
                     Ok(_) => Ok(format!("З'єднання з {addr} є.")),
                     Err(e) => Err(format!("{addr}: {e}")),
                 });

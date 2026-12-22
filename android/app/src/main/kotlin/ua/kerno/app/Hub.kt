@@ -2,6 +2,7 @@ package ua.kerno.app
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.AtomicFile
@@ -11,7 +12,8 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 
-data class Server(val name: String, val base: String, val token: String?)
+/** `remote` — адреса того самого сервера в інтернеті, якщо вона є. */
+data class Server(val name: String, val base: String, val token: String?, val remote: String? = null)
 
 /**
  * Стан додатка: сервер, чати й запити, що виконуються. Живе довше за екран.
@@ -86,10 +88,15 @@ class Hub(context: Context) {
 
     private fun saved(name: String): Server? = prefs.getString("server:$name", null)?.let {
         val j = JSONObject(it)
-        Server(name, j.getString("base"), j.text("token"))
+        Server(name, j.getString("base"), j.text("token"), j.text("remote"))
     }
 
-    fun client(server: Server) = Client(server.base, server.token, ::open)
+    fun client(server: Server) = Client(server.base, server.token, ::open).apply {
+        fallback = server.remote
+        switched = { base ->
+            main.post { this@Hub.server?.let { if (it.name == server.name) this@Hub.server = it.copy(base = base) } }
+        }
+    }
 
     private fun open(url: java.net.URL) = if (Demo.handles(url)) Demo.open(url) else lan.open(url)
 
@@ -107,19 +114,38 @@ class Hub(context: Context) {
 
     // ---------- Підключення ----------
 
-    /** Перевіряє адресу й код. ServerError з кодом 401 означає, що потрібен (інший) код. */
-    fun connect(base: String, code: String?, done: (Result<Server>) -> Unit) = background({
-        val hello = Client(base, null, ::open).hello()
-        val token = code?.trim()?.ifEmpty { null } ?: saved(hello.name)?.token
+    /**
+     * Перевіряє адресу й код. ServerError з кодом 401 означає, що потрібен (інший) код.
+     * `remote` — запасна адреса в інтернеті, якщо за `base` сервера немає.
+     */
+    fun connect(base: String, code: String?, remote: String? = null, done: (Result<Server>) -> Unit) = background({
+        val hello = try {
+            Client(base, null, ::open).hello()
+        } catch (e: java.io.IOException) {
+            // У чужій мережі за тією ж локальною адресою може відповісти й чужий пристрій.
+            if (remote == null || remote == base) throw e
+            Client(remote, null, ::open).hello()
+        }
+        val known = saved(hello.name)
+        var token = code?.trim()?.ifEmpty { null } ?: known?.token
         if (hello.auth && token == null) throw ServerError("", 401)
-        val next = Server(hello.name, base, token)
+        if (hello.auth && token != null && Client.isCode(token)) {
+            token = Client(hello.base, token, ::open).register(listOf(Build.MANUFACTURER, Build.MODEL).joinToString(" "))
+        }
+        val direct = Client(hello.base, token, ::open)
+        val online = runCatching { direct.remoteUrl() }
+        // Старіший сервер цього не знає; збій зв'язку теж не привід забувати адресу.
+        val next = Server(hello.name, hello.base, token, if (online.isSuccess) online.getOrNull() else known?.remote)
         val client = client(next)
         next to (client.get("/api/info") to runCatching { client.get("/api/models") }.getOrNull())
     }) { result ->
         result.onSuccess { (next, data) ->
             // Демо не запам'ятовується: наступний запуск знову шукає комп'ютер.
+            // Локальна адреса лишається першою: удома вона швидша й працює без інтернету.
             if (base != Demo.BASE) prefs.edit()
-                .putString("server:${next.name}", JSONObject().put("base", next.base).put("token", next.token).toString())
+                .putString("server:${next.name}", JSONObject()
+                    .put("base", if (next.base == next.remote) saved(next.name)?.base ?: next.base else next.base)
+                    .put("token", next.token).put("remote", next.remote).toString())
                 .putString("last", next.name)
                 .apply()
             server = next
@@ -149,7 +175,7 @@ class Hub(context: Context) {
             val client = client(asked)
             client.get("/api/info") to client.get("/api/models")
         }) { result ->
-            if (server != asked) return@background
+            if (server?.name != asked.name) return@background
             result.onSuccess {
                 info = it.first
                 models = it.second

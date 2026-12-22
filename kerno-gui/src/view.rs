@@ -771,9 +771,11 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut self.draft.server).desired_width(width).hint_text("http://127.0.0.1:8080"));
             if ui.button("Перевірити").clicked() {
                 self.test_result = None;
-                let c = Client::new(&self.draft.server, self.draft.timeout_secs.min(10));
-                let addr = api::normalize_base(&self.draft.server);
-                api::spawn(&self.tx, &ctx, move || Event::TestConn(addr, c.health()));
+                let (server, timeout) = (api::normalize_base(&self.draft.server), self.draft.timeout_secs.min(10));
+                api::spawn(&self.tx, &ctx, move || {
+                    let (signed, res) = Client::sign_in_and_check(&server, timeout);
+                    Event::TestConn { server, signed, res }
+                });
             }
         });
         match &self.test_result {

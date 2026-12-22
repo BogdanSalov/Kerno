@@ -44,9 +44,11 @@ use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 
 mod access;
 mod awake;
+mod devices;
 mod files;
 mod github;
 mod jobs;
+mod remote;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -88,13 +90,31 @@ struct Args {
     /// те саме дає `[server] lan = true` у kerno.toml
     #[arg(long)]
     lan: bool,
+    /// Відкрити сервер в інтернет за цим доменом: HTTPS із безкоштовним сертифікатом Let's Encrypt, вхід за кодом
+    /// доступу. Домен має вказувати на сервер, а порт 443 ззовні — вести на --https-port
+    #[arg(long, env = "KERNO_DOMAIN")]
+    domain: Option<String>,
+    /// Порт цього комп'ютера для HTTPS (за замовчуванням 8443)
+    #[arg(long, env = "KERNO_HTTPS_PORT")]
+    https_port: Option<u16>,
+    /// Інша служба сертифікатів ACME (для перевірок) і файл її кореневого сертифіката
+    #[arg(long, hide = true)]
+    acme_directory: Option<String>,
+    #[arg(long, hide = true)]
+    acme_ca: Option<PathBuf>,
+    /// Тека для сертифіката HTTPS
+    #[arg(long, default_value = "./data/https")]
+    https_dir: PathBuf,
+    /// Файл зі списком пристроїв, які ввійшли за кодом
+    #[arg(long, default_value = "./data/devices.json")]
+    devices_file: PathBuf,
     /// Власний код доступу, щонайменше 8 латинських літер або цифр (інакше створюється й зберігається сам)
     #[arg(long, env = "KERNO_ACCESS_CODE", hide_env_values = true)]
     access_code: Option<String>,
     /// Файл, де зберігається створений код доступу
     #[arg(long, default_value = "./data/access-code")]
     access_code_file: PathBuf,
-    /// Створити новий код доступу: пристрої зі старим кодом втратять доступ
+    /// Створити новий код доступу й відключити всі пристрої
     #[arg(long, conflicts_with = "access_code")]
     new_access_code: bool,
     /// Порт сервера
@@ -1218,12 +1238,15 @@ async fn main() -> anyhow::Result<()> {
     let host = args.host.as_deref().unwrap_or(if args.lan || settings.server.lan { "0.0.0.0" } else { "127.0.0.1" });
     let addr: SocketAddr = format!("{host}:{}", args.port).parse()?;
     anyhow::ensure!(!args.lan || !addr.ip().is_loopback(), "--lan несумісний з локальною адресою --host {host}");
-    let code = if addr.ip().is_loopback() {
+    let domain = args.domain.as_deref().or(settings.server.domain.as_deref()).filter(|d| !d.trim().is_empty());
+    let remote = domain.map(remote::Remote::new).transpose()?;
+    let code = if addr.ip().is_loopback() && remote.is_none() {
         None
     } else {
         Some(access::load_code(args.access_code.as_deref(), &args.access_code_file, args.new_access_code)?)
     };
-    let access = access::Access::new(code, addr);
+    let devices = devices::Devices::load(&args.devices_file, args.new_access_code)?;
+    let access = access::Access::new(code, addr, devices, remote.clone());
     let searxng_url = args
         .searxng_url
         .clone()
@@ -1466,8 +1489,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/icon-180.png", get(|| async { ([(CONTENT_TYPE, "image/png")], include_bytes!("../assets/icon/kerno-touch-180.png")) }))
         .route("/health", get(|| async { "ok" }))
         .route("/api/hello", get(access::hello))
+        .route("/api/devices", post(access::register).layer(axum::extract::DefaultBodyLimit::max(4096)))
         .with_state(access.clone());
-    let pairing = Router::new().route("/api/pairing", get(access::pairing)).with_state(access.clone());
+    let pairing = Router::new()
+        .route("/api/pairing", get(access::pairing))
+        .route("/api/devices", get(access::devices))
+        .route("/api/devices/{id}", axum::routing::delete(access::remove_device).patch(access::change_device))
+        .with_state(access.clone());
     let app = Router::new()
         .route("/api/info", get(info))
         .route("/api/dispatch", post(dispatch))
@@ -1539,10 +1567,31 @@ async fn main() -> anyhow::Result<()> {
     if let Some(banner) = access.banner() {
         println!("{banner}");
     }
+    let https = match remote {
+        Some(remote) => {
+            let options = remote::Options {
+                port: args.https_port.or(settings.server.https_port).unwrap_or(8443),
+                dir: args.https_dir.clone(),
+                ddns_url: settings.server.ddns_url.clone(),
+                directory: args.acme_directory.clone(),
+                ca: args.acme_ca.clone(),
+            };
+            let access = access.clone();
+            Some(remote.serve(options, app.clone().layer(Extension(access::Public)), move || {
+                if let Some(banner) = access.remote_banner() {
+                    println!("{banner}");
+                }
+            })?)
+        }
+        None => None,
+    };
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             jobs.stop_all();
+            if let Some(https) = https {
+                https.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+            }
         })
         .await?;
     if let Some(h) = searxng.as_mut() {

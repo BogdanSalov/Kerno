@@ -4,14 +4,19 @@ import java.net.URI
 
 const val DEFAULT_PORT = 8080
 
-/** Адреса сервера з поля вводу або з посилання `http://ip:порт/?token=КОД`. */
+/** Адреса сервера з поля вводу або з посилання `http://ip:порт/?token=КОД` чи `https://домен/?token=КОД`. */
 data class Address(val base: String, val token: String?) {
     companion object {
         /** Кидає [IllegalArgumentException] з текстом для користувача. */
         fun parse(input: String): Address {
             val text = input.trim()
-            require(text.isNotEmpty()) { "Введіть адресу комп'ютера, наприклад 192.168.43.10" }
-            val uri = runCatching { URI(if ("://" in text) text else "http://$text") }.getOrNull()
+            require(text.isNotEmpty()) { "Введіть адресу, наприклад 192.168.43.10 або kerno.example.com" }
+            val uri = runCatching {
+                if ("://" in text) return@runCatching URI(text)
+                val local = URI("http://$text")
+                // Ім'я в інтернеті без порту: такий сервер працює лише через https.
+                if (local.host == null || local.port > 0 || isLocal(local.host) || ipv4(local.host) != null) local else URI("https://$text")
+            }.getOrNull()
             val host = uri?.host
             require(uri != null && host != null && uri.scheme.lowercase() in listOf("http", "https")) {
                 "Не схоже на адресу. Приклад: 192.168.43.10:8080"

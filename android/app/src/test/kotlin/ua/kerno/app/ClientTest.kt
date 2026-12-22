@@ -218,4 +218,35 @@ class ClientTest {
         }
         assertTrue(!whole)
     }
+
+    @Test
+    fun leavingHomeSwitchesToTheInternetAddress() {
+        val remote = serve(reply("""{"a":1}"""), reply("""{"a":2}""")).base
+        val gone = ServerSocket(0).use { "http://127.0.0.1:${it.localPort}" }
+        val moved = mutableListOf<String>()
+        val client = Client(gone, "KEY") { it.openConnection() as HttpURLConnection }.apply {
+            fallback = remote
+            switched = { moved += it }
+        }
+        assertEquals(1, client.post("/api/x", JSONObject()).getInt("a"))
+        assertEquals(2, client.get("/api/y").getInt("a"))
+        assertEquals(listOf(remote), moved)
+        assertEquals(2, requests.size)
+        socket?.close()
+        assertThrows(Unreachable::class.java) { client.get("/api/z") }
+    }
+
+    @Test
+    fun codeIsExchangedForADeviceKey() {
+        val client = serve(
+            reply("""{"token":"KEY"}"""),
+            reply("", "404 Not Found"),
+            reply("""{"error":"Неправильний код"}""", "401 Unauthorized"),
+        )
+        assertEquals("KEY", client.register("Pixel"))
+        assertTrue("Authorization: Bearer AB2C-D3EF" in requests[0] && "Pixel" in requests[0])
+        assertEquals("старий сервер приймає сам код", "AB2C-D3EF", client.register("Pixel"))
+        assertEquals(401, assertThrows(ServerError::class.java) { client.register("Pixel") }.code)
+        assertTrue(Client.isCode("AB2C-D3EF") && !Client.isCode("K".repeat(32)))
+    }
 }

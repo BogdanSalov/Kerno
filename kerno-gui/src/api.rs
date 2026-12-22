@@ -39,8 +39,9 @@ pub enum Event {
     Info(Result<Value, String>),
     Feedback { chat: String, idx: usize, what: Feedback, res: Result<Value, String> },
     Rollback(Result<Value, String>),
-    Health(Result<String, String>),
-    TestConn(String, Result<String, String>),
+    /// `server` — адреса, яку перевіряли; `signed` — вона ж із ключем, якщо пристрій щойно зареєстровано.
+    Health { server: String, signed: Option<String>, res: Result<String, String> },
+    TestConn { server: String, signed: Option<String>, res: Result<String, String> },
     /// Перевірка workspace чату на сервері.
     Workspace { chat: String, res: Result<Value, String> },
     /// Проєкти на сервері.
@@ -135,6 +136,18 @@ impl Client {
 
     pub fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
         Self::handle(self.agent.post(&self.url(path)).send_json(body))
+    }
+
+    /// Перевіряє з'єднання. Якщо в адресі ще код доступу, спершу обмінює його на ключ цього пристрою
+    /// і повертає адресу з ключем.
+    pub fn sign_in_and_check(server: &str, timeout_secs: u64) -> (Option<String>, Result<String, String>) {
+        match sign_in(server, timeout_secs) {
+            Ok(signed) => {
+                let res = Self::new(signed.as_deref().unwrap_or(server), timeout_secs).health();
+                (signed, res)
+            }
+            Err(e) => (None, Err(e)),
+        }
     }
 
     pub fn health(&self) -> Result<String, String> {
@@ -438,6 +451,29 @@ pub fn spawn(tx: &Sender<Event>, ctx: &egui::Context, f: impl FnOnce() -> Event 
     });
 }
 
+/// Довжина ключа пристрою; код доступу завжди коротший.
+const KEY_LEN: usize = 32;
+
+fn sign_in(server: &str, timeout_secs: u64) -> Result<Option<String>, String> {
+    let (base, code) = split_code(&normalize_base(server));
+    if !code.is_some_and(|c| c.chars().filter(char::is_ascii_alphanumeric).count() < KEY_LEN) {
+        return Ok(None);
+    }
+    let client = Client::new(server, timeout_secs);
+    let name = format!("Програма для ПК · {}", gethostname::gethostname().to_string_lossy());
+    let mut resp = client.agent.post(&client.url("/api/devices")).send_json(json!({ "name": name })).map_err(|e| format!("немає з'єднання: {e}"))?;
+    if !matches!(resp.status().as_u16(), 200 | 401 | 429) {
+        // Старіший сервер приймає лише сам код, а серверу лише для цього комп'ютера код не потрібен.
+        return Ok(None);
+    }
+    let ok = resp.status().is_success();
+    let v: Value = resp.body_mut().read_json().map_err(|e| e.to_string())?;
+    match v["token"].as_str() {
+        Some(key) if ok => Ok(Some(format!("{base}/?token={key}"))),
+        _ => Err(v["error"].as_str().unwrap_or("сервер не прийняв код доступу").to_string()),
+    }
+}
+
 /// Чи працює сервер на цьому ж комп'ютері.
 pub fn is_local(base: &str) -> bool {
     let address = base.split_once("://").map_or(base, |(_, rest)| rest).split('/').next().unwrap_or_default();
@@ -445,10 +481,23 @@ pub fn is_local(base: &str) -> bool {
     host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// «localhost:8080» → «http://localhost:8080», без кінцевого «/».
+/// «localhost:8080» → «http://localhost:8080», «kerno.example.com» → «https://kerno.example.com», без кінцевого «/».
 pub fn normalize_base(s: &str) -> String {
     let s = s.trim().trim_end_matches('/');
-    if s.starts_with("http://") || s.starts_with("https://") { s.to_string() } else { format!("http://{s}") }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        s.to_string()
+    } else if is_public_name(s) {
+        format!("https://{s}")
+    } else {
+        format!("http://{s}")
+    }
+}
+
+/// Домен без порту: такий сервер відкрито в інтернет, а там Kerno працює лише через HTTPS.
+fn is_public_name(address: &str) -> bool {
+    let host = address.split(['/', '?']).next().unwrap_or_default();
+    host.contains('.') && !host.contains(':') && host.parse::<std::net::IpAddr>().is_err()
+        && ![".local", ".lan", ".home", ".internal", ".home.arpa"].iter().any(|s| host.ends_with(s))
 }
 
 /// `http://192.168.1.10:8080/?token=XXXX-XXXX` (посилання, яке показує сервер) → адреса й код доступу.
@@ -766,6 +815,44 @@ mod tests {
         }).unwrap();
         assert_eq!(reply["reply"], "done");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn code_is_exchanged_for_a_device_key_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = "K".repeat(KEY_LEN);
+        let body = format!(r#"{{"token":"{key}"}}"#);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let (mut line, mut length) = (String::new(), 0);
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /api/devices "), "{line}");
+            while line != "\r\n" {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            std::io::Read::read_exact(&mut reader, &mut vec![0; length]).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let signed = sign_in(&format!("{address}/?token=ABCD-2345"), 5).unwrap().unwrap();
+        server.join().unwrap();
+        assert_eq!(signed, format!("http://{address}/?token={key}"));
+        // Із ключем чи без коду реєструватися не треба: запитів більше немає.
+        assert_eq!(sign_in(&signed, 5), Ok(None));
+        assert_eq!(sign_in(&address.to_string(), 5), Ok(None));
+    }
+
+    #[test]
+    fn domains_use_https() {
+        assert_eq!(normalize_base(" kerno.example.com/?token=ABCD-2345"), "https://kerno.example.com/?token=ABCD-2345");
+        assert_eq!(normalize_base("kerno.example.com:8080"), "http://kerno.example.com:8080");
+        assert_eq!(normalize_base("192.168.1.10"), "http://192.168.1.10");
+        assert_eq!(normalize_base("laptop.local"), "http://laptop.local");
     }
 
     #[test]

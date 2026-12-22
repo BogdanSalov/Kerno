@@ -93,13 +93,36 @@ class Route(val helper: String?, val repo: String? = null, val task: String? = n
 
 /** HTTP-клієнт Kerno. Усі виклики блокуючі. `open` обирає мережу, через яку видно сервер. */
 class Client(
-    val base: String,
+    base: String,
     private val token: String?,
     private val open: (URL) -> HttpURLConnection,
 ) {
+    @Volatile
+    var base = base
+        private set
+
+    /** Адреса того самого сервера в інтернеті: сюди переходимо, коли локальна мережа лишилася позаду. */
+    var fallback: String? = null
+    var switched: (String) -> Unit = {}
+
+    /** З'єднання не встановилося, тож запит ще не надіслано і його можна безпечно спрямувати на іншу адресу. */
     private fun connect(
         method: String, path: String, body: JSONObject?, stream: Boolean, call: Call?,
         connectMs: Int = 10_000, readMs: Int = 60_000, file: ((OutputStream) -> Unit)? = null,
+    ): HttpURLConnection = try {
+        connectOnce(method, path, body, stream, call, connectMs, readMs, file)
+    } catch (e: Unreachable) {
+        val other = fallback
+        if (other == null || other == base) throw e
+        val c = connectOnce(method, path, body, stream, call, connectMs, readMs, file, other)
+        base = other
+        switched(other)
+        c
+    }
+
+    private fun connectOnce(
+        method: String, path: String, body: JSONObject?, stream: Boolean, call: Call?,
+        connectMs: Int, readMs: Int, file: ((OutputStream) -> Unit)?, base: String = this.base,
     ): HttpURLConnection {
         val c = open(URL(base + path))
         call?.attach(c)
@@ -227,6 +250,20 @@ class Client(
     fun get(path: String, call: Call? = null): JSONObject = json(text("GET", path, call = call))
 
     fun post(path: String, body: JSONObject): JSONObject = json(text("POST", path, body))
+
+    /**
+     * Обмінює код доступу на ключ цього телефона, який на сервері можна відкликати окремо.
+     * Старіший Kerno такого не вміє, а Kerno лише для свого комп'ютера цього не потребує: там лишається сам код.
+     */
+    fun register(device: String): String? = try {
+        post("/api/devices", JSONObject().put("name", device)).getString("token")
+    } catch (e: ServerError) {
+        if (e.code == 401 || e.code == 429) throw e
+        token
+    }
+
+    /** Адреса сервера в інтернеті, якщо її ввімкнено. */
+    fun remoteUrl(): String? = get("/api/devices").text("remote_url")?.takeIf { it.startsWith("https://") }
 
     fun files(user: String): List<JSONObject> =
         get("/api/files?user_id=" + encode(user)).optJSONArray("files")?.objects().orEmpty()
@@ -360,6 +397,9 @@ class Client(
     }
 
     companion object {
+        /** Ключ пристрою довший за будь-який код доступу. */
+        fun isCode(token: String): Boolean = token.count { it.isLetterOrDigit() } < 32
+
         const val STREAM = "application/x-ndjson"
 
         /** Стільки приймає сервер. */
