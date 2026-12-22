@@ -190,6 +190,11 @@ pub(crate) fn tokenizer(meta: &Map<String, Value>) -> Result<tokenizers::Tokeniz
         let piece = if vocab.contains_key(token) && ty == Some(5) {
             placeholder = format!("<|kerno_unused_{i}|>");
             placeholder.as_str()
+        } else if ty == Some(4) && model == "llama" && token.contains('▁') {
+            // Старі конвертації Gemma 3 записують пробіли в user-defined токенах як ▁,
+            // а додані токени порівнюються з текстом до заміни пробілів.
+            placeholder = token.replace('▁', " ");
+            placeholder.as_str()
         } else {
             token
         };
@@ -276,7 +281,20 @@ mod tests {
         out.extend(s.as_bytes());
     }
 
-    fn fixture(path: &Path, source: &Path, q8: bool) {
+    /// Назва й дані тензора так, як їх записує конвертер llama.cpp для Gemma 3.
+    fn gemma_field(field: &str) -> &str {
+        match field {
+            "post_attention_layernorm.weight" => "post_attention_norm",
+            "pre_feedforward_layernorm.weight" => "ffn_norm",
+            "post_feedforward_layernorm.weight" => "post_ffw_norm",
+            "self_attn.q_norm.weight" => "attn_q_norm",
+            "self_attn.k_norm.weight" => "attn_k_norm",
+            _ => "",
+        }
+    }
+
+    fn fixture(path: &Path, source: &Path, q8: bool, metadata: &[(&str, Value)]) {
+        let gemma = metadata[0].1 == "gemma3";
         let mut matrices = Vec::new();
         for entry in std::fs::read_dir(source).unwrap().flatten() {
             if entry.path().extension().is_none_or(|ext| ext != "safetensors") {
@@ -292,6 +310,7 @@ mod tests {
                     _ => {
                         let (layer, field) = name.strip_prefix("model.layers.").unwrap().split_once('.').unwrap();
                         let stem = match field {
+                            _ if gemma && !gemma_field(field).is_empty() => gemma_field(field),
                             "input_layernorm.weight" => "attn_norm",
                             "post_attention_layernorm.weight" => "ffn_norm",
                             "self_attn.q_proj.weight" => "attn_q",
@@ -306,7 +325,13 @@ mod tests {
                         format!("blk.{layer}.{stem}.weight")
                     }
                 };
-                if name.ends_with(".attn_q.weight") || name.ends_with(".attn_k.weight") {
+                if gemma && name.ends_with("norm.weight") {
+                    for v in data.chunks_exact_mut(4) {
+                        let one_plus = f32::from_le_bytes(v.try_into().unwrap()) + 1.0;
+                        v.copy_from_slice(&one_plus.to_le_bytes());
+                    }
+                }
+                if !gemma && (name.ends_with(".attn_q.weight") || name.ends_with(".attn_k.weight")) {
                     let row = tensor.shape()[1] * 4;
                     for (head, input) in data.chunks_exact_mut(16 * row).zip(tensor.data().chunks_exact(16 * row)) {
                         for r in 0..16 {
@@ -331,40 +356,39 @@ mod tests {
                 matrices.push((name, tensor.shape().to_vec(), kind, data));
             }
         }
-        let metadata = [
-            ("general.architecture", json!("llama")),
-            ("llama.embedding_length", json!(64)),
-            ("llama.attention.head_count", json!(4)),
-            ("llama.attention.head_count_kv", json!(2)),
-            ("llama.block_count", json!(2)),
-            ("llama.feed_forward_length", json!(128)),
-            ("llama.context_length", json!(128)),
-            ("llama.attention.layer_norm_rms_epsilon", json!(1e-5)),
-            ("tokenizer.ggml.model", json!("gpt2")),
-            ("tokenizer.ggml.pre", json!("llama-bpe")),
-            ("tokenizer.ggml.tokens", json!((33u8..=126).map(|c| (c as char).to_string()).chain(["Ġ".into(), "</s>".into()]).collect::<Vec<_>>())),
-            ("tokenizer.ggml.merges", json!(Vec::<String>::new())),
-            ("tokenizer.ggml.eos_token_id", json!(95)),
-            ("tokenizer.chat_template", json!("{% for message in messages %}{{ message.content }}{% endfor %}")),
-        ];
         let mut header = b"GGUF".to_vec();
         header.extend(3u32.to_le_bytes());
         header.extend((matrices.len() as u64).to_le_bytes());
         header.extend((metadata.len() as u64).to_le_bytes());
         for (key, value) in metadata {
             string(&mut header, key);
-            match value {
+            match *value {
                 Value::String(ref s) => {
                     header.extend(8u32.to_le_bytes());
                     string(&mut header, s);
                 }
                 Value::Array(ref values) => {
                     header.extend(9u32.to_le_bytes());
-                    header.extend(8u32.to_le_bytes());
+                    let kind = if values.iter().all(Value::is_i64) {
+                        5u32
+                    } else if values.iter().all(Value::is_f64) {
+                        6
+                    } else {
+                        8
+                    };
+                    header.extend(kind.to_le_bytes());
                     header.extend((values.len() as u64).to_le_bytes());
                     for value in values {
-                        string(&mut header, value.as_str().unwrap());
+                        match kind {
+                            5 => header.extend((value.as_i64().unwrap() as i32).to_le_bytes()),
+                            6 => header.extend((value.as_f64().unwrap() as f32).to_le_bytes()),
+                            _ => string(&mut header, value.as_str().unwrap()),
+                        }
                     }
+                }
+                Value::Bool(b) => {
+                    header.extend(7u32.to_le_bytes());
+                    header.push(b as u8);
                 }
                 _ if value.is_u64() => {
                     header.extend(4u32.to_le_bytes());
@@ -399,9 +423,26 @@ mod tests {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hf-llama");
         let dir = tempfile::tempdir().unwrap();
         let baseline = HfModel::load(&source, ScaleMode::Auto).unwrap();
-        for (q8, tolerance) in [(false, 1e-5), (true, 0.03)] {
+        let metadata = [
+            ("general.architecture", json!("llama")),
+            ("llama.embedding_length", json!(64)),
+            ("llama.attention.head_count", json!(4)),
+            ("llama.attention.head_count_kv", json!(2)),
+            ("llama.block_count", json!(2)),
+            ("llama.feed_forward_length", json!(128)),
+            ("llama.context_length", json!(128)),
+            ("llama.attention.layer_norm_rms_epsilon", json!(1e-5)),
+            ("tokenizer.ggml.model", json!("gpt2")),
+            ("tokenizer.ggml.pre", json!("llama-bpe")),
+            ("tokenizer.ggml.tokens", json!((33u8..=126).map(|c| (c as char).to_string()).chain(["Ġ".into(), "</s>".into()]).collect::<Vec<_>>())),
+            ("tokenizer.ggml.merges", json!(Vec::<String>::new())),
+            ("tokenizer.ggml.eos_token_id", json!(95)),
+            ("tokenizer.chat_template", json!("{% for message in messages %}{{ message.content }}{% endfor %}")),
+        ];
+        // Q8: похибка ваг і активацій, округлених до int8.
+        for (q8, tolerance) in [(false, 1e-5), (true, 0.05)] {
             let path = dir.path().join("tiny.gguf");
-            fixture(&path, &source, q8);
+            fixture(&path, &source, q8, &metadata);
             let gguf = Gguf::open(&path).unwrap();
             let model = HfModel::load(&path, ScaleMode::Auto).unwrap();
             assert!(model.lm_head.is_mapped());
@@ -427,5 +468,86 @@ mod tests {
             file.set_len(file.metadata().unwrap().len() - 1).unwrap();
             assert!(Gguf::open(&path).is_err());
         }
+    }
+
+    #[test]
+    fn gemma3_gguf_matches_safetensors_logits() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hf-gemma3");
+        let dir = tempfile::tempdir().unwrap();
+        let baseline = HfModel::load(&source, ScaleMode::Auto).unwrap();
+        let (tokens, scores, types) = gemma_vocab();
+        let metadata = [
+            ("general.architecture", json!("gemma3")),
+            ("gemma3.embedding_length", json!(64)),
+            ("gemma3.attention.head_count", json!(4)),
+            ("gemma3.attention.head_count_kv", json!(2)),
+            ("gemma3.attention.key_length", json!(32)),
+            ("gemma3.attention.value_length", json!(32)),
+            // Вікно 4 з глобальним останнім шаром, як у layer_types фікстури.
+            ("gemma3.attention.sliding_window", json!(4)),
+            ("gemma3.attention.sliding_window_pattern", json!(3)),
+            ("gemma3.block_count", json!(3)),
+            ("gemma3.feed_forward_length", json!(128)),
+            ("gemma3.context_length", json!(128)),
+            ("gemma3.attention.layer_norm_rms_epsilon", json!(1e-6)),
+            ("gemma3.rope.freq_base", json!(1e6)),
+            ("gemma3.rope.scaling.type", json!("linear")),
+            ("gemma3.rope.scaling.factor", json!(8.0)),
+            ("tokenizer.ggml.model", json!("llama")),
+            ("tokenizer.ggml.tokens", json!(tokens)),
+            ("tokenizer.ggml.scores", json!(scores)),
+            ("tokenizer.ggml.token_type", json!(types)),
+            ("tokenizer.ggml.bos_token_id", json!(2)),
+            ("tokenizer.ggml.eos_token_id", json!(1)),
+            ("tokenizer.ggml.unknown_token_id", json!(3)),
+            ("tokenizer.ggml.add_space_prefix", json!(false)),
+            ("tokenizer.chat_template", json!("{{ bos_token }}{% for message in messages %}<start_of_turn>{{ message.content }}<end_of_turn>{% endfor %}")),
+        ];
+        for (q8, tolerance) in [(false, 1e-5), (true, 0.03)] {
+            let path = dir.path().join("gemma.gguf");
+            fixture(&path, &source, q8, &metadata);
+            let model = HfModel::load(&path, ScaleMode::Auto).unwrap();
+            assert!(model.lm_head.is_mapped());
+            assert_eq!(model.cfg.layer_sliding, baseline.cfg.layer_sliding);
+            let tok = HfTokenizer::load(&path, &model.cfg).unwrap();
+            let text = tok.render(&[("user".into(), "ab  ab\n\nab".into())]).unwrap();
+            let tokens = tok.encode(&text).unwrap();
+            assert_eq!(tokens, [2, 4, 12, 7, 12, 6, 12, 5]);
+            assert_eq!(tok.decode(&tokens), "ab  ab\n\nab");
+            assert_eq!(tok.stop, [1, 5]);
+
+            // Довше за ковзне вікно, щоб локальні й глобальні шари розійшлися.
+            let tokens: Vec<u32> = (0..24).map(|i| (i * 37 + 5) % 96).collect();
+            let expected = baseline.logits_all(&tokens);
+            let actual = model.logits_all(&tokens);
+            let max = actual.iter().flatten().zip(expected.iter().flatten())
+                .map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(max < tolerance, "Q8 {q8}: {max}");
+
+            // Файл <модель>.tokenizer.json важливіший за вбудований словник: тут у ньому немає злиттів.
+            let companion = path.with_extension("tokenizer.json");
+            let mut other: Value = serde_json::from_str(&tok.tok.to_string(false).unwrap()).unwrap();
+            other["model"]["merges"] = json!([]);
+            std::fs::write(&companion, other.to_string()).unwrap();
+            let tok = HfTokenizer::load(&path, &model.cfg).unwrap();
+            assert_eq!(tok.encode("ab").unwrap(), [10, 11]);
+            assert!(tok.has_template());
+            // Чужий словник не приймається.
+            other["model"]["vocab"] = json!({"<unk>": 3, "x": 12});
+            std::fs::write(&companion, other.to_string()).unwrap();
+            assert!(HfTokenizer::load(&path, &model.cfg).is_err());
+            std::fs::remove_file(companion).unwrap();
+        }
+    }
+
+    /// 96 токенів у стилі Gemma: службові, user-defined (пробіли як ▁) і звичайні.
+    fn gemma_vocab() -> (Vec<String>, Vec<f64>, Vec<i32>) {
+        let head = ["<pad>", "<eos>", "<bos>", "<unk>", "<start_of_turn>", "<end_of_turn>", "\n\n", "▁▁",
+            "\n", "▁", "a", "b", "ab"];
+        let tokens: Vec<String> = head.map(String::from).into_iter()
+            .chain((13..96).map(|i| char::from_u32(0x400 + i).unwrap().to_string())).collect();
+        let types = (0..96).map(|i| match i { 0..=5 => 3, 6 | 7 => 4, _ => 1 }).collect();
+        let scores = (0..96).map(|i| if i < 8 { -1000.5 } else { -(i as f64) - 0.5 }).collect();
+        (tokens, scores, types)
     }
 }
