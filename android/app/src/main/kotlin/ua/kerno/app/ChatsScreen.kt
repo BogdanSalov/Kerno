@@ -20,7 +20,7 @@ class ChatsScreen(activity: MainActivity) : Screen(activity) {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
-            put(context.label(server?.base?.substringAfter("://").orEmpty(), 13, R.color.muted))
+            put(context.label(if (hub.demo) "Заготовлені відповіді, без моделі" else server?.base?.substringAfter("://").orEmpty(), 13, R.color.muted))
         }
         put(context.topBar(title, null, context.iconButton(R.drawable.ic_more, "Меню", click = ::menu)))
         put(ScrollView(context).apply { addView(list) }, height = 0, weight = 1f)
@@ -40,7 +40,8 @@ class ChatsScreen(activity: MainActivity) : Screen(activity) {
         list.removeAllViews()
         val chats = hub.serverChats()
         if (chats.isEmpty()) {
-            list.put(activity.label("Тут будуть ваші чати. Почніть перший: Kerno відповідатиме з комп'ютера.", 16, R.color.muted).apply {
+            list.put(activity.label(if (hub.demo) "Почніть чат, щоб подивитися, як працює додаток. Комп'ютер для цього не потрібен."
+                else "Тут будуть ваші чати. Почніть перший: Kerno відповідатиме з комп'ютера.", 16, R.color.muted).apply {
                 setPadding(context.dp(4), context.dp(24), context.dp(4), 0)
             })
         }
@@ -84,7 +85,7 @@ class ChatsScreen(activity: MainActivity) : Screen(activity) {
     private fun menu(anchor: View) {
         PopupMenu(activity, anchor).apply {
             menu.add("Користувач: ${hub.user}").setOnMenuItemClickListener { editUser(); true }
-            menu.add("Інший комп'ютер").setOnMenuItemClickListener {
+            menu.add(if (hub.demo) "Підключити комп'ютер" else "Інший комп'ютер").setOnMenuItemClickListener {
                 hub.disconnect()
                 activity.show(ConnectScreen(activity))
                 true

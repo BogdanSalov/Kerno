@@ -55,6 +55,10 @@ class ConnectScreen(activity: MainActivity, private val auto: Boolean = false) :
             put(error, top = 6)
             put(connect, top = 10)
 
+            put(context.heading("Комп'ютера немає поруч?"), top = 32)
+            put(context.label("Подивіться чат і агента на заготовлених відповідях.", 15, R.color.muted), top = 6)
+            put(context.button("Відкрити демо") { connectTo(Demo.BASE, Demo.NAME, null) }, top = 10)
+
             put(context.heading("Якщо телефон роздає інтернет"), top = 32)
             put(context.label(
                 "1. Увімкніть на телефоні точку доступу.\n" +
