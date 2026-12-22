@@ -3,11 +3,15 @@
 //!   cargo dist                    готовий образ у target/dist/ (тека + .tar.gz)
 //!   cargo dist --portable         бінарники для будь-якого x86-64 CPU (без target-cpu=native)
 //!   cargo dist --no-gui --train   без kerno-gui, з kerno-train
+//!   cargo dist --no-android       без Android-додатка
 //!   cargo dist --out ~/kerno      скопіювати образ у свою теку
+//!   cargo xtask android           лише Android-додаток: target/dist/kerno-android.apk
 //!
 //! Образ містить release-бінарники kerno, kerno-tools і kerno-gui, kerno.toml (з kerno.toml.example),
-//! configs/, порожні models/ і data/, скрипти запуску та README. Моделі не включаються:
+//! Android-додаток kerno-android.apk, configs/, порожні models/ і data/, скрипти запуску та README. Моделі не включаються:
 //! їх кладуть у models/ (кожна модель — окрема підтека).
+
+mod android;
 
 use std::env;
 use std::fs;
@@ -19,6 +23,7 @@ cargo xtask <команда>
 
 Команди:
   dist        зібрати готовий образ програми в target/dist/
+  android     зібрати лише Android-додаток: target/dist/kerno-android.apk
   help        ця довідка
 
 Параметри dist:
@@ -27,6 +32,12 @@ cargo xtask <команда>
   --no-gui        без kerno-gui
   --train         додати kerno-train (feature train, довше збирається)
   --no-archive    не пакувати в .tar.gz
+  --no-android    без Android-додатка
+  --android       зупинитися, якщо Android Studio не знайдено (інакше образ збереться без додатка)
+
+Параметри dist і android (потрібні, якщо Android Studio не знайшлася сама):
+  --android-studio DIR   тека Android Studio
+  --android-sdk DIR      тека Android SDK
 ";
 
 struct Opts {
@@ -35,6 +46,17 @@ struct Opts {
     gui: bool,
     train: bool,
     archive: bool,
+    android: Android,
+    android_paths: android::Paths,
+}
+
+/// Чи збирати Android-додаток.
+#[derive(Clone, Copy, PartialEq)]
+enum Android {
+    /// Якщо знайдено Android Studio.
+    Auto,
+    Required,
+    Off,
 }
 
 fn main() {
@@ -43,6 +65,7 @@ fn main() {
     let rest: Vec<String> = args.collect();
     let res = match cmd.as_str() {
         "dist" => parse(&rest).and_then(|o| dist(&o)),
+        "android" => parse(&rest).and_then(|o| android_only(&o)),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
@@ -56,7 +79,8 @@ fn main() {
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { out: None, portable: false, gui: true, train: false, archive: true };
+    let mut o = Opts { out: None, portable: false, gui: true, train: false, archive: true,
+        android: Android::Auto, android_paths: android::Paths::default() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -65,6 +89,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-gui" => o.gui = false,
             "--train" => o.train = true,
             "--no-archive" => o.archive = false,
+            "--no-android" => o.android = Android::Off,
+            "--android" => o.android = Android::Required,
+            "--android-studio" => o.android_paths.studio = Some(dir_arg(a, it.next())?),
+            "--android-sdk" => o.android_paths.sdk = Some(dir_arg(a, it.next())?),
             "-h" | "--help" => {
                 print!("{HELP}");
                 exit(0);
@@ -73,6 +101,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         }
     }
     Ok(o)
+}
+
+/// Абсолютний шлях: Gradle запускається з іншої теки.
+fn dir_arg(name: &str, value: Option<&String>) -> Result<PathBuf, String> {
+    let dir = value.ok_or(format!("{name} потребує шляху"))?;
+    std::path::absolute(dir).map_err(|e| format!("{dir}: {e}"))
 }
 
 fn root() -> PathBuf {
@@ -125,8 +159,35 @@ fn make_executable(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn android_only(o: &Opts) -> Result<(), String> {
+    let root = root();
+    let apk = android::build(&root, &android::find(&root, &o.android_paths)?)?;
+    let dir = root.join("target").join("dist");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dst = dir.join(android::APK);
+    fs::copy(&apk, &dst).map_err(|e| format!("{}: {e}", apk.display()))?;
+    eprintln!("\nГотово: {}", dst.display());
+    Ok(())
+}
+
 fn dist(o: &Opts) -> Result<(), String> {
     let root = root();
+    // Інструменти шукаємо до довгої збірки, щоб про їх брак стало відомо одразу.
+    let mut skipped = None;
+    let android_tools = match o.android {
+        Android::Off => None,
+        mode => match android::find(&root, &o.android_paths) {
+            Ok(tools) => Some(tools),
+            Err(e) if mode == Android::Required || o.android_paths.studio.is_some() || o.android_paths.sdk.is_some() => {
+                return Err(e);
+            }
+            Err(e) => {
+                eprintln!("Увага: образ буде без Android-додатка. {e}");
+                skipped = Some(e);
+                None
+            }
+        },
+    };
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let name = format!("kerno-{}-{}-{}", version(&root), env::consts::OS, env::consts::ARCH);
     let out = o.out.clone().unwrap_or_else(|| root.join("target").join("dist").join(&name));
@@ -144,6 +205,7 @@ fn dist(o: &Opts) -> Result<(), String> {
         build.env("RUSTFLAGS", "");
     }
     run(&mut build)?;
+    let apk = android_tools.map(|tools| android::build(&root, &tools)).transpose()?;
 
     // 2. Тека образу. Наявні models/ і data/ користувача не чіпаємо, решту оновлюємо.
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -160,6 +222,11 @@ fn dist(o: &Opts) -> Result<(), String> {
         let dst = out.join(&file);
         let _ = fs::remove_file(&dst);
         fs::copy(release.join(&file), &dst).map_err(|e| format!("{file}: {e}"))?;
+    }
+    // Без нової збірки прибираємо й старий APK: він може не підходити до нового сервера.
+    let _ = fs::remove_file(out.join(android::APK));
+    if let Some(apk) = &apk {
+        fs::copy(apk, out.join(android::APK)).map_err(|e| format!("{}: {e}", apk.display()))?;
     }
     let _ = fs::remove_dir_all(out.join("configs"));
     copy_dir(&root.join("configs"), &out.join("configs"))?;
@@ -206,6 +273,12 @@ fn dist(o: &Opts) -> Result<(), String> {
         "\nГотово: {}\n  1. Покладіть моделі в models/ (кожна — окрема підтека).\n  2. Запуск: ./start.sh (сервер + вікно чату) або ./server.sh (лише сервер, чат у браузері).",
         out.display()
     );
+    if apk.is_some() {
+        eprintln!("  3. Додаток для телефону: {}.", android::APK);
+    }
+    if let Some(e) = skipped {
+        eprintln!("\nУвага: Android-додатка в образі немає. {e}");
+    }
     Ok(())
 }
 

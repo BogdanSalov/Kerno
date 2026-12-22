@@ -43,12 +43,32 @@ cargo run --release -- --help           # усі параметри
 cargo dist                # release-збірка й тека target/dist/kerno-<версія>-linux-x86_64/ + .tar.gz
 cargo dist --portable     # без оптимізації під цей процесор (для інших комп'ютерів)
 cargo dist --out ~/kerno  # зібрати прямо у свою теку (kerno.toml, models/ і data/ там не перезаписуються)
+cargo dist --no-android   # без Android-додатка
+cargo xtask android       # лише Android-додаток: target/dist/kerno-android.apk
 cargo xtask help          # усі параметри (--no-gui, --train, --no-archive)
 ```
 
 У теці: `kerno`, `kerno-gui`, `kerno-tools`, `kerno.toml` (з `kerno.toml.example`, пошук увімкнено),
 `configs/`, порожні `models/` і `data/`, `start.sh` (сервер + вікно чату), `server.sh` (лише сервер) і
 README із запуском. Моделі не включаються: їх кладуть у `models/`, кожну в окрему підтеку.
+
+### Android-додаток в образі
+
+`cargo dist` збирає й додаток із теки `android/` та кладе його поруч із сервером як `kerno-android.apk`.
+Для цього потрібна встановлена Android Studio: з неї береться JDK, з її налаштувань — шлях до Android SDK,
+а Gradle потрібної версії проєкт завантажує сам. Сама Studio при цьому не запускається. Перша збірка
+завантажує залежності, тож потрібен інтернет.
+
+Studio знаходиться сама, якщо її хоч раз запускали, у звичайних теках (`~/android-studio`, `/opt`, snap,
+Flatpak, JetBrains Toolbox) або через `PATH`. Інакше вкажіть шляхи:
+
+```bash
+cargo dist --android-studio ~/apps/android-studio --android-sdk ~/Android/Sdk
+```
+
+SDK шукається в такому порядку: `--android-sdk`, `android/local.properties`, `ANDROID_HOME`, налаштування
+Studio, звичайна тека. Якщо Studio або SDK немає, образ збереться без додатка й виведе попередження;
+з `--android` збірка в такому разі зупиниться.
 
 ## Десктоп-чат без браузера (kerno-gui)
 
