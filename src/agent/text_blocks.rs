@@ -24,11 +24,14 @@ fn fields(header: &Value) -> Vec<String> {
         Some("write_file") => fields.push("/args/content".into()),
         Some("code_edit") => fields.extend(["/args/old".into(), "/args/new".into()]),
         Some("code_edit_batch") => {
-            if let Some(edits) = header["args"]["edits"].as_array() {
-                for i in 0..edits.len() {
-                    fields.push(format!("/args/edits/{i}/old"));
-                    fields.push(format!("/args/edits/{i}/new"));
-                }
+            // Моделі інколи дають список правок одразу в args, без поля edits.
+            let (at, edits) = match &header["args"] {
+                Value::Array(edits) => ("/args", Some(edits)),
+                args => ("/args/edits", args["edits"].as_array()),
+            };
+            for i in 0..edits.map_or(0, Vec::len) {
+                fields.push(format!("{at}/{i}/old"));
+                fields.push(format!("{at}/{i}/new"));
             }
         }
         _ => {}
@@ -61,6 +64,28 @@ pub(super) fn count(header: &[u8]) -> usize {
     serde_json::from_slice::<Value>(header).map_or(0, |v| slots(&v).len())
 }
 
+/// Текст після JSON-заголовка; порожній, якщо заголовок ще не закрито.
+fn body(out: &[u8]) -> &[u8] {
+    let mut stream = serde_json::Deserializer::from_slice(out).into_iter::<serde::de::IgnoredAny>();
+    match stream.next() {
+        Some(Ok(_)) => &out[stream.byte_offset()..],
+        _ => &[],
+    }
+}
+
+/// Після заголовка вже є новий рядок, з якого починається текст файлу.
+pub(super) fn opened(out: &[u8]) -> bool {
+    body(out).contains(&b'\n')
+}
+
+/// У блоці, який зараз пишеться, є щось, крім пробілів.
+pub(super) fn has_text(out: &[u8]) -> bool {
+    let body = body(out);
+    let end = END.as_bytes();
+    let start = body.windows(end.len()).rposition(|w| w == end).map_or(0, |at| at + end.len());
+    !body[start..].trim_ascii().is_empty()
+}
+
 pub(super) fn parse(raw: &str) -> (&str, Result<(Value, Option<Value>)>) {
     match parse_header(raw) {
         Ok((head, rest, header)) => (head, decode(rest, header)),
@@ -75,6 +100,20 @@ fn parse_header(raw: &str) -> Result<(&str, &str, Value)> {
     Ok((head, rest, header))
 }
 
+/// Код без рамки ```, у яку моделі беруть увесь файл попри інструкцію. У Markdown рамка може бути змістом.
+fn unfence<'a>(path: &str, text: &'a str) -> Option<&'a str> {
+    let extension = path.rsplit('.').next().unwrap_or_default().to_lowercase();
+    if matches!(extension.as_str(), "md" | "mdx" | "markdown" | "txt" | "rst") {
+        return None;
+    }
+    let (first, rest) = text.trim().split_once('\n')?;
+    let language = first.trim_end().strip_prefix("```")?;
+    let code = rest.strip_suffix("```")?;
+    let whole = !language.contains(['`', ' ']) && (code.is_empty() || code.ends_with('\n'))
+        && !code.lines().any(|line| line.trim_start().starts_with("```"));
+    whole.then_some(code)
+}
+
 fn decode(rest: &str, header: Value) -> Result<(Value, Option<Value>)> {
     let fields = slots(&header);
     if fields.is_empty() {
@@ -86,6 +125,15 @@ fn decode(rest: &str, header: Value) -> Result<(Value, Option<Value>)> {
     let mut args = header.clone();
     for field in fields {
         let (text, next) = body.split_once(END).context("missing <<<KERNO_END>>> for file text")?;
+        let (parent, name) = field.rsplit_once('/').expect("поле має шлях");
+        let edit = args.pointer(parent).unwrap_or(&Value::Null);
+        // Фрагмент наявного рядка не закінчується переносом, а цілий файл закінчується.
+        let fragment = name == "old" || edit["old"].as_str().is_some_and(|old| !old.is_empty());
+        let text = match edit["path"].as_str().and_then(|path| unfence(path, text)) {
+            Some(code) if fragment => code.strip_suffix('\n').unwrap_or(code),
+            Some(code) => code,
+            None => text,
+        };
         *args.pointer_mut(&field).unwrap() = Value::String(text.to_owned());
         body = next;
     }
@@ -96,6 +144,25 @@ fn decode(rest: &str, header: Value) -> Result<(Value, Option<Value>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn markdown_fence_around_code_is_not_part_of_the_file() {
+        let file = |path: &str, text: &str| {
+            let raw = format!("{}\n{text}{END}", serde_json::json!({"tool":"code_edit","args":{"path":path,"old":"","new":{"text":true}}}));
+            parse(&raw).1.unwrap().1.unwrap()["args"]["new"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(file("a.cpp", "```cpp\nint a;\n```"), "int a;\n");
+        assert_eq!(file("a.cpp", "```\nint a;\n```\n"), "int a;\n");
+        for (path, text) in [("a.md", "```cpp\nint a;\n```"), ("a.py", "```py\na\n```\nтекст\n```\nb\n```"), ("a.cpp", "int a;\n")] {
+            assert_eq!(file(path, text), text);
+        }
+        let raw = format!(
+            "{}\n```py\n    a\n```{END}```py\n    b\n```{END}",
+            serde_json::json!({"tool":"code_edit","args":{"path":"a.py","old":{"text":true},"new":{"text":true}}})
+        );
+        let args = parse(&raw).1.unwrap().1.unwrap()["args"].clone();
+        assert_eq!((&args["old"], &args["new"]), (&"    a".into(), &"    b".into()));
+    }
+
     #[test]
     fn batch_and_sandbox_blocks_preserve_order_and_whitespace() {
         let raw = concat!(

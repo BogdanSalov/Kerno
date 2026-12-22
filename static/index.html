@@ -107,7 +107,7 @@
     <div class="msg sys">Ваги вбудованої демомоделі не навчені, тому її текст випадковий. Зате видно, як працює весь конвеєр: роутер, пам'ять, speculative decoding, early exit і MoE. Розкажіть про себе («Мене звати…», «Я живу в…»), завершіть сесію і спитайте «Як мене звати?».</div>
   </div>
   <form id="f">
-    <button type="button" id="attach" title="Додати документ: PDF, Word, Excel, CSV або текст">📎 Документ</button>
+    <button type="button" id="attach" title="Додати файл, щоб запитати про нього">📎 Файл</button>
     <input type="file" id="filePicker" multiple hidden>
     <textarea id="text" placeholder="Запитання або завдання… (Enter — надіслати, Shift+Enter — новий рядок)"></textarea>
     <button class="primary" id="send">Надіслати</button>
@@ -117,7 +117,7 @@
   <h2>Задачі</h2>
   <ul id="tasks"><li>порожньо</li></ul>
   <form id="taskForm"><input id="taskTitle" placeholder="Нова задача"><input id="taskDue" placeholder="завтра 9:00"><button>+</button></form>
-  <h2>Документи</h2>
+  <h2>Файли</h2>
   <ul id="docs"><li>немає</li></ul>
   <h2>Довготривала пам'ять</h2>
   <ul id="facts"><li>порожньо</li></ul>
@@ -241,7 +241,9 @@ async function api(path, opts = {}) {
   return j;
 }
 
-// Обрив зв'язку (на відміну від помилки сервера): завдання агента тим часом триває.
+const errorText = (err) => err.message === "Зупинено" ? err.message : "Помилка: " + err.message;
+
+// Обрив зв'язку (на відміну від помилки сервера): сервер тим часом працює далі.
 function connectionLost(message) {
   const error = new Error(message);
   error.lost = true;
@@ -302,12 +304,9 @@ function speedLine(s) {
   return line;
 }
 
-function liveAgent(box, userId) {
-  const status = el("div", "", "Агент працює…");
-  const speed = el("div", "speed");
-  const steps = el("div");
+function stopBar(userId, title, failed) {
   const stop = el("button", "", "Стоп");
-  stop.title = "Зупинити завдання. Виконані кроки збережуться";
+  stop.title = title;
   stop.onclick = async () => {
     stop.disabled = true;
     try {
@@ -315,11 +314,19 @@ function liveAgent(box, userId) {
       stop.textContent = "Зупиняється…";
     } catch (err) {
       stop.disabled = false;
-      status.textContent = "Не вдалося зупинити: " + err.message;
+      failed("Не вдалося зупинити: " + err.message);
     }
   };
   const bar = el("div", "fb");
   bar.append(stop);
+  return bar;
+}
+
+function liveAgent(box, userId) {
+  const status = el("div", "", "Агент працює…");
+  const speed = el("div", "speed");
+  const steps = el("div");
+  const bar = stopBar(userId, "Зупинити завдання. Виконані кроки збережуться", text => status.textContent = text);
   const root = el("div");
   root.append(status, speed, steps, bar);
   box.append(root);
@@ -340,6 +347,38 @@ function liveAgent(box, userId) {
     log.scrollTop = log.scrollHeight;
   };
   return live;
+}
+
+// Відповідь чату, яку модель ще пише.
+function liveChat(box, userId) {
+  const status = el("div", "", "Kerno думає…");
+  const text = el("div");
+  const speed = el("div", "speed");
+  const root = el("div");
+  root.append(text, status, speed, stopBar(userId, "Зупинити відповідь. Написане лишиться", message => status.textContent = message));
+  box.replaceChildren(root);
+  return {
+    chat: true,
+    close: () => root.remove(),
+    update: event => {
+      if (event.kind === "text") {
+        text.textContent = event.text;
+        status.textContent = "";
+        speed.textContent = speedText(event);
+      } else if (event.kind === "stage") status.textContent = event.text;
+      log.scrollTop = log.scrollHeight;
+    },
+  };
+}
+
+function renderChat(box, r) {
+  box.textContent = r.reply || "(порожня відповідь)";
+  for (const warning of r.warnings || []) box.appendChild(el("div", "cut", "⚠ " + warning));
+  box.appendChild(speedLine(r.stats));
+  if (r.web) box.appendChild(sources(r.web));
+  box.appendChild(feedbackBar(r.turn_id));
+  box.appendChild(details(r));
+  loadFacts();
 }
 
 function details(r) {
@@ -527,25 +566,26 @@ function resumeBar(box, runId) {
   return bar;
 }
 
-// Запускає завдання й стежить за ним. Якщо зв'язок обірвався, приєднується знову.
-async function runAgent(path, body, box) {
+const runAgent = (path, body, box) => runJob(path, body, liveAgent(box, body.user_id));
+
+// Запускає завдання агента чи відповідь чату й стежить за ними. Якщо зв'язок обірвався, приєднується знову.
+async function runJob(path, body, live) {
   const request_id = Date.now().toString(36) + Math.random().toString(36).slice(2);
-  const live = liveAgent(box, body.user_id);
   try {
     return await streamReply(path, {...body, request_id}, live.update);
   } catch (err) {
     if (!err.lost) throw err;
-    return await followAgent(body.user_id, request_id, live, err);
+    return await followJob(body.user_id, request_id, live, err);
   } finally {
     live.close();
   }
 }
 
-async function followAgent(userId, requestId, live, lost) {
+async function followJob(userId, requestId, live, lost) {
   const path = "/api/agent/job?user_id=" + encodeURIComponent(userId);
   for (let delay = 1000; ; delay = Math.min(delay * 2, 15000)) {
     if (lost) {
-      live.update({kind: "stage", text: "Зв’язок втрачено, завдання триває на сервері. Підключаюся знову…"});
+      live.update({kind: "stage", text: live.chat ? "Зв’язок втрачено. Підключаюся знову, щоб забрати відповідь…" : "Зв’язок втрачено, завдання триває на сервері. Підключаюся знову…"});
       await new Promise(resolve => setTimeout(resolve, delay));
     }
     try {
@@ -553,7 +593,7 @@ async function followAgent(userId, requestId, live, lost) {
       if (!r.ok) throw connectionLost(r.statusText);
       const job = await r.json().catch(() => { throw connectionLost("З’єднання обірвалося."); });
       if (job.state === "saved" && live.started) return job.result;
-      if (!job.request_id || job.request_id !== requestId) throw new Error(lost?.message || "Завдання більше немає на сервері.");
+      if (!job.request_id || job.request_id !== requestId) throw new Error(lost?.message || (live.chat ? "Цієї відповіді вже немає на сервері." : "Завдання більше немає на сервері."));
       if (job.state === "done") return job.result;
       if (job.state === "error") throw new Error(job.error);
       delay = 1000;
@@ -565,24 +605,29 @@ async function followAgent(userId, requestId, live, lost) {
   }
 }
 
-// Після відкриття сторінки показує завдання, яке виконується, щойно завершилося або чекає продовження.
-async function restoreAgent() {
+// Після відкриття сторінки показує завдання чи відповідь, які виконуються, щойно завершилися або чекають продовження.
+async function restoreJob() {
   if ($("send").disabled) return;
   const userId = user();
   const job = await api("/api/agent/job?user_id=" + encodeURIComponent(userId)).catch(() => null);
   if (!job || job.state === "none" || userId !== user() || $("send").disabled) return;
+  if (job.unfinished) {
+    if (job.unfinished.task) add("user", job.unfinished.task);
+    renderAgent(add("bot", ""), job.unfinished.result);
+  }
   if (job.task) add("user", job.task);
   const box = add("bot", "");
-  if (job.result) return renderAgent(box, job.result);
+  const render = job.chat ? renderChat : renderAgent;
+  if (job.result) return render(box, job.result);
   if (job.error) { box.textContent = "Помилка: " + job.error; return; }
-  if (!job.request_id) { box.textContent = "Агент виконує завдання, запущене іншою програмою."; return; }
+  if (!job.request_id) { box.textContent = "Kerno виконує запит іншої програми."; return; }
   $("send").disabled = true;
-  const live = liveAgent(box, userId);
-  live.started = true;
+  const live = (job.chat ? liveChat : liveAgent)(box, userId);
+  live.started = !job.chat;
   try {
-    renderAgent(box, await followAgent(userId, job.request_id, live));
+    render(box, await followJob(userId, job.request_id, live));
   } catch (err) {
-    box.textContent = "Помилка: " + err.message;
+    box.textContent = errorText(err);
   } finally {
     live.close();
     $("send").disabled = false;
@@ -633,23 +678,22 @@ $("taskForm").addEventListener("submit", async (e) => {
     loadTasks();
   } catch (err) { add("sys", "Задачу не додано: " + err.message); }
 });
-// ---------- Документи: файли лежать на сервері, спільні для чатів користувача ----------
+// ---------- Файли лежать на сервері, спільні для чатів користувача ----------
 async function loadDocs() {
   const r = await api("/api/files?user_id=" + encodeURIComponent(user())).catch(() => null);
   const ul = $("docs");
   ul.replaceChildren();
   if (!r || !r.files.length) { ul.appendChild(el("li", "", "немає")); return; }
-  $("filePicker").accept = r.types.map(t => "." + t).join(",");
   for (const f of r.files) {
     const li = el("li", "", f.name + " ");
     const del = el("button", "remove", "✕");
-    del.title = "Прибрати документ із Kerno";
+    del.title = "Прибрати файл із Kerno";
     del.setAttribute("aria-label", "Прибрати " + f.name);
     // Друге натискання підтверджує: копію на сервері не відновити.
     del.onclick = async () => {
       if (!del.dataset.sure) { del.dataset.sure = 1; del.textContent = "Прибрати?"; return; }
       await api(`/api/files?user_id=${encodeURIComponent(user())}&name=${encodeURIComponent(f.name)}`, { method: "DELETE" })
-        .catch(e => add("sys", "Документ не прибрано: " + e.message));
+        .catch(e => add("sys", "Файл не прибрано: " + e.message));
       loadDocs();
     };
     li.append(del);
@@ -663,7 +707,7 @@ async function upload(files) {
     try {
       const r = await api(`/api/files?user_id=${encodeURIComponent(user())}&name=${encodeURIComponent(file.name)}`,
         { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file });
-      note.textContent = `Додано документ «${r.name}». Запитайте про нього, назвавши файл.`;
+      note.textContent = `Додано файл «${r.name}». Запитайте про нього, назвавши файл.`;
     } catch (err) {
       note.textContent = `Не вдалося додати «${file.name}»: ${err.message}`;
     }
@@ -739,23 +783,9 @@ $("f").addEventListener("submit", async (e) => {
       renderAgent(pending, await runAgent("/api/agent", {user_id: user(), message: text, model, web_search, helper: route.helper, workspace: workspace()}, pending));
       return;
     }
-    const r = await streamReply("/api/chat", {user_id: user(), message: text, model, web_search}, event => {
-      if (event.kind === "text") {
-        pending.replaceChildren(event.text, speedLine(event));
-        log.scrollTop = log.scrollHeight;
-      } else if (event.kind === "stage") {
-        pending.textContent = event.text;
-      }
-    });
-    pending.textContent = r.reply || "(порожня відповідь)";
-    for (const warning of r.warnings || []) pending.appendChild(el("div", "cut", "⚠ " + warning));
-    pending.appendChild(speedLine(r.stats));
-    if (r.web) pending.appendChild(sources(r.web));
-    pending.appendChild(feedbackBar(r.turn_id));
-    pending.appendChild(details(r));
-    loadFacts();
+    renderChat(pending, await runJob("/api/chat", {user_id: user(), message: text, model, web_search}, liveChat(pending, user())));
   } catch (err) {
-    pending.textContent = "Помилка: " + err.message;
+    pending.textContent = errorText(err);
   } finally {
     $("send").disabled = false;
     $("text").focus();
@@ -863,7 +893,7 @@ loadProjects();
 loadTasks().then(t => {
   if (t && t.reminders.length) add("sys", "Нагадування: " + t.reminders.map(k => `${k.title} (${overdue(k) ? "прострочено, " : ""}до ${k.due})`).join("; "));
 });
-restoreAgent();
+restoreJob();
 loadInfo().catch(e => $("info").textContent = "Помилка: " + e.message);
 </script>
 </body>

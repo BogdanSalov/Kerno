@@ -21,6 +21,12 @@ pub enum Event {
     Undone { chat: String, idx: usize, res: Result<Value, String> },
     /// «Стоп» надіслано (помилка — лише якщо сервер недоступний).
     AgentStop { chat: String, idx: usize, res: Result<Value, String> },
+    Files(Result<Value, String>),
+    /// Вибрано у системному вікні (порожньо — вікно закрили).
+    FilesChosen(Vec<std::path::PathBuf>),
+    /// Файл надіслано: ім'я, під яким його збережено на сервері.
+    FileSent { name: String, res: Result<String, String> },
+    FileRemoved(Result<Value, String>),
     Tasks(Result<Value, String>),
     /// Дія із задачами з бічної панелі (додати, виконати).
     TaskAction(Result<Value, String>),
@@ -51,7 +57,7 @@ pub enum Feedback {
 }
 
 enum StreamError {
-    /// Зв'язок обірвався; завдання агента на сервері від цього не зупиняється.
+    /// Зв'язок обірвався; сервер від цього роботу не зупиняє.
     Lost(String),
     /// Сервер відповів помилкою.
     Server(String),
@@ -129,13 +135,8 @@ impl Client {
         Ok(text.trim().to_string())
     }
 
-    fn stream_reply(&self, path: &str, body: &Value, cancel: &AtomicBool, update: impl FnMut(Value)) -> Result<Value, String> {
-        self.stream(path, Some(body), Some(cancel), update).map_err(StreamError::text)
-    }
-
     /// Потік подій; без `body` — GET, щоб приєднатися до завдання, яке вже виконується.
-    /// Після `cancel` потік закривається на найближчій події (сервер шле їх щонайменше раз на секунду),
-    /// і сервер припиняє генерацію звичайної відповіді.
+    /// Після `cancel` потік закривається на найближчій події (сервер шле їх щонайменше раз на секунду).
     fn stream(
         &self,
         path: &str,
@@ -196,12 +197,14 @@ impl Client {
         Err(StreamError::Lost("З’єднання завершилося до отримання відповіді.".into()))
     }
 
-    /// Запускає завдання агента (`start`) або приєднується до нього після перезапуску програми.
-    /// Обрив зв'язку не є помилкою: завдання триває на сервері, тож клієнт підключається знову.
-    fn run_agent(
+    /// Запускає завдання агента чи відповідь чату (`start`) або приєднується до них після перезапуску програми.
+    /// Обрив зв'язку не є помилкою: сервер працює далі, тож клієнт підключається знову.
+    /// `cancel` є лише у відповіді чату: завдання агента після «Стоп» ще надсилає підсумок.
+    fn run_job(
         &self,
         user: &str,
         request_id: &str,
+        cancel: Option<&AtomicBool>,
         start: Option<(&str, &Value)>,
         mut update: impl FnMut(Value),
     ) -> Result<Value, String> {
@@ -210,7 +213,7 @@ impl Client {
         if let Some((path, body)) = start {
             let mut body = body.clone();
             body["request_id"] = request_id.into();
-            match self.stream(path, Some(&body), None, |event| {
+            match self.stream(path, Some(&body), cancel, |event| {
                 started |= event["kind"] == "job";
                 update(event);
             }) {
@@ -222,8 +225,17 @@ impl Client {
         let mut delay = 1;
         loop {
             if lost.is_some() {
-                update(json!({"kind":"stage", "text":"Зв’язок втрачено, завдання триває на сервері. Підключаюся знову…"}));
-                std::thread::sleep(Duration::from_secs(delay));
+                update(json!({"kind":"stage", "text":if cancel.is_some() {
+                    "Зв’язок втрачено. Підключаюся знову, щоб забрати відповідь…"
+                } else {
+                    "Зв’язок втрачено, завдання триває на сервері. Підключаюся знову…"
+                }}));
+                for _ in 0..delay * 10 {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return Err("Зупинено".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 delay = (delay * 2).min(15);
             }
             // Без з'єднання чекаємо далі; відповідь сервера з іншим завданням означає кінець.
@@ -234,11 +246,11 @@ impl Client {
                 }
                 response => Self::handle(response)?,
             };
-            if job["state"] == "saved" && started {
+            if job["state"] == "saved" && started && cancel.is_none() {
                 return Ok(job["result"].clone());
             }
             if job["request_id"].as_str() != Some(request_id) {
-                return Err(lost.unwrap_or_else(|| "завдання більше немає на сервері".into()));
+                return Err(lost.unwrap_or_else(|| if cancel.is_some() { "цієї відповіді вже немає на сервері" } else { "завдання більше немає на сервері" }.into()));
             }
             match job["state"].as_str() {
                 Some("done") => return Ok(job["result"].clone()),
@@ -246,7 +258,7 @@ impl Client {
                 _ => {}
             }
             delay = 1;
-            match self.stream(&path, None, None, &mut update) {
+            match self.stream(&path, None, cancel, &mut update) {
                 Err(StreamError::Lost(error)) => lost = Some(error),
                 other => return other.map_err(StreamError::text),
             }
@@ -293,6 +305,19 @@ impl Client {
         self.get(&format!("/api/tasks?user_id={}", encode(user)))
     }
 
+    pub fn files(&self, user: &str) -> Result<Value, String> {
+        self.get(&format!("/api/files?user_id={}", encode(user)))
+    }
+
+    pub fn upload(&self, user: &str, name: &str, bytes: &[u8]) -> Result<Value, String> {
+        let url = self.url(&format!("/api/files?user_id={}&name={}", encode(user), encode(name)));
+        Self::handle(self.agent.post(&url).header("Content-Type", "application/octet-stream").send(bytes))
+    }
+
+    pub fn remove_file(&self, user: &str, name: &str) -> Result<Value, String> {
+        self.delete(&format!("/api/files?user_id={}&name={}", encode(user), encode(name)))
+    }
+
     pub fn end_session(&self, user: &str) -> Result<Value, String> {
         self.post("/api/session/end", &json!({ "user_id": user }))
     }
@@ -334,30 +359,10 @@ impl Client {
     }
 }
 
-/// Запуск запиту у фоновому потоці; після відповіді UI перемальовується.
-pub fn spawn_reply(
-    tx: &Sender<Event>,
-    ctx: &egui::Context,
-    client: Client,
-    chat: String,
-    idx: usize,
-    cancel: Arc<AtomicBool>,
-    body: Value,
-) {
-    let updates = tx.clone();
-    let repaint = ctx.clone();
-    spawn(tx, ctx, move || {
-        let res = client.stream_reply("/api/chat", &body, &cancel, |event| {
-            let _ = updates.send(Event::Progress { chat: chat.clone(), idx, event });
-            repaint.request_repaint();
-        });
-        Event::Chat { chat, idx, res }
-    });
-}
-
-/// Завдання агента у фоновому потоці: нове (`start` — шлях і тіло запиту) або те, що вже виконується.
+/// Завдання агента або відповідь чату (тоді є `cancel`) у фоновому потоці: нові (`start` — шлях і тіло запиту)
+/// або ті, що вже виконуються.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_agent(
+pub fn spawn_job(
     tx: &Sender<Event>,
     ctx: &egui::Context,
     client: Client,
@@ -365,17 +370,18 @@ pub fn spawn_agent(
     chat: String,
     idx: usize,
     request_id: String,
+    cancel: Option<Arc<AtomicBool>>,
     start: Option<(&'static str, Value)>,
 ) {
     let updates = tx.clone();
     let repaint = ctx.clone();
     spawn(tx, ctx, move || {
         let start = start.as_ref().map(|(path, body)| (*path, body));
-        let res = client.run_agent(&user, &request_id, start, |event| {
+        let res = client.run_job(&user, &request_id, cancel.as_deref(), start, |event| {
             let _ = updates.send(Event::Progress { chat: chat.clone(), idx, event });
             repaint.request_repaint();
         });
-        Event::Agent { chat, idx, res }
+        if cancel.is_some() { Event::Chat { chat, idx, res } } else { Event::Agent { chat, idx, res } }
     });
 }
 
@@ -681,7 +687,7 @@ mod tests {
             stream.write_all(result.as_bytes()).unwrap();
         });
         let client = Client::new(&format!("http://{address}"), 1);
-        let reply = client.stream_reply("/api/chat", &json!({"message": "test"}), &AtomicBool::new(false), |_| {
+        let reply = client.run_job("u~c", "key-1", Some(&AtomicBool::new(false)), Some(("/api/chat", &json!({"message": "test"}))), |_| {
             panic!("heartbeats should not update the UI");
         }).unwrap();
         assert_eq!(reply["reply"], "done");
@@ -754,7 +760,7 @@ mod tests {
         });
         let client = Client::new(&format!("http://{address}"), 5);
         let mut lost = false;
-        let reply = client.run_agent("u~c", "key-1", Some(("/api/agent", &json!({"message": "test"}))), |event| {
+        let reply = client.run_job("u~c", "key-1", None, Some(("/api/agent", &json!({"message": "test"}))), |event| {
             lost |= event["kind"] == "stage";
         }).unwrap();
         assert_eq!(reply["answer"], "done");

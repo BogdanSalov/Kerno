@@ -2,6 +2,8 @@ package ua.kerno.app
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.Insets
 import android.net.ConnectivityManager
 import android.net.Network
@@ -25,6 +27,7 @@ abstract class Screen(val activity: MainActivity) {
     open fun chatChanged(chat: Chat) {}
     open fun progress(chat: Chat, message: Message) {}
     open fun infoChanged() {}
+    open fun uploadsChanged() {}
     open fun shown() {}
     open fun hidden() {}
 }
@@ -125,6 +128,26 @@ class MainActivity : Activity(), Hub.Listener {
     override fun chatChanged(chat: Chat) { screen?.chatChanged(chat) }
     override fun progress(chat: Chat, message: Message) { screen?.progress(chat, message) }
     override fun infoChanged() { screen?.infoChanged() }
+    override fun uploadsChanged() { screen?.uploadsChanged() }
+
+    /** Системне вікно вибору. Дозвіл на сховище не потрібен: додаток бачить лише вибрані файли. */
+    fun pickFiles() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, PICK_FILES)
+        } catch (e: ActivityNotFoundException) {
+            toast("На телефоні немає програми для вибору файлів")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        if (request != PICK_FILES || result != RESULT_OK || data == null) return
+        val several = data.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }
+        hub.sendFiles(several ?: listOfNotNull(data.data))
+    }
 
     /** Власник міг змінити код на комп'ютері. */
     override fun codeRejected(error: String) {
@@ -155,5 +178,9 @@ class MainActivity : Activity(), Hub.Listener {
             }
         }.setOnDismissListener { codeDialog = false }
         input.requestFocus()
+    }
+
+    private companion object {
+        const val PICK_FILES = 1
     }
 }

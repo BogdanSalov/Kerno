@@ -1,6 +1,7 @@
 package ua.kerno.app
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.AtomicFile
@@ -25,6 +26,9 @@ class Hub(context: Context) {
         fun progress(chat: Chat, message: Message)
         fun infoChanged()
 
+        /** Змінився стан надсилання файлів. */
+        fun uploadsChanged()
+
         /** Сервер більше не приймає збережений код доступу. */
         fun codeRejected(error: String)
     }
@@ -36,6 +40,17 @@ class Hub(context: Context) {
     private val file = AtomicFile(File(context.filesDir, "chats.json"))
     private val prefs = context.getSharedPreferences("kerno", Context.MODE_PRIVATE)
     private val calls = HashMap<Message, Call>()
+    private val resolver = context.contentResolver
+
+    /** Файли надсилаються по одному, у порядку вибору. */
+    private val uploader = Executors.newSingleThreadExecutor()
+    val uploads = mutableListOf<Upload>()
+
+    /** Вибрані, поки додаток ще не підключився: система могла закрити його під вікном вибору. */
+    private val waiting = mutableListOf<Uri>()
+
+    /** Відповіді, які просили зупинити, але сервер був недоступний. */
+    private val unstopped = HashSet<Call>()
 
     var listener: Listener? = null
     val chats = mutableListOf<Chat>()
@@ -103,15 +118,17 @@ class Hub(context: Context) {
             info = data.first
             models = data.second
             resumeAll()
+            sendFiles(waiting.toList().also { waiting.clear() })
         }
         done(result.map { it.first })
     }
 
     fun disconnect() {
-        // Завдання агента тривають на сервері; після повернення додаток приєднається до них знову.
+        // Сервер працює далі; після повернення додаток приєднається до цих запитів знову.
         val open = calls.values.toList()
         calls.clear()
         network.execute { open.forEach(Call::cancel) }
+        uploads.toList().forEach(::dismiss)
         if (!demo) prefs.edit().remove("last").apply()
         server = null
         info = null
@@ -189,6 +206,8 @@ class Hub(context: Context) {
     /** Чи вистачить звичайної відповіді, чи потрібен агент, вирішує сервер. */
     fun send(chat: Chat, text: String) {
         if (chat.busy) return
+        uploads.removeAll { !it.running }
+        listener?.uploadsChanged()
         chat.messages += Message(true, text)
         val reply = Message(false)
         chat.messages += reply
@@ -249,18 +268,19 @@ class Hub(context: Context) {
         send(chat, question.text)
     }
 
-    /** Знову стежити за завданням, відстеження якого припинили. */
+    /** Знову стежити за запитом, відстеження якого припинили. */
     fun reattach(chat: Chat, message: Message) = run(chat, message, null, null)
 
-    /** Після запуску додатка: приєднатися до завдань агента, а обірвані відповіді чату закрити. */
+    /** Після запуску додатка: приєднатися до того, що сервер робив без нього. */
     private fun resumeAll() {
         for (chat in serverChats()) {
             val message = chat.messages.lastOrNull()?.takeIf { it.live && it !in calls } ?: continue
-            if (message.agent && message.requestId != null) {
+            if (message.requestId != null) {
                 run(chat, message, null, null)
             } else {
+                // Додаток закрили, поки сервер вирішував, хто відповість: модель ще не починала.
                 message.live = false
-                message.error = "Відповідь перервано"
+                message.error = "Повідомлення не надіслано"
             }
         }
         save()
@@ -296,11 +316,11 @@ class Hub(context: Context) {
             Unit
         }
         background({
-            if (message.agent) client.runAgent(user, request, path, body, call, update)
-            else client.stream(checkNotNull(path), body, call, update)
+            client.runJob(user, request, message.agent, path, body, call, update)
         }) { result ->
             if (calls[message] !== call) return@background
             calls -= message
+            val unstopped = unstopped.remove(call)
             message.live = false
             message.stage = ""
             chat.updated = System.currentTimeMillis()
@@ -308,9 +328,9 @@ class Hub(context: Context) {
                 .onFailure { error ->
                     when {
                         error !is Cancelled -> message.error = error.message ?: error.toString()
-                        message.agent -> {
+                        message.agent || unstopped -> {
                             message.detached = true
-                            message.error = "Немає зв'язку з комп'ютером. Завдання може тривати там далі"
+                            message.error = "Немає зв'язку з комп'ютером. Робота може тривати там далі"
                         }
                         message.text.isEmpty() -> message.error = "Зупинено"
                     }
@@ -324,7 +344,7 @@ class Hub(context: Context) {
         }
     }
 
-    /** Агента зупиняє сервер (виконані кроки збережуться), звичайну відповідь — закрите з'єднання. */
+    /** Зупиняє сервер. Кроки агента збережуться, а написаний текст відповіді лишається на екрані. */
     fun stop(chat: Chat, message: Message, failed: (String) -> Unit) {
         val call = calls[message] ?: return
         if (!message.agent && message.requestId == null) {
@@ -336,24 +356,32 @@ class Hub(context: Context) {
             changed(chat)
             return
         }
-        if (!message.agent) {
-            network.execute(call::cancel)
-            return
-        }
         val client = current()
         val body = JSONObject().put("user_id", userId(chat))
         background({ client.post("/api/agent/stop", body) }) { result ->
             result.onSuccess {
-                message.stage = "Зупиняється…"
-                listener?.progress(chat, message)
+                // Підсумок агента ще надійде, а чекати на останній токен відповіді немає сенсу.
+                // Старіший сервер і зупиняється лише від закритого з'єднання.
+                if (!message.agent) network.execute(call::cancel)
+                else {
+                    message.stage = "Зупиняється…"
+                    listener?.progress(chat, message)
+                }
             }.onFailure {
-                if (it is ServerError) failed(it.message.orEmpty()) else network.execute(call::cancel)
+                if (it is ServerError) failed(it.message.orEmpty())
+                else {
+                    if (calls[message] === call) unstopped += call
+                    network.execute(call::cancel)
+                }
             }
         }
     }
 
     /** Додаток знову на екрані або мережа змінилася: не чекати наступної спроби. */
-    fun retryNow() = calls.values.forEach(Call::retryNow)
+    fun retryNow() {
+        val open = calls.values.toList()
+        network.execute { open.forEach(Call::retryNow) }
+    }
 
     fun rate(chat: Chat, message: Message, rating: Int, failed: (String) -> Unit) {
         val turn = message.turnId ?: return
@@ -375,6 +403,78 @@ class Hub(context: Context) {
         val client = current()
         val body = JSONObject().put("user_id", userId(chat))
         background({ client.post("/api/session/end", body) }, done)
+    }
+
+    // ---------- Файли: копії лежать на комп'ютері, спільні для всіх чатів ----------
+
+    fun sendFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val asked = server ?: run {
+            waiting += uris
+            return
+        }
+        val client = client(asked)
+        val user = user
+        for (uri in uris) {
+            val upload = Upload()
+            uploads += upload
+            uploader.execute { send(client, user, uri, upload) }
+        }
+        listener?.uploadsChanged()
+    }
+
+    private fun send(client: Client, user: String, uri: Uri, upload: Upload) {
+        fun show(change: Upload.() -> Unit) = main.post {
+            if (upload in uploads) {
+                upload.change()
+                listener?.uploadsChanged()
+            }
+        }
+        if (upload.call.cancelled) return
+        val file = picked(resolver, uri)
+        show { text = "Надсилаю «${file.name}»…" }
+        val result = runCatching {
+            if ((file.size ?: 0) > Client.MAX_FILE) throw ServerError(Client.TOO_BIG)
+            var shown = -1L
+            file.open().use { input ->
+                client.upload(user, file.name, input, upload.call) { sent ->
+                    val percent = file.size?.takeIf { it > 0 }?.let { (sent * 100 / it).coerceAtMost(100) }
+                    val step = percent ?: (sent / (1024 * 1024))
+                    if (step != shown) {
+                        shown = step
+                        show { text = "Надсилаю «${file.name}»: " + (percent?.let { "$it%" } ?: fileSize(sent)) }
+                    }
+                }
+            }
+        }
+        show {
+            running = false
+            result.onSuccess { text = "Додано файл «$it». Запитайте про нього, назвавши файл." }.onFailure {
+                error = true
+                val why = if (it is ServerError || it is ConnectionLost || it is Unreachable) it.message else "файл не відкривається"
+                text = "Не вдалося додати «${file.name}»: $why"
+                noticeCode(it)
+            }
+        }
+    }
+
+    /** Прибирає рядок про файл; якщо файл ще надсилається, зупиняє це. */
+    fun dismiss(upload: Upload) {
+        uploads -= upload
+        network.execute(upload.call::cancel)
+        listener?.uploadsChanged()
+    }
+
+    fun files(done: (Result<List<JSONObject>>) -> Unit) {
+        val client = current()
+        val user = user
+        background({ client.files(user) }, done)
+    }
+
+    fun removeFile(name: String, done: (Result<JSONObject>) -> Unit) {
+        val client = current()
+        val user = user
+        background({ client.removeFile(user, name) }, done)
     }
 
     // ---------- Можливості сервера ----------

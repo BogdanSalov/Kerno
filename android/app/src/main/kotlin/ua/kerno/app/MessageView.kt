@@ -92,7 +92,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         stage.text = message.stage
         answer.text = message.text
         answer.visibility = if (message.text.isEmpty() || message.agent) View.GONE else View.VISIBLE
-        stage.visibility = if (message.agent || message.text.isEmpty()) View.VISIBLE else View.GONE
+        stage.visibility = if (message.agent || message.stage.isNotEmpty()) View.VISIBLE else View.GONE
         speed.text = message.speedLine()
         speed.visibility = if (message.speed > 0) View.VISIBLE else View.GONE
         if (message.agent) renderSteps()

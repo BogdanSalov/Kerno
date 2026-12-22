@@ -47,7 +47,7 @@ class ClientTest {
             stream("""{"kind":"heartbeat"}""", """{"kind":"step","step":{"n":1}}""", """{"kind":"result","result":{"answer":"готово"}}"""),
         )
         val seen = mutableListOf<String>()
-        val result = client.runAgent("u~c", "r1", "/api/agent", JSONObject().put("message", "x"), Call()) { seen += it.optString("kind") }
+        val result = client.runJob("u~c", "r1", true, "/api/agent", JSONObject().put("message", "x"), Call()) { seen += it.optString("kind") }
         assertEquals("готово", result.getString("answer"))
         assertEquals(listOf("job", "step", "stage", "step"), seen)
         assertEquals("завдання запущено один раз", 1, requests.count { it.startsWith("POST") })
@@ -56,9 +56,54 @@ class ClientTest {
     }
 
     @Test
+    fun chatReplyIsPickedUpAfterTheAppReturns() {
+        val client = serve(
+            stream("""{"kind":"job","request_id":"r1","chat":true}""", """{"kind":"text","text":"Пів"}"""),
+            reply("""{"state":"done","request_id":"r1","chat":true,"result":{"reply":"Пів відповіді"}}"""),
+        )
+        val result = client.runJob("u~c", "r1", false, "/api/chat", JSONObject().put("message", "x"), Call()) {}
+        assertEquals("Пів відповіді", result.getString("reply"))
+        assertTrue("\"request_id\":\"r1\"" in requests[0])
+        assertEquals("модель відповідає один раз", 1, requests.count { it.startsWith("POST") })
+    }
+
+    @Test
+    fun savedAgentTaskIsNotMistakenForAChatReply() {
+        val client = serve(reply("""{"state":"saved","result":{"answer":"інше"}}"""))
+        assertThrows(ServerError::class.java) { client.runJob("u~c", "r1", false, null, null, Call()) {} }
+    }
+
+    /** Телефон спав: сокет мовчить, хоча формально відкритий. */
+    @Test
+    fun silentConnectionIsReplacedWhenTheAppReturns() {
+        val server = ServerSocket(0).also { socket = it }
+        thread(isDaemon = true) {
+            val silent = server.accept()
+            silent.getOutputStream().write(stream("""{"kind":"job","request_id":"r1","chat":true}""").toByteArray())
+            server.accept().use { s ->
+                s.getInputStream().bufferedReader().let { r -> while (r.readLine().isNotEmpty()) Unit }
+                s.getOutputStream().write(reply("""{"state":"done","request_id":"r1","result":{"reply":"готово"}}""").toByteArray())
+            }
+            silent.close()
+        }
+        val client = Client("http://127.0.0.1:${server.localPort}", null) { it.openConnection() as HttpURLConnection }
+        val call = Call()
+        val started = System.nanoTime()
+        val result = client.runJob("u~c", "r1", false, "/api/chat", JSONObject(), call) {
+            if (it.optString("kind") == "job") thread {
+                Thread.sleep(200)
+                call.heard = 0
+                call.retryNow()
+            }
+        }
+        assertEquals("готово", result.getString("reply"))
+        assertTrue("не чекає 30 с тиші", System.nanoTime() - started < 10_000_000_000)
+    }
+
+    @Test
     fun anotherTaskOnTheServerIsNotMistakenForOurs() {
         val client = serve(reply("""{"state":"done","request_id":"other","result":{}}"""))
-        assertThrows(ServerError::class.java) { client.runAgent("u~c", "r1", null, null, Call()) {} }
+        assertThrows(ServerError::class.java) { client.runJob("u~c", "r1", true, null, null, Call()) {} }
     }
 
     @Test
@@ -73,7 +118,7 @@ class ClientTest {
     fun unreachableServerFailsAtOnce() {
         val client = serve()
         socket?.close()
-        assertThrows(Unreachable::class.java) { client.runAgent("u~c", "r1", "/api/agent", JSONObject(), Call()) {} }
+        assertThrows(Unreachable::class.java) { client.runJob("u~c", "r1", true, "/api/agent", JSONObject(), Call()) {} }
     }
 
     @Test
@@ -101,5 +146,60 @@ class ClientTest {
     @Test
     fun foreignServerIsNotKerno() {
         assertThrows(ServerError::class.java) { serve(reply("<html>router</html>")).hello() }
+    }
+
+    /** Приймає одне надсилання файлу: заголовок запиту, вміст і чи дійшов він до кінця. */
+    private fun receiveFile(answer: String, check: (Client) -> Unit): Triple<String, ByteArray, Boolean> {
+        val server = ServerSocket(0).also { socket = it }
+        val body = java.io.ByteArrayOutputStream()
+        var head = ""
+        var whole = false
+        val receiver = thread(isDaemon = true) {
+            server.accept().use { s ->
+                val input = s.getInputStream()
+                fun line() = buildString { while (true) { val c = input.read(); if (c < 0 || c == 10) break; if (c != 13) append(c.toChar()) } }
+                head = generateSequence { line() }.takeWhile { it.isNotEmpty() }.joinToString("\n")
+                runCatching {
+                    while (true) {
+                        val size = line().toInt(16)
+                        body.write(input.readNBytes(size))
+                        line()
+                        if (size == 0) break
+                    }
+                    whole = true
+                    s.getOutputStream().write(reply(answer).toByteArray())
+                }
+            }
+        }
+        check(Client("http://127.0.0.1:${server.localPort}", "AB2C-D3EF") { it.openConnection() as HttpURLConnection })
+        receiver.join(5_000)
+        return Triple(head, body.toByteArray(), whole)
+    }
+
+    @Test
+    fun fileIsSentByteForByte() {
+        val bytes = ByteArray(200_000) { (it * 31).toByte() }
+        val progress = mutableListOf<Long>()
+        val (head, body, whole) = receiveFile("""{"name":"звіт (2).bin"}""") { client ->
+            assertEquals("звіт (2).bin", client.upload("u", "звіт.bin", bytes.inputStream(), Call()) { progress += it })
+        }
+        assertTrue(head, head.startsWith("POST /api/files?user_id=u&name=%D0%B7%D0%B2%D1%96%D1%82.bin "))
+        assertTrue("Authorization: Bearer AB2C-D3EF" in head)
+        assertTrue(whole && body.contentEquals(bytes))
+        assertEquals(200_000L, progress.last())
+    }
+
+    @Test
+    fun brokenFileIsNotTakenForAShorterOne() {
+        val broken = object : java.io.InputStream() {
+            var left = 100_000
+            override fun read() = if (left-- > 0) 1 else throw java.io.IOException("cloud")
+            override fun read(b: ByteArray, off: Int, len: Int) = if (left > 0) minOf(len, left).also { left -= it } else throw java.io.IOException("cloud")
+        }
+        val (_, _, whole) = receiveFile("{}") { client ->
+            val error = assertThrows(ServerError::class.java) { client.upload("u", "a", broken, Call()) {} }
+            assertEquals("Файл не читається на телефоні", error.message)
+        }
+        assertTrue(!whole)
     }
 }

@@ -1,4 +1,4 @@
-//! Фонові завдання агента. Завдання належить серверу, а не HTTP-з'єднанню: клієнт може
+//! Фонові завдання: робота агента й звичайні відповіді чату. Завдання належить серверу, а не HTTP-з'єднанню: клієнт може
 //! закрити чат, повернутися й побачити прогрес або результат. Зупиняє його лише «Стоп».
 
 use std::collections::{HashMap, VecDeque};
@@ -10,14 +10,15 @@ use anyhow::Result;
 use axum::body::Body;
 use axum::http::{header, HeaderName};
 use axum::response::{IntoResponse, Response};
-use kerno::agent::AgentReply;
 use kerno::pipeline::{sanitize_user, Engine};
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
 
 pub const STREAM_TYPE: &str = "application/x-ndjson";
 /// Скільки завершених завдань тримати в пам'яті для клієнтів, які повернуться пізніше.
 const KEEP_FINISHED: usize = 32;
+const STOPPED: &str = "Зупинено";
 
 #[derive(Default)]
 struct State {
@@ -26,8 +27,16 @@ struct State {
     outcome: Option<std::result::Result<Value, String>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Agent,
+    /// Звичайна відповідь (`/api/chat`): без кроків, а подія `text` містить увесь написаний текст.
+    Chat,
+}
+
 pub struct Job {
     seq: u64,
+    pub kind: Kind,
     pub task: String,
     /// Ключ, який придумав клієнт: за ним він упізнає своє завдання після обриву зв'язку.
     pub request_id: Option<String>,
@@ -67,13 +76,18 @@ impl Job {
         self.state().outcome.is_none()
     }
 
+    /// Зупинена відповідь чату лише дописує останній токен, тож не заважає наступному повідомленню.
+    fn blocks_next(&self) -> bool {
+        self.active() && !(self.kind == Kind::Chat && self.cancel.load(Ordering::SeqCst))
+    }
+
     fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
         self.stop.notify_one();
     }
 
     fn header(&self) -> Value {
-        json!({"kind":"job", "request_id":self.request_id, "task":self.task})
+        json!({"kind":"job", "request_id":self.request_id, "task":self.task, "chat":self.kind == Kind::Chat})
     }
 
     /// Стан завдання для клієнта, який щойно відкрив чат.
@@ -243,17 +257,19 @@ impl Jobs {
     }
 
     /// Ставить завдання в чергу до рушія. В одному чаті одночасно виконується одне.
-    pub fn start(
+    pub fn start<T: Serialize + Send + 'static>(
         &self,
+        kind: Kind,
         engine: Arc<tokio::sync::Mutex<Engine>>,
         user_id: &str,
         task: String,
         request_id: Option<String>,
-        run: impl FnOnce(&mut Engine) -> Result<AgentReply> + Send + 'static,
+        run: impl FnOnce(&mut Engine) -> Result<T> + Send + 'static,
     ) -> Result<Arc<Job>> {
         let key = sanitize_user(user_id);
         let job = Arc::new(Job {
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            kind,
             task,
             request_id,
             cancel: AtomicBool::new(false),
@@ -264,8 +280,8 @@ impl Jobs {
         {
             let mut jobs = self.lock();
             anyhow::ensure!(
-                !jobs.get(&key).is_some_and(|job| job.active()),
-                "агент уже виконує завдання в цьому чаті. Дочекайтеся результату або натисніть «Стоп»"
+                !jobs.get(&key).is_some_and(|job| job.blocks_next()),
+                "Kerno ще працює над попереднім повідомленням у цьому чаті. Дочекайтеся результату або натисніть «Стоп»"
             );
             jobs.insert(key, job.clone());
             let mut finished: Vec<_> = jobs.iter().filter(|(_, job)| !job.active()).map(|(k, job)| (job.seq, k.clone())).collect();
@@ -282,7 +298,7 @@ impl Jobs {
             let mut guard = tokio::select! {
                 biased;
                 _ = worker.stop.notified() => {
-                    worker.finish(Err("Завдання зупинено до початку виконання.".into()));
+                    worker.finish(Err(if kind == Kind::Chat { STOPPED } else { "Завдання зупинено до початку виконання." }.into()));
                     return;
                 }
                 guard = engine.lock_owned() => guard,
@@ -297,6 +313,8 @@ impl Jobs {
             }).await;
             worker.finish(match result {
                 Ok(Ok(reply)) => serde_json::to_value(reply).map_err(|e| e.to_string()),
+                // Користувач сам натиснув «Стоп» ще до першого слова: це не помилка моделі.
+                Ok(Err(_)) if kind == Kind::Chat && worker.cancel.load(Ordering::SeqCst) => Err(STOPPED.into()),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(error) => Err(format!("завдання аварійно завершилося: {error}")),
             });
@@ -348,7 +366,7 @@ mod tests {
     }
 
     /// Завдання, що звітує про кроки й працює, доки його не зупинять.
-    fn endless(_: &mut Engine) -> Result<AgentReply> {
+    fn endless(_: &mut Engine) -> Result<Value> {
         kerno::progress::emit(|| json!({"kind":"step", "step":{"n":1}}));
         while !kerno::progress::cancelled() {
             std::thread::sleep(Duration::from_millis(5));
@@ -370,17 +388,17 @@ mod tests {
     async fn job_outlives_its_client_and_stops_on_request() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, jobs) = (engine(dir.path()), Jobs::default());
-        let job = jobs.start(engine.clone(), "u~c", "task".into(), Some("key".into()), endless).unwrap();
+        let job = jobs.start(Kind::Agent, engine.clone(), "u~c", "task".into(), Some("key".into()), endless).unwrap();
         let mut body = job.clone().follow().into_body().into_data_stream();
         assert_eq!(next(&mut body).await["request_id"], "key");
         assert_eq!(next(&mut body).await["step"]["n"], 1);
         drop(body);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(job.active(), "обрив зв'язку не зупиняє завдання");
-        assert!(jobs.start(engine.clone(), "u~c", "again".into(), None, endless).is_err());
+        assert!(jobs.start(Kind::Agent, engine.clone(), "u~c", "again".into(), None, endless).is_err());
 
         // Завдання іншого чату чекає в черзі, і його можна скасувати ще до початку.
-        let queued = jobs.start(engine.clone(), "u~d", "second".into(), None, endless).unwrap();
+        let queued = jobs.start(Kind::Agent, engine.clone(), "u~d", "second".into(), None, endless).unwrap();
         assert!(jobs.stop("u~d"));
         assert!(queued.wait().await.unwrap_err().contains("до початку"));
 
@@ -395,5 +413,46 @@ mod tests {
         assert!(!jobs.stop("u~c"));
         jobs.discard_user("u").await;
         assert!(jobs.get("u~c").is_none() && jobs.get("u~d").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_reply_is_finished_without_its_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, jobs) = (engine(dir.path()), Jobs::default());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let job = jobs.start(Kind::Chat, engine.clone(), "u~c", "Привіт".into(), Some("key".into()), move |_| {
+            kerno::progress::emit(|| json!({"kind":"text", "text":"Пів"}));
+            wait.recv().unwrap();
+            anyhow::ensure!(!kerno::progress::cancelled(), "скасовано");
+            Ok(json!({"reply":"Пів відповіді"}))
+        }).unwrap();
+        let mut body = job.clone().follow().into_body().into_data_stream();
+        assert_eq!(next(&mut body).await["chat"], true);
+        assert_eq!(next(&mut body).await["text"], "Пів");
+        drop(body);
+
+        // Телефон повернувся посеред відповіді: одразу видно все, що вже написано.
+        let mut body = jobs.get("u~c").unwrap().follow().into_body().into_data_stream();
+        next(&mut body).await;
+        assert_eq!(next(&mut body).await["text"], "Пів");
+        drop(body);
+        go.send(()).unwrap();
+        job.wait().await.unwrap();
+        // Телефон повернувся, коли все вже готово.
+        let view = jobs.get("u~c").unwrap().snapshot();
+        assert_eq!((&view["state"], &view["request_id"], &view["result"]["reply"]), (&json!("done"), &json!("key"), &json!("Пів відповіді")));
+    }
+
+    #[tokio::test]
+    async fn stopped_chat_reply_does_not_block_the_next_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, jobs) = (engine(dir.path()), Jobs::default());
+        let first = jobs.start(Kind::Chat, engine.clone(), "u~c", "1".into(), None, endless).unwrap();
+        let reply = |_: &mut Engine| Ok(json!({"reply":"друга"}));
+        assert!(jobs.start(Kind::Chat, engine.clone(), "u~c", "2".into(), None, reply).is_err());
+        assert!(jobs.stop("u~c"));
+        let second = jobs.start(Kind::Chat, engine.clone(), "u~c", "2".into(), None, reply).unwrap();
+        assert_eq!(second.wait().await.unwrap()["reply"], "друга");
+        assert_eq!(first.wait().await.unwrap_err(), STOPPED);
     }
 }

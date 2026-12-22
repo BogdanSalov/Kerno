@@ -7,9 +7,9 @@ import java.util.Locale
 /** Репліка чату. Поля агента повторюють відповідь сервера (`AgentReply`). */
 class Message(val mine: Boolean, var text: String = "") {
     var agent = false
-    /** Запит виконується: у файлі це означає, що до завдання треба приєднатися знову. */
+    /** Запит виконується: у файлі це означає, що до нього треба приєднатися знову. */
     var live = false
-    /** Відстеження припинено, але завдання може тривати на сервері. */
+    /** Відстеження припинено, але сервер може працювати далі. */
     var detached = false
     var error: String? = null
     var requestId: String? = null
@@ -37,7 +37,10 @@ class Message(val mine: Boolean, var text: String = "") {
 
     /** Подія `text`, `stage` або `thought`. Швидкість є лише в тих, що надходять, поки модель пише. */
     fun live(event: JSONObject) {
-        if (event.optString("kind") == "text") text = event.optString("text") else stage = event.optString("text")
+        if (event.optString("kind") == "text") {
+            text = event.optString("text")
+            if (!agent) stage = ""
+        } else stage = event.optString("text")
         tokens = event.optInt("tokens")
         speed = event.optDouble("tokens_per_second", 0.0)
         millis = 0
