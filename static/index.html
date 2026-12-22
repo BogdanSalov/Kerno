@@ -376,8 +376,8 @@ function renderChat(box, r) {
   for (const warning of r.warnings || []) box.appendChild(el("div", "cut", "⚠ " + warning));
   box.appendChild(speedLine(r.stats));
   if (r.web) box.appendChild(sources(r.web));
-  box.appendChild(feedbackBar(r.turn_id));
-  box.appendChild(details(r));
+  // Без turn_id відповіла сама програма: оцінювати й пояснювати роботу моделі нічого.
+  if (r.turn_id) box.append(feedbackBar(r.turn_id), details(r));
   loadFacts();
 }
 
