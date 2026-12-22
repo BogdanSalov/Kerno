@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 
 mod access;
 mod github;
@@ -1210,6 +1210,8 @@ async fn main() -> anyhow::Result<()> {
             "/",
             get(|| async { Html(include_str!("../static/index.html")) }),
         )
+        .route("/icon.svg", get(|| async { ([(CONTENT_TYPE, "image/svg+xml")], include_str!("../assets/icon/kerno.svg")) }))
+        .route("/icon-180.png", get(|| async { ([(CONTENT_TYPE, "image/png")], include_bytes!("../assets/icon/kerno-touch-180.png")) }))
         .route("/health", get(|| async { "ok" }))
         .route("/api/hello", get(access::hello))
         .with_state(access.clone());

@@ -1,3 +1,5 @@
+<img src="assets/icon/kerno.svg" width="96" alt="Іконка Kerno">
+
 # Kerno — гібридна модель на Rust: SSM + увага + MoE + зовнішня пам'ять
 
 Навчальний прототип архітектури «Гібрид + зовнішня пам'ять». Невеликий, збирається й працює на CPU.
@@ -84,8 +86,8 @@ cargo xtask help          # усі параметри (--no-gui, --train, --no-a
 ```
 
 У теці: `kerno`, `kerno-gui`, `kerno-tools`, `kerno.toml` (з `kerno.toml.example`, пошук увімкнено),
-`configs/`, порожні `models/` і `data/`, `start.sh` (сервер + вікно чату), `server.sh` (лише сервер) і
-README із запуском. Моделі не включаються: їх кладуть у `models/`, кожну в окрему підтеку.
+`configs/`, порожні `models/` і `data/`, `start.sh` (сервер + вікно чату), `server.sh` (лише сервер),
+`install-shortcut.sh` (додає Kerno з іконкою до меню програм) і README із запуском. Моделі не включаються: їх кладуть у `models/`, кожну в окрему підтеку.
 
 ### Android-додаток в образі
 
@@ -104,6 +106,20 @@ cargo dist --android-studio ~/apps/android-studio --android-sdk ~/Android/Sdk
 SDK шукається в такому порядку: `--android-sdk`, `android/local.properties`, `ANDROID_HOME`, налаштування
 Studio, звичайна тека. Якщо Studio або SDK немає, образ збереться без додатка й виведе попередження;
 з `--android` збірка в такому разі зупиниться.
+
+## Іконка
+
+Спільна іконка всіх додатків і сайту — [`assets/icon/kerno.svg`](assets/icon/kerno.svg). Інші файли повторюють її:
+
+| Файл | Де використовується |
+|---|---|
+| `assets/icon/kerno.svg` | вебчат: вкладка браузера й заголовок; цей README |
+| `assets/icon/kerno-256.png` | вікно kerno-gui, меню програм |
+| `assets/icon/kerno-touch-180.png` | ярлик вебчату на екрані телефона (без заокруглень: їх додає сам телефон) |
+| `android/app/src/main/res/drawable/ic_launcher_*.xml` | Android-додаток |
+
+Якщо змінюєте SVG, оновіть і решту. Збіг з Android-іконкою перевіряє `cargo test -p xtask`, а PNG треба
+експортувати з SVG заново.
 
 ## Десктоп-чат без браузера (kerno-gui)
 
