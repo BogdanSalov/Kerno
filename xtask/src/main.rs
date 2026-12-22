@@ -249,8 +249,16 @@ fn dist(o: &Opts) -> Result<(), String> {
             make_executable(&dst)?;
         }
     }
-    if !o.gui {
-        let _ = fs::remove_file(out.join("start.sh"));
+    let shortcut = ["install-shortcut.sh", "kerno.png"];
+    if o.gui {
+        let [script, icon] = shortcut.map(|f| out.join(f));
+        fs::copy(pk.join("install-shortcut.sh"), &script).map_err(|e| format!("packaging/install-shortcut.sh: {e}"))?;
+        make_executable(&script)?;
+        fs::copy(root.join("assets/icon/kerno-256.png"), &icon).map_err(|e| format!("assets/icon/kerno-256.png: {e}"))?;
+    } else {
+        for f in ["start.sh"].iter().chain(&shortcut) {
+            let _ = fs::remove_file(out.join(f));
+        }
     }
     let _ = fs::copy(root.join("LICENSE"), out.join("LICENSE"));
 
@@ -291,3 +299,36 @@ const MODELS_NOTE: &str = "\
 
 Модель вибирається у вікні чату (kerno-gui) або в kerno.toml: default_model = \"ім'я-підтеки\".
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Значення всіх атрибутів `name="…"` у файлі.
+    fn attrs(text: &str, name: &str) -> Vec<String> {
+        text.split(&format!(" {name}=\"")).skip(1).filter_map(|s| s.split('"').next()).map(str::to_string).collect()
+    }
+
+    /// Android не читає SVG, тож його іконка — окремі файли. Вони мають збігатися зі спільною іконкою.
+    #[test]
+    fn android_icon_matches_shared_icon() {
+        let read = |p: &str| fs::read_to_string(root().join(p)).unwrap();
+        let svg = read("assets/icon/kerno.svg");
+        let res = "android/app/src/main/res/drawable/ic_launcher_";
+        let (back, front) = (read(&format!("{res}background.xml")), read(&format!("{res}foreground.xml")));
+
+        let mut colors = attrs(&back, "android:fillColor");
+        colors.extend(attrs(&front, "android:strokeColor"));
+        colors.extend(attrs(&front, "android:fillColor"));
+        let mut shared = attrs(&svg, "fill");
+        shared.retain(|c| c != "none");
+        shared.insert(1, attrs(&svg, "stroke").remove(0));
+        assert_eq!(colors, shared);
+
+        let paths = attrs(&front, "android:pathData");
+        assert_eq!(paths[0], attrs(&svg, "d")[0]);
+        assert_eq!(attrs(&front, "android:strokeWidth"), attrs(&svg, "stroke-width"));
+        let [x, y, r] = ["cx", "cy", "r"].map(|a| attrs(&svg, a).remove(0));
+        assert!(paths[1].starts_with(&format!("M{x},{y}m-{r},0a{r},{r} ")), "{}", paths[1]);
+    }
+}

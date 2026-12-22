@@ -1073,10 +1073,20 @@ fn parse_cli() -> Cli {
     cli
 }
 
+fn window_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon/kerno-256.png")).expect("вбудована іконка — коректний PNG")
+}
+
 fn main() -> eframe::Result {
     let cli = parse_cli();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(TITLE).with_inner_size([1100.0, 720.0]).with_min_inner_size([360.0, 420.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_title(TITLE)
+            // На Wayland іконку вікна дає kerno-gui.desktop, який система знаходить за app_id.
+            .with_app_id("kerno-gui")
+            .with_icon(window_icon())
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([360.0, 420.0]),
         ..Default::default()
     };
     eframe::run_native("kerno-gui", options, Box::new(move |cc| Ok(Box::new(App::new(cc, cli)))))
@@ -1085,6 +1095,12 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_icon_decodes() {
+        let icon = window_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+    }
 
     #[test]
     fn titles() {
