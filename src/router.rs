@@ -71,6 +71,10 @@ pub fn web_need(query: &str) -> WebNeed {
     if crate::about::topic(query).is_some() {
         return WebNeed::No;
     }
+    // «Перекажи сюжет «Тигроловів»» — теж питання про факт, хоч і без знака питання.
+    if !has(FRESH_WORDS) && !has(NOW_WORDS) && crate::knowledge::subject(query).is_some() {
+        return WebNeed::Useful;
+    }
     let first = words.first().map(String::as_str).unwrap_or_default();
     let personal = words.iter().any(|w| ABOUT_CHAT.contains(&w.as_str()));
     let asks = query.contains('?') || words.iter().take(3).any(|w| FACT_WORDS.contains(&w.as_str())) || text.contains(" how many ");
@@ -212,6 +216,7 @@ mod tests {
             ][..]),
             (WebNeed::Useful, &[
                 "Коли коронували Вільгельма Завойовника королем Англії", "Хто написав «Тіні забутих предків»?", "Скільки людей живе у Львові?", "Яка висота Говерли?",
+                "Перекажи сюжет роману «Тигролови»", "Розкажи про битву під Берестечком",
             ]),
             (WebNeed::Needed, &[
                 "яка сьогодні погода", "Яка погода у мене в місті?", "Пошукай рецепт борщу", "Які останні новини?", "Курс долара", "Знайди розклад потягів Дніпро — Київ",

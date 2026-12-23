@@ -38,6 +38,7 @@ mod gguf_quant;
 pub mod hf;
 pub mod hf_lora;
 pub mod hf_spec;
+mod knowledge;
 pub mod memory;
 pub mod model;
 pub mod models;

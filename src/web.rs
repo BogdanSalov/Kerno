@@ -378,9 +378,12 @@ impl WebClient {
                             texts.push(Text { url: h.url.clone(), text: h.snippet.clone(), kind: Kind::Snippet });
                         }
                     }
+                    // На «перекажи» й «розкажи» відповідає сама стаття про назване, хоч слів запиту в її реченнях і немає.
+                    let subject = crate::knowledge::subject(query).filter(|_| crate::knowledge::tells(query));
                     for h in hits.iter().take(self.cfg.fetch_pages) {
+                        let about = subject.as_ref().is_some_and(|s| crate::knowledge::mentions(&h.title, s));
                         match self.fetch(&h.url) {
-                            Ok((_, text)) => texts.push(Text { url: h.url.clone(), text, kind: Kind::Page }),
+                            Ok((_, text)) => texts.push(Text { url: h.url.clone(), text, kind: if about { Kind::Link } else { Kind::Page } }),
                             Err(e) => res.errors.push(format!("{}: {e:#}", h.url)),
                         }
                     }
