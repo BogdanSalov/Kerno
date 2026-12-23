@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use safetensors::{Dtype, SafeTensors};
+use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
 use crate::model::Model;
@@ -102,6 +102,35 @@ impl AdapterStore {
         Ok(())
     }
 
+    /// Зберігає опис навченої версії, активує її, якщо вона прийнята, і запам'ятовує,
+    /// до якої репліки журнал уже використано.
+    pub(crate) fn publish(&self, user: &str, meta: &AdapterMeta, trained_until_ms: u64) -> Result<()> {
+        self.save_meta(user, meta)?;
+        let mut state = self.state(user);
+        if meta.accepted {
+            state.active = Some(meta.version);
+        }
+        state.trained_until_ms = trained_until_ms;
+        self.save_state(user, &state)
+    }
+
+    /// Перелік версій для командного рядка; активну позначено зірочкою.
+    pub fn summary(&self, user: &str) -> String {
+        let active = self.state(user).active;
+        let mut out = String::new();
+        for m in self.list(user) {
+            out.push_str(&format!(
+                "{} v{:<3} {} прикладів {:>3}  {}\n",
+                if Some(m.version) == active { "*" } else { " " },
+                m.version,
+                if m.accepted { "прийнято " } else { "відхилено" },
+                m.filter.used,
+                m.reason
+            ));
+        }
+        out + &active_line(active)
+    }
+
     /// Усі версії, від старшої до новішої.
     pub fn list(&self, user: &str) -> Vec<AdapterMeta> {
         let mut v: Vec<AdapterMeta> = std::fs::read_dir(self.user_dir(user))
@@ -166,24 +195,14 @@ impl AdapterStore {
     }
 }
 
+/// Рядок для командного рядка про активну версію адаптера.
+pub fn active_line(active: Option<u32>) -> String {
+    format!("активна: {}", active.map_or("базова модель".into(), |v| format!("v{v}")))
+}
+
 fn read_f32(st: &SafeTensors, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
     let t = st.tensor(name)?;
-    let d = t.data();
-    let v = match t.dtype() {
-        Dtype::F32 => d
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect(),
-        Dtype::F16 => d
-            .chunks_exact(2)
-            .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
-            .collect(),
-        Dtype::BF16 => d
-            .chunks_exact(2)
-            .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32())
-            .collect(),
-        x => bail!("{name}: непідтримуваний тип {x:?}"),
-    };
+    let v = crate::buf::floats(t.dtype(), t.data()).with_context(|| format!("{name}: непідтримуваний тип {:?}", t.dtype()))?;
     Ok((v, t.shape().to_vec()))
 }
 

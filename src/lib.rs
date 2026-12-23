@@ -1,23 +1,30 @@
-//! Навчальний прототип архітектури «Гібрид + зовнішня пам'ять».
+//! Kerno: локальний чат і агент на Rust. Сервер (`src/main.rs`) відповідає готовою моделлю
+//! з Hugging Face або власною гібридною архітектурою «SSM + увага + MoE + зовнішня пам'ять».
 //!
-//! Усе написано на чистому Rust без залежностей, щоб було видно кожен алгоритм:
-//! - [`ssm`]: селективний state-space шар (у стилі Mamba), O(n), сталий стан;
-//! - [`attention`]: GQA + sliding window + RoPE, а також cross-attention на memory tokens;
-//! - [`moe`]: Mixture-of-Experts із top-k роутером і спільним експертом;
-//! - [`memory`]: зовнішня векторна пам'ять (запис, retrieval, консолідація, забування);
-//! - [`model`]: збирає все в гібридне ядро, плюс early exit;
-//! - [`speculative`]: speculative decoding з draft-моделлю;
-//! - [`router`]: роутер складності запиту;
-//! - [`quant`]: квантизація ваг до int8 / int4;
-//! - [`pipeline`]: повний цикл обробки запиту;
+//! Чат і агент:
+//! - [`pipeline`]: повний цикл обробки запиту, сесії користувачів;
 //! - [`agent`]: агент ReAct з інструментами й constrained decoding;
-//! - [`checkpoint`]: завантаження навчених ваг;
-//! - `sources`: відбір речень із вебджерел і перелік джерел без моделі;
+//! - [`router`]: складність запиту, роль моделі й потреба в інтернеті;
+//! - [`memory`]: довготривала пам'ять (запис, пошук, консолідація, забування);
+//! - [`sessions`]: журнал реплік і відбір прикладів для донавчання;
+//! - [`web`], [`searxng`], `sources`: пошук в інтернеті й відбір речень із джерел;
+//! - [`projects`], [`repos`]: проєкти агента й репозиторії GitHub;
 //! - [`about`]: відповіді Kerno на питання про себе;
-//! - [`models`]: каталог моделей з kerno.toml і перемикання на льоту;
-//! - [`projects`]: проєкти агента за назвою, теки для них створює сервер;
-//! - [`repos`]: репозиторії GitHub за посиланням: завантаження в теку проєктів і оновлення;
-//! - `train` (feature `train`): BPE, модель на candle, претрейн, дистиляція, SFT.
+//! - [`progress`]: перебіг роботи, зупинка й ліміт часу.
+//!
+//! Готові моделі:
+//! - [`hf`]: Transformer для Llama, BitNet, Falcon3, Qwen, Gemma; формат GGUF у `gguf`;
+//! - [`hf_spec`]: speculative decoding з draft-моделлю;
+//! - [`hf_lora`]: донавчання LoRA без candle;
+//! - [`models`], [`pool`]: каталог моделей з kerno.toml і моделі, завантажені в пам'ять.
+//!
+//! Гібридна архітектура:
+//! - [`model`]: гібридне ядро й early exit; [`ssm`], [`attention`], [`moe`]: його шари;
+//! - [`speculative`]: speculative decoding; [`checkpoint`]: завантаження навчених ваг;
+//! - `train` (feature `train`): BPE, модель на candle, претрейн, дистиляція, SFT, LoRA.
+//!
+//! Спільне: [`quant`] (точність і множення ваг), [`adapters`] (версії LoRA), [`tokenizer`],
+//! [`tensor`], [`buf`] (ваги з mmap), [`cpu`].
 
 pub mod about;
 pub mod adapters;
@@ -37,6 +44,7 @@ pub mod models;
 pub mod moe;
 pub mod pipeline;
 pub mod pool;
+pub mod progress;
 pub mod projects;
 mod prompts;
 pub mod quant;
@@ -54,5 +62,3 @@ pub mod tokenizer;
 #[cfg(feature = "train")]
 pub mod train;
 pub mod web;
-
-pub mod progress;

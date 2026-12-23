@@ -101,7 +101,7 @@ pub fn train_session_adapter(job: &LoraJob) -> Result<LoraOutcome> {
     let log = SessionLog {
         dir: job.sessions_dir.clone(),
     };
-    let mut state = store.state(&job.user);
+    let state = store.state(&job.user);
     let turns = log.load(&job.user);
     let (pairs, filter) =
         select_training_pairs(&turns, state.trained_until_ms, job.include_unrated);
@@ -112,15 +112,7 @@ pub fn train_session_adapter(job: &LoraJob) -> Result<LoraOutcome> {
         .unwrap_or(state.trained_until_ms);
     if pairs.len() < job.min_examples {
         return Ok(LoraOutcome::Skipped {
-            reason: format!(
-                "якісних прикладів {} з {} (потрібно щонайменше {}); 👎 без виправлення: {}, без оцінки: {}, сміття: {}",
-                pairs.len(),
-                filter.total,
-                job.min_examples,
-                filter.skipped_negative,
-                filter.skipped_unrated,
-                filter.skipped_quality
-            ),
+            reason: filter.too_few(pairs.len(), job.min_examples),
         });
     }
 
@@ -187,27 +179,13 @@ pub fn train_session_adapter(job: &LoraJob) -> Result<LoraOutcome> {
         .map(|c| eval_loss(&model, c))
         .transpose()?;
 
-    let (accepted, reason) = match (control_before, control_after) {
-        _ if !(session_after < session_before) => (
-            false,
-            format!("втрати на сесії не зменшились ({session_before:.4} → {session_after:.4})"),
-        ),
-        (Some(b), Some(a)) if a > b * (1.0 + job.max_control_increase) => (
-            false,
-            format!(
-                "модель почала забувати загальне: контроль {b:.4} → {a:.4} (> +{:.0}%)",
-                job.max_control_increase * 100.0
-            ),
-        ),
-        (Some(b), Some(a)) => (
-            true,
-            format!("сесія {session_before:.4} → {session_after:.4}, контроль {b:.4} → {a:.4}"),
-        ),
-        _ => (
-            true,
-            format!("сесія {session_before:.4} → {session_after:.4} (контрольного набору немає)"),
-        ),
-    };
+    let (accepted, reason) = crate::hf_lora::decide(
+        session_before,
+        session_after,
+        control_before,
+        control_after,
+        job.max_control_increase,
+    );
 
     let version = store.next_version(&job.user);
     std::fs::create_dir_all(store.user_dir(&job.user))?;
@@ -225,11 +203,6 @@ pub fn train_session_adapter(job: &LoraJob) -> Result<LoraOutcome> {
         accepted,
         reason,
     };
-    store.save_meta(&job.user, &meta)?;
-    if accepted {
-        state.active = Some(version);
-    }
-    state.trained_until_ms = newest;
-    store.save_state(&job.user, &state)?;
+    store.publish(&job.user, &meta, newest)?;
     Ok(LoraOutcome::Trained(meta))
 }

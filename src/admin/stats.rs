@@ -145,7 +145,7 @@ fn read(dir: &Path, cpu: Option<f32>) -> Sample {
         temp: temperature(Path::new("/sys/class")),
         disk_total,
         disk_free,
-        battery: battery(&Path::new("/sys/class/power_supply")),
+        battery: battery(Path::new("/sys/class/power_supply")),
         uptime: file("/proc/uptime").split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0),
     }
 }

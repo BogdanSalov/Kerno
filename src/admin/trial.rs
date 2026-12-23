@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn confirmed_change_stays() {
         let (_dir, trial, a, _) = setup();
-        let saved = trial.save("оновлення", &[a.clone()], false).unwrap();
+        let saved = trial.save("оновлення", std::slice::from_ref(&a), false).unwrap();
         std::fs::write(&a, "good").unwrap();
         trial.begin(saved).unwrap();
         trial.start().unwrap();
@@ -215,7 +215,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (_dir, trial, a, _) = setup();
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let saved = trial.save("оновлення", &[a.clone()], false).unwrap();
+        let saved = trial.save("оновлення", std::slice::from_ref(&a), false).unwrap();
         std::fs::remove_file(&a).unwrap();
         std::fs::write(&a, "new").unwrap();
         trial.begin(saved).unwrap();

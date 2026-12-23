@@ -11,7 +11,7 @@
 //!
 //! Імена тензорів збігаються з тими, що читає [`crate::checkpoint`].
 
-use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, Var, D};
+use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use candle_nn::{
     embedding, linear_no_bias, ops::softmax_last_dim, Embedding, Init, Linear, VarBuilder, VarMap,
 };
@@ -617,9 +617,4 @@ impl HybridLm {
             aux_loss: (aux / self.cfg.n_layers as f64)?,
         })
     }
-}
-
-/// Усі змінні моделі (для оптимізатора й обрізання градієнтів).
-pub fn trainable_vars(varmap: &VarMap) -> Vec<Var> {
-    varmap.all_vars()
 }

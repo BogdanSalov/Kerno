@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use axum::Router;
 use futures_util::StreamExt;
+use kerno::web::is_private;
 use tokio_rustls_acme::caches::DirCache;
 use tokio_rustls_acme::{AcmeConfig, EventOk};
 
@@ -124,17 +125,6 @@ fn listen(port: u16) -> std::io::Result<std::net::TcpListener> {
     let listener = std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).or_else(|_| std::net::TcpListener::bind(("0.0.0.0", port)))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
-}
-
-/// Адреси, до яких не можна дістатися з інтернету, зокрема за NAT провайдера (100.64.0.0/10).
-fn is_private(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || (a == 100 && (64..128).contains(&b))
-        }
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_unspecified(),
-    }
 }
 
 /// Приймає й адресу, скопійовану з браузера.

@@ -542,7 +542,7 @@ async fn save_settings(State(a): State<Arc<Admin>>, Extension(origin): Extension
     if let Err(refused) = a.free(r.force) {
         return Ok(refused);
     }
-    let saved = a.boot.trial.save("зміни в налаштуваннях", &[file.clone()], !origin.is_local())?;
+    let saved = a.boot.trial.save("зміни в налаштуваннях", std::slice::from_ref(file), !origin.is_local())?;
     // Спершу запис про випробування: обірвана посередині зміна теж має скасуватися.
     a.boot.trial.begin(saved)?;
     if let Err(e) = trial::write_file(file, r.text.as_bytes()) {

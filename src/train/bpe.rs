@@ -148,7 +148,7 @@ pub fn prepare_corpus(
                     err.get_or_insert(e);
                 }
             }
-            if st.docs % 10_000 == 0 {
+            if st.docs.is_multiple_of(10_000) {
                 eprintln!(
                     "  оброблено документів: {}, токенів: {}",
                     st.docs,

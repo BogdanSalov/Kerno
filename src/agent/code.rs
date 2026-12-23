@@ -394,10 +394,6 @@ impl CodeConfig {
         }
     }
 
-    pub fn symbols(&self, name: &str, rel: &str) -> Result<String> {
-        self.symbol_context(name, rel, false)
-    }
-
     pub fn symbol_context(&self, name: &str, rel: &str, context: bool) -> Result<String> {
         anyhow::ensure!(index::valid_name(name), "вкажіть одне ім'я символу");
         let scope = self.path(rel, true)?;
@@ -997,11 +993,11 @@ mod tests {
             dir.join("src/a.rs"),
             "// add()\nfn add_extra() {}\nfn caller() { add(1, 2); }\n",
         ).unwrap();
-        let result = code.symbols("add", "src").unwrap();
+        let result = code.symbol_context("add", "src", false).unwrap();
         assert!(result.starts_with("Визначення src/lib.rs:1:"), "{result}");
         assert!(result.contains("Згадка src/a.rs:3:"), "{result}");
         assert!(!result.contains("add_extra") && !result.contains("src/a.rs:1:"));
-        assert!(code.symbols("add", "../").is_err());
+        assert!(code.symbol_context("add", "../", false).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

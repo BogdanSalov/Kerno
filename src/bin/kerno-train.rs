@@ -342,7 +342,7 @@ fn sample(
     let mut stats = model.new_stats();
     let mut logits = Vec::new();
     for &t in &ids {
-        logits = model.step(&mut st, t, false, &mut stats).logits;
+        logits = model.step(&mut st, t, false, &mut stats);
     }
     let mut rng = StdRng::seed_from_u64(seed);
     let mut out = Vec::new();
@@ -367,7 +367,7 @@ fn sample(
             break;
         }
         out.push(next);
-        logits = model.step(&mut st, next, false, &mut stats).logits;
+        logits = model.step(&mut st, next, false, &mut stats);
     }
     println!("{}{}", if chat { "" } else { prompt }, tok.decode(&out));
     Ok(())
@@ -524,25 +524,7 @@ fn main() -> Result<()> {
         Cmd::LoraList { user, adapters_dir } => {
             let store = kerno::adapters::AdapterStore { root: adapters_dir };
             let user = kerno::pipeline::sanitize_user(&user);
-            let active = store.state(&user).active;
-            for m in store.list(&user) {
-                println!(
-                    "{} v{:<3} {} прикладів {:>3}  {}",
-                    if Some(m.version) == active { "*" } else { " " },
-                    m.version,
-                    if m.accepted {
-                        "прийнято "
-                    } else {
-                        "відхилено"
-                    },
-                    m.filter.used,
-                    m.reason
-                );
-            }
-            println!(
-                "активна: {}",
-                active.map_or("базова модель".into(), |v| format!("v{v}"))
-            );
+            println!("{}", store.summary(&user));
         }
         Cmd::LoraRollback {
             user,
@@ -551,10 +533,7 @@ fn main() -> Result<()> {
         } => {
             let store = kerno::adapters::AdapterStore { root: adapters_dir };
             let v = store.rollback(&kerno::pipeline::sanitize_user(&user), to)?;
-            println!(
-                "активна: {}",
-                v.map_or("базова модель".into(), |v| format!("v{v}"))
-            );
+            println!("{}", kerno::adapters::active_line(v));
         }
         Cmd::Sample {
             checkpoint,

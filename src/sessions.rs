@@ -47,6 +47,34 @@ impl SessionLog {
         self.dir.join(format!("{user}.jsonl"))
     }
 
+    /// Записує нову репліку без оцінки й повертає її id: час і `suffix`.
+    pub(crate) fn record(
+        &self,
+        user: &str,
+        suffix: impl std::fmt::Display,
+        message: &str,
+        reply: &str,
+        memory: Vec<String>,
+        model: Option<&str>,
+    ) -> Result<String> {
+        let ts = now_ms();
+        let id = format!("{ts}-{suffix}");
+        self.append(
+            user,
+            &Turn {
+                id: id.clone(),
+                ts,
+                user: message.into(),
+                assistant: reply.into(),
+                memory,
+                rating: None,
+                correction: None,
+                model: model.map(String::from),
+            },
+        )?;
+        Ok(id)
+    }
+
     pub fn append(&self, user: &str, turn: &Turn) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let mut f = OpenOptions::new()
@@ -113,6 +141,16 @@ pub struct FilterReport {
     pub skipped_unrated: usize,
     pub skipped_quality: usize,
     pub duplicates: usize,
+}
+
+impl FilterReport {
+    /// Чому донавчання пропущено, коли прикладів замало.
+    pub(crate) fn too_few(&self, found: usize, needed: usize) -> String {
+        format!(
+            "якісних прикладів {found} з {} (потрібно щонайменше {needed}); 👎 без виправлення: {}, без оцінки: {}, сміття: {}",
+            self.total, self.skipped_negative, self.skipped_unrated, self.skipped_quality
+        )
+    }
 }
 
 /// Приклад для донавчання: питання, цільова відповідь, факти пам'яті.

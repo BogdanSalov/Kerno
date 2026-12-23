@@ -737,7 +737,8 @@ pub fn session_end_text(j: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use crate::test_http::{read_request, reply};
+    use std::io::Write;
     use std::net::TcpListener;
 
     #[test]
@@ -755,21 +756,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             for body in [json!({"pending":true, "message":"45%"}), json!({"name":"app", "workspace":"app", "message":"Завантажено"})] {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = BufReader::new(&mut stream);
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    request.read_line(&mut line).unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-                request.read_exact(&mut vec![0; length]).unwrap();
-                let body = body.to_string();
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                read_request(&mut stream);
+                reply(&mut stream, &body.to_string());
             }
         });
         let mut seen = Vec::new();
@@ -785,24 +773,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             // This response uses Connection: close, so no second HTTP request is handled.
-            let length = {
-                let mut request = BufReader::new(&mut stream);
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                request.read_exact(&mut body).unwrap();
-                length
-            };
-            assert_ne!(length, 0);
+            let (_, body) = read_request(&mut stream);
+            assert!(!body.is_empty());
 
             let heartbeat = "{\"kind\":\"heartbeat\"}\n";
             let result = "{\"kind\":\"result\",\"result\":{\"reply\":\"done\"}}\n";
@@ -830,19 +802,9 @@ mod tests {
         let body = format!(r#"{{"token":"{key}"}}"#);
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let (mut line, mut length) = (String::new(), 0);
-            reader.read_line(&mut line).unwrap();
+            let (line, _) = read_request(&mut stream);
             assert!(line.starts_with("POST /api/devices "), "{line}");
-            while line != "\r\n" {
-                line.clear();
-                reader.read_line(&mut line).unwrap();
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                    length = n.trim().parse().unwrap();
-                }
-            }
-            std::io::Read::read_exact(&mut reader, &mut vec![0; length]).unwrap();
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            reply(&mut stream, &body);
         });
         let signed = sign_in(&format!("{address}/?token=ABCD-2345"), 5).unwrap().unwrap();
         server.join().unwrap();
@@ -893,21 +855,7 @@ mod tests {
             let mut key = String::new();
             for turn in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = BufReader::new(&mut stream);
-                let (mut first, mut length) = (String::new(), 0);
-                request.read_line(&mut first).unwrap();
-                loop {
-                    let mut line = String::new();
-                    request.read_line(&mut line).unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                request.read_exact(&mut body).unwrap();
+                let (first, body) = read_request(&mut stream);
                 let (kind, body) = match turn {
                     0 => {
                         assert!(first.starts_with("POST /api/agent "), "{first}");

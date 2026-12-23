@@ -152,6 +152,9 @@ impl AttnLayer {
     }
 }
 
+/// K і V для кожного memory token.
+pub type MemoryKv = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+
 /// Cross-attention з токена на короткий набір memory tokens (як у Flamingo/RETRO).
 /// Вихід множиться на tanh(gate), щоб модель могла «приглушити» пам'ять.
 #[derive(Clone)]
@@ -179,7 +182,7 @@ impl CrossAttn {
     }
 
     /// K і V для memory tokens: рахуються один раз на репліку, а не на кожен токен.
-    pub fn memory_kv(&self, memory: &[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    pub fn memory_kv(&self, memory: &[Vec<f32>]) -> MemoryKv {
         (
             memory.iter().map(|m| self.wk.forward(m)).collect(),
             memory.iter().map(|m| self.wv.forward(m)).collect(),

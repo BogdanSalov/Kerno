@@ -9,6 +9,8 @@
 
 mod api;
 mod files;
+#[cfg(test)]
+mod test_http;
 mod text;
 mod theme;
 mod view;
@@ -63,7 +65,7 @@ impl Default for Settings {
 enum Msg {
     User(String),
     Sys(String),
-    Bot(Bot),
+    Bot(Box<Bot>),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -229,7 +231,7 @@ impl Chat {
     fn state(&self) -> ChatState {
         if self.busy {
             ChatState::Working
-        } else if matches!(self.log.last(), Some(Msg::Bot(Bot { confirm: Some(_), .. }))) {
+        } else if matches!(self.log.last(), Some(Msg::Bot(b)) if b.confirm.is_some()) {
             ChatState::NeedsYou
         } else if self.unread {
             ChatState::Unread
@@ -591,7 +593,7 @@ impl App {
             chat.title = title_from(&text);
         }
         chat.log.push(Msg::User(text.clone()));
-        chat.log.push(Msg::Bot(Bot { pending: true, started: Some(now()), cancel: Some(Arc::default()), ..Default::default() }));
+        chat.log.push(Msg::Bot(Box::new(Bot { pending: true, started: Some(now()), cancel: Some(Arc::default()), ..Default::default() })));
         let idx = chat.log.len() - 1;
         chat.busy = true;
         chat.updated = now();
@@ -751,7 +753,8 @@ impl App {
     fn rejoin_jobs(&self, ctx: &egui::Context) {
         for chat in &self.chats {
             for (idx, message) in chat.log.iter().enumerate() {
-                let Msg::Bot(Bot { request_id: Some(request_id), cancel, .. }) = message else { continue };
+                let Msg::Bot(bot) = message else { continue };
+                let Bot { request_id: Some(request_id), cancel, .. } = &**bot else { continue };
                 api::spawn_job(&self.tx, ctx, self.client.clone(), self.chat_key(&chat.id), chat.id.clone(), idx, request_id.clone(), cancel.clone(), None);
             }
         }

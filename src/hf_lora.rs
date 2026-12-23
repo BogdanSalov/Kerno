@@ -418,7 +418,7 @@ fn layer_forward(
     };
     let mut out = x_mid.clone();
     add_into(&mut out, &d);
-    let cache = keep.then(|| LayerCache {
+    let cache = keep.then_some(LayerCache {
         x_in: xs,
         h1,
         uq,
@@ -642,7 +642,7 @@ pub struct Example {
 }
 
 /// Втрати (середня перехресна ентропія на токенах відповіді) і, якщо `grad` задано, градієнти адаптера.
-pub fn loss_and_grad(m: &HfModel, lora: &HfLora, ex: &Example, mut grad: Option<&mut HfLora>) -> f32 {
+pub fn loss_and_grad(m: &HfModel, lora: &HfLora, ex: &Example, grad: Option<&mut HfLora>) -> f32 {
     let c = &m.cfg;
     let n = c.layers;
     let first = lora
@@ -698,7 +698,7 @@ pub fn loss_and_grad(m: &HfModel, lora: &HfLora, ex: &Example, mut grad: Option<
             }
         }
     }
-    if let Some(g) = grad.as_deref_mut() {
+    if let Some(g) = grad {
         let mut dx = dxf;
         for li in (first..n).rev() {
             let cache = &caches[li - first];
@@ -888,7 +888,7 @@ pub fn train_hf_adapter(m: &HfModel, tok: &HfTokenizer, job: &HfLoraJob) -> Resu
     ensure!(job.lora.rank > 0, "ранг LoRA має бути > 0");
     let store = AdapterStore { root: job.adapters_dir.clone() };
     let log = SessionLog { dir: job.sessions_dir.clone() };
-    let mut state = store.state(&job.user);
+    let state = store.state(&job.user);
     let turns: Vec<_> = log
         .load(&job.user)
         .into_iter()
@@ -898,15 +898,7 @@ pub fn train_hf_adapter(m: &HfModel, tok: &HfTokenizer, job: &HfLoraJob) -> Resu
     let newest = turns.iter().map(|t| t.ts).max().unwrap_or(state.trained_until_ms);
     if pairs.len() < job.min_examples {
         return Ok(LoraOutcome::Skipped {
-            reason: format!(
-                "якісних прикладів {} з {} (потрібно щонайменше {}); 👎 без виправлення: {}, без оцінки: {}, сміття: {}",
-                pairs.len(),
-                filter.total,
-                job.min_examples,
-                filter.skipped_negative,
-                filter.skipped_unrated,
-                filter.skipped_quality
-            ),
+            reason: filter.too_few(pairs.len(), job.min_examples),
         });
     }
     let encode = |p: &TrainPair| {
@@ -970,15 +962,12 @@ pub fn train_hf_adapter(m: &HfModel, tok: &HfTokenizer, job: &HfLoraJob) -> Resu
         accepted,
         reason,
     };
-    store.save_meta(&job.user, &meta)?;
-    if accepted {
-        state.active = Some(version);
-    }
-    state.trained_until_ms = newest;
-    store.save_state(&job.user, &state)?;
+    store.publish(&job.user, &meta, newest)?;
     Ok(LoraOutcome::Trained(meta))
 }
 
+// Заперечення навмисне: втрати NaN теж мають відхиляти адаптер.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub(crate) fn decide(
     session_before: f32,
     session_after: f32,

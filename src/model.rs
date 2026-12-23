@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::attention::{AttnLayer, CrossAttn, KvCache};
+use crate::attention::{AttnLayer, CrossAttn, KvCache, MemoryKv};
 use crate::buf::Buf;
 use crate::moe::MoE;
 use crate::quant::{Linear, Precision};
@@ -136,7 +136,7 @@ impl Config {
     }
 
     pub fn is_attn(&self, layer: usize) -> bool {
-        (layer + 1) % self.attn_every == 0
+        (layer + 1).is_multiple_of(self.attn_every)
     }
 }
 
@@ -198,7 +198,7 @@ pub struct State {
     /// Memory tokens (уже спроєктовані в d_model).
     pub memory: Vec<Vec<f32>>,
     /// Кеш K/V memory tokens для кожного шару з cross-attention.
-    pub memory_kv: Vec<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>>,
+    pub memory_kv: Vec<Option<MemoryKv>>,
 }
 
 impl State {
@@ -219,11 +219,6 @@ pub struct Stats {
     pub early_exits: usize,
     /// expert_counts[шар][експерт]
     pub expert_counts: Vec<Vec<usize>>,
-}
-
-pub struct StepOut {
-    pub logits: Vec<f32>,
-    pub exited_at: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -376,12 +371,12 @@ impl Model {
     }
 
     /// Один крок авторегресії: подає токен, оновлює стан, повертає логіти наступного.
-    pub fn step(&self, st: &mut State, token: u32, allow_exit: bool, stats: &mut Stats) -> StepOut {
+    pub fn step(&self, st: &mut State, token: u32, allow_exit: bool, stats: &mut Stats) -> Vec<f32> {
         let d = self.cfg.d_model;
         let t = token as usize;
         let pos = st.pos;
         let mut x = self.embed[t * d..(t + 1) * d].to_vec();
-        let mut exit: Option<(usize, Vec<f32>)> = None;
+        let mut exit: Option<Vec<f32>> = None;
 
         for (i, b) in self.blocks.iter().enumerate() {
             if exit.is_some() {
@@ -418,136 +413,24 @@ impl Model {
                 let logits = self.head(&x);
                 let p = softmax(&logits).into_iter().fold(0f32, f32::max);
                 if p >= self.cfg.early_exit_threshold {
-                    exit = Some((i, logits));
+                    exit = Some(logits);
                     stats.early_exits += 1;
                 }
             }
         }
         st.pos += 1;
         stats.tokens += 1;
-        match exit {
-            Some((i, logits)) => StepOut {
-                logits,
-                exited_at: Some(i),
-            },
-            None => StepOut {
-                logits: self.head(&x),
-                exited_at: None,
-            },
-        }
+        exit.unwrap_or_else(|| self.head(&x))
     }
 
     /// Лінійний шар за іменем із чекпойнта, наприклад `blocks.3.attn.wq` чи `blocks.0.moe.experts.2.w_up`.
     pub fn linear_mut(&mut self, name: &str) -> Option<&mut Linear> {
-        let parts: Vec<&str> = name.split('.').collect();
-        match parts.as_slice() {
-            ["lm_head"] => return Some(&mut self.lm_head),
-            ["mem_proj"] => return Some(&mut self.mem_proj),
-            _ => {}
-        }
-        let ["blocks", i, rest @ ..] = parts.as_slice() else {
-            return None;
-        };
-        let b = self.blocks.get_mut(i.parse::<usize>().ok()?)?;
-        fn expert<'a>(e: &'a mut crate::moe::Expert, w: &str) -> Option<&'a mut Linear> {
-            Some(match w {
-                "w_gate" => &mut e.w_gate,
-                "w_up" => &mut e.w_up,
-                "w_down" => &mut e.w_down,
-                _ => return None,
-            })
-        }
-        Some(match (rest, &mut b.mixer) {
-            (["ssm", w], Mixer::Ssm(s)) => match *w {
-                "in_proj" => &mut s.in_proj,
-                "dt_proj" => &mut s.dt_proj,
-                "b_proj" => &mut s.b_proj,
-                "c_proj" => &mut s.c_proj,
-                "out_proj" => &mut s.out_proj,
-                _ => return None,
-            },
-            (["attn", w], Mixer::Attn(a)) => match *w {
-                "wq" => &mut a.wq,
-                "wk" => &mut a.wk,
-                "wv" => &mut a.wv,
-                "wo" => &mut a.wo,
-                _ => return None,
-            },
-            (["cross", w], _) => {
-                let (_, c) = b.cross.as_mut()?;
-                match *w {
-                    "wq" => &mut c.wq,
-                    "wk" => &mut c.wk,
-                    "wv" => &mut c.wv,
-                    "wo" => &mut c.wo,
-                    _ => return None,
-                }
-            }
-            (["moe", "router"], _) => &mut b.moe.router,
-            (["moe", "shared", w], _) => expert(&mut b.moe.shared, w)?,
-            (["moe", "experts", j, w], _) => {
-                expert(b.moe.experts.get_mut(j.parse::<usize>().ok()?)?, w)?
-            }
-            _ => return None,
-        })
+        let i = self.linear_names().iter().position(|(n, _)| n == name)?;
+        self.linears_mut().into_iter().nth(i).map(|(_, l)| l)
     }
 
-    /// Лінійний шар за іменем (лише читання), наприклад `blocks.3.attn.wq` чи `blocks.0.moe.experts.2.w_up`.
-    pub fn linear(&self, name: &str) -> Option<&Linear> {
-        let parts: Vec<&str> = name.split('.').collect();
-        match parts.as_slice() {
-            ["lm_head"] => return Some(&self.lm_head),
-            ["mem_proj"] => return Some(&self.mem_proj),
-            _ => {}
-        }
-        let ["blocks", i, rest @ ..] = parts.as_slice() else {
-            return None;
-        };
-        let b = self.blocks.get(i.parse::<usize>().ok()?)?;
-        fn expert<'a>(e: &'a crate::moe::Expert, w: &str) -> Option<&'a Linear> {
-            Some(match w {
-                "w_gate" => &e.w_gate,
-                "w_up" => &e.w_up,
-                "w_down" => &e.w_down,
-                _ => return None,
-            })
-        }
-        Some(match (rest, &b.mixer) {
-            (["ssm", w], Mixer::Ssm(s)) => match *w {
-                "in_proj" => &s.in_proj,
-                "dt_proj" => &s.dt_proj,
-                "b_proj" => &s.b_proj,
-                "c_proj" => &s.c_proj,
-                "out_proj" => &s.out_proj,
-                _ => return None,
-            },
-            (["attn", w], Mixer::Attn(a)) => match *w {
-                "wq" => &a.wq,
-                "wk" => &a.wk,
-                "wv" => &a.wv,
-                "wo" => &a.wo,
-                _ => return None,
-            },
-            (["cross", w], _) => {
-                let (_, c) = b.cross.as_ref()?;
-                match *w {
-                    "wq" => &c.wq,
-                    "wk" => &c.wk,
-                    "wv" => &c.wv,
-                    "wo" => &c.wo,
-                    _ => return None,
-                }
-            }
-            (["moe", "router"], _) => &b.moe.router,
-            (["moe", "shared", w], _) => expert(&b.moe.shared, w)?,
-            (["moe", "experts", j, w], _) => {
-                expert(b.moe.experts.get(j.parse::<usize>().ok()?)?, w)?
-            }
-            _ => return None,
-        })
-    }
-
-    fn linears_mut(&mut self) -> Vec<(&'static str, &mut Linear)> {
+    /// Усі лінійні шари з групою, у порядку [`Model::linear_names`].
+    pub(crate) fn linears_mut(&mut self) -> Vec<(&'static str, &mut Linear)> {
         let mut v: Vec<(&'static str, &mut Linear)> = Vec::new();
         for b in self.blocks.iter_mut() {
             v.extend(b.linears_mut());
@@ -687,8 +570,8 @@ mod tests {
         let mut st = m.new_stats();
         let mut agree = 0;
         for t in [1u32, 2, 3, 4, 5, 6, 7, 8] {
-            let a = m.step(&mut s1, t, false, &mut st).logits;
-            let b = q.step(&mut s2, t, false, &mut st).logits;
+            let a = m.step(&mut s1, t, false, &mut st);
+            let b = q.step(&mut s2, t, false, &mut st);
             if crate::tensor::argmax(&a) == crate::tensor::argmax(&b) {
                 agree += 1;
             }

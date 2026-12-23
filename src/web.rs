@@ -17,6 +17,7 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use reqwest::redirect::Policy;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -90,11 +91,19 @@ struct SearxResponse {
 /// Скільки різних сторінок потрапляє у відповідь.
 const MAX_SOURCES: usize = 4;
 const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
 
 pub struct WebClient {
     cfg: WebConfig,
-    // Option лише для того, щоб у Drop забрати клієнт і знищити його поза async-контекстом.
-    http: Option<reqwest::blocking::Client>,
+    // Option лише для того, щоб у Drop забрати клієнти і знищити їх поза async-контекстом.
+    http: Option<Http>,
+}
+
+struct Http {
+    /// SearXNG: адресу задав власник сервера, тож вона може бути й локальною.
+    search: reqwest::blocking::Client,
+    /// Сторінки з інтернету: кожне перенаправлення перевіряється, як і перша адреса.
+    pages: reqwest::blocking::Client,
 }
 
 /// Блокуючий клієнт reqwest має власний рантайм tokio і панікує, якщо його створити чи знищити
@@ -115,8 +124,10 @@ impl Drop for WebClient {
     }
 }
 
-fn is_private(ip: IpAddr) -> bool {
-    match ip {
+/// Адреса, недоступна з інтернету: локальна мережа, цей комп'ютер або NAT провайдера (100.64.0.0/10).
+/// IPv4, записаний як IPv6 (`::ffff:10.0.0.1`), розпізнається теж.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
         IpAddr::V4(v) => {
             v.is_private()
                 || v.is_loopback()
@@ -125,13 +136,38 @@ fn is_private(ip: IpAddr) -> bool {
                 || v.is_broadcast()
                 || v.octets()[0] == 100 && (v.octets()[1] & 0xC0) == 64
         }
-        IpAddr::V6(v) => {
-            v.is_loopback()
-                || v.is_unspecified()
-                || (v.segments()[0] & 0xfe00) == 0xfc00
-                || (v.segments()[0] & 0xffc0) == 0xfe80
+        IpAddr::V6(v) => v.is_loopback() || v.is_unspecified() || v.is_unique_local() || v.is_unicast_link_local(),
+    }
+}
+
+/// Дозволяє лише http(s) і, якщо не задано `allow_private`, лише адреси поза локальною мережею.
+fn check_url(url: &Url, allow_private: bool) -> Result<()> {
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("дозволені лише http і https");
+    }
+    if !allow_private {
+        let host = url.host_str().context("немає хоста")?;
+        let port = url.port_or_known_default().unwrap_or(80);
+        for addr in (host, port).to_socket_addrs()? {
+            if is_private(addr.ip()) {
+                bail!("{host}: адреса в локальній мережі заборонена");
+            }
         }
     }
+    Ok(())
+}
+
+/// Публічна сторінка може перенаправити на локальну адресу, тож перевіряється кожен крок.
+fn page_redirects(allow_private: bool) -> Policy {
+    Policy::custom(move |attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("забагато перенаправлень");
+        }
+        match check_url(attempt.url(), allow_private) {
+            Ok(()) => attempt.follow(),
+            Err(error) => attempt.error(format!("{error:#}")),
+        }
+    })
 }
 
 /// Видимий текст HTML-сторінки без скриптів, стилів і навігації, по рядку на абзац.
@@ -213,18 +249,21 @@ pub fn find_urls(text: &str) -> Vec<String> {
 
 impl WebClient {
     pub fn new(cfg: WebConfig) -> Result<Self> {
-        let timeout = cfg.timeout;
+        let (timeout, allow_private) = (cfg.timeout, cfg.allow_private);
         let http = off_runtime(move || {
-            reqwest::blocking::Client::builder()
-                .timeout(timeout)
-                .user_agent("Mozilla/5.0 (compatible; KernoBot/0.1)")
-                .redirect(reqwest::redirect::Policy::limited(5))
-                .build()
+            let client = |redirect| {
+                reqwest::blocking::Client::builder()
+                    .timeout(timeout)
+                    .user_agent("Mozilla/5.0 (compatible; KernoBot/0.1)")
+                    .redirect(redirect)
+                    .build()
+            };
+            anyhow::Ok(Http { search: client(Policy::limited(MAX_REDIRECTS))?, pages: client(page_redirects(allow_private))? })
         })?;
         Ok(WebClient { cfg, http: Some(http) })
     }
 
-    fn http(&self) -> &reqwest::blocking::Client {
+    fn http(&self) -> &Http {
         self.http.as_ref().expect("web client")
     }
 
@@ -249,7 +288,7 @@ impl WebClient {
             url.query_pairs_mut()
                 .append_pair("engines", &self.cfg.engines);
         }
-        let resp = match self.http().get(url).timeout(self.request_timeout()?).send() {
+        let resp = match self.http().search.get(url).timeout(self.request_timeout()?).send() {
             Ok(r) => r,
             Err(e) => match crate::searxng::status() {
                 Some(st) => bail!("SearXNG недоступний: {st}"),
@@ -272,28 +311,12 @@ impl WebClient {
         Ok(hits)
     }
 
-    fn check_url(&self, raw: &str) -> Result<Url> {
-        let url = Url::parse(raw)?;
-        if !matches!(url.scheme(), "http" | "https") {
-            bail!("дозволені лише http і https");
-        }
-        if !self.cfg.allow_private {
-            let host = url.host_str().context("немає хоста")?;
-            let port = url.port_or_known_default().unwrap_or(80);
-            for addr in (host, port).to_socket_addrs()? {
-                if is_private(addr.ip()) {
-                    bail!("{host}: адреса в локальній мережі заборонена");
-                }
-            }
-        }
-        Ok(url)
-    }
-
     /// Завантажує сторінку й повертає (заголовок, текст).
     pub fn fetch(&self, raw: &str) -> Result<(String, String)> {
         crate::progress::check()?;
-        let url = self.check_url(raw)?;
-        let resp = self.http().get(url).timeout(self.request_timeout()?).send()?.error_for_status()?;
+        let url = Url::parse(raw)?;
+        check_url(&url, self.cfg.allow_private)?;
+        let resp = self.http().pages.get(url).timeout(self.request_timeout()?).send()?.error_for_status()?;
         let ctype = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -309,9 +332,8 @@ impl WebClient {
             bail!("непідтримуваний тип вмісту {ctype}");
         }
         let mut body = String::new();
-        resp.take(MAX_PAGE_BYTES)
-            .read_to_string(&mut body)
-            .or_else(|_| Ok::<usize, std::io::Error>(0))?;
+        // Обірване завантаження не помилка: вистачить тексту, який уже прийшов.
+        let _ = resp.take(MAX_PAGE_BYTES).read_to_string(&mut body);
         Ok(
             if ctype.contains("html") || body.trim_start().starts_with('<') {
                 html_to_text(&body)
@@ -379,6 +401,16 @@ mod tests {
     use std::io::Write;
     use std::net::TcpListener;
 
+    #[test]
+    fn local_addresses_are_private_in_any_notation() {
+        for ip in ["127.0.0.1", "10.0.0.1", "100.64.3.4", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1"] {
+            assert!(is_private(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["203.0.113.5", "100.128.0.1", "::ffff:203.0.113.5", "2001:db8::1"] {
+            assert!(!is_private(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
     /// Крихітний HTTP-сервер: /search → JSON як у SearXNG, /page → HTML.
     fn mock_server() -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -439,6 +471,25 @@ mod tests {
         cfg.allow_private = false;
         let c = WebClient::new(cfg).unwrap();
         assert!(c.fetch(&format!("{base}/page")).is_err());
+    }
+
+    #[test]
+    fn a_page_cannot_redirect_into_the_local_network() {
+        let target = mock_server();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        let location = format!("{target}/page");
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let client = |allow_private| WebClient::new(WebConfig { allow_private, ..Default::default() }).unwrap();
+        assert!(client(true).fetch(&site).unwrap().1.contains("Дніпро"));
+        // Сайт із тесту сам локальний, тож запит іде повз перевірку першої адреси.
+        let error = client(false).http().pages.get(&site).send().unwrap_err();
+        assert!(error.is_redirect() && format!("{:#}", anyhow::Error::from(error)).contains("локальній мережі"));
     }
 
     #[test]

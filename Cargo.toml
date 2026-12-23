@@ -3,7 +3,7 @@ name = "kerno"
 version = "0.1.0"
 edition = "2021"
 default-run = "kerno"
-description = "Навчальний прототип гібридної моделі: SSM + увага + MoE + зовнішня пам'ять + speculative decoding, з HTTP-сервером і веб-чатом"
+description = "Локальний чат і агент: готові моделі з Hugging Face або власна гібридна архітектура (SSM + увага + MoE + зовнішня пам'ять)"
 
 [workspace]
 members = [".", "kerno-gui", "xtask"]
@@ -95,6 +95,10 @@ tree-sitter-java = "0.23"
 tree-sitter-go = "0.25"
 tree-sitter-bash = "0.25"
 tree-sitter-c-sharp = "0.25"
+
+[lints.clippy]
+# В обчислювальних ядрах один індекс рухає кілька масивів і вказівників одразу.
+needless_range_loop = "allow"
 
 [profile.release]
 opt-level = 3

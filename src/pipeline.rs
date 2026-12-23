@@ -1,6 +1,6 @@
 //! Повний цикл обробки запиту:
 //! 1. роутер складності → 2. retrieval із пам'яті → 3. гібридне ядро + speculative decoding
-//! → 4. (для складних) режим міркування → 5. запис нових фактів, консолідація в кінці сесії.
+//!    → 4. (для складних) режим міркування → 5. запис нових фактів, консолідація в кінці сесії.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ use crate::memory::{
 use crate::model::{Config, Model, State};
 use crate::quant::Precision;
 use crate::router::{route, Complexity, Route, WebNeed};
-use crate::sessions::{now_ms, SessionLog, Turn};
+use crate::sessions::{now_ms, SessionLog};
 use crate::speculative::{greedy_generate, speculative_generate, SpecResult};
 use crate::tensor::Rng;
 use crate::tokenizer::Tokenizer;
@@ -299,6 +299,40 @@ struct UserSession {
     kv_used: Instant,
 }
 
+impl UserSession {
+    /// Скидає робочий стан моделей. Історія діалогу й пам'ять лишаються.
+    fn reset_state(&mut self) {
+        self.ts = self.target.new_state();
+        self.ds = self.draft.new_state();
+        self.accept_ema = 0.5;
+        self.spec_on = true;
+        self.pending = None;
+        self.hybrid_history_len = 0;
+        // Адаптер змінює q і v, тож кеш K/V дійсний лише разом із ним.
+        self.hf_lora.clear();
+        self.clear_kv();
+    }
+
+    fn clear_kv(&mut self) {
+        self.hf_kv.clear();
+        self.hf_draft_kv.clear();
+        self.agent_kv.clear();
+    }
+
+    /// Записує в пам'ять нові факти з повідомлення й зберігає її на диск.
+    fn remember_facts(&mut self, message: &str, path: &std::path::Path) -> anyhow::Result<Vec<MemoryWrite>> {
+        let writes = extract_facts(message)
+            .into_iter()
+            .map(|(k, t, multi)| MemoryWrite {
+                outcome: self.memory.write(&k, &t, multi),
+                fact: t,
+            })
+            .collect();
+        self.memory.save(path)?;
+        Ok(writes)
+    }
+}
+
 pub struct Engine {
     pub cfg: EngineConfig,
     pub target: Arc<Model>,
@@ -400,9 +434,8 @@ impl Engine {
             cfg.model_config = Config::preset("tiny", crate::tokenizer::VOCAB, MEM_DIM);
         }
         if let Some((name, o)) = &cfg.roles.code {
-            if pool.find(name).is_some() {
+            if let Some(i) = pool.find(name) {
                 // Та сама модель для розмови й коду.
-                let i = pool.find(name).unwrap();
                 if pool.role_slot(Role::Code).is_none() && pool.slots[i].role == Some(Role::Chat) {
                     tracing::info!("модель {name} відповідає і на розмову, і на код");
                 }
@@ -640,20 +673,10 @@ impl Engine {
         for user in keys {
             let (target, draft, adapter) = self.user_models(&user);
             let s = self.users.get_mut(&user).unwrap();
-            s.ts = target.new_state();
-            s.ds = draft.new_state();
             s.target = target;
             s.draft = draft;
             s.adapter = adapter;
-            s.accept_ema = 0.5;
-            s.spec_on = true;
-            s.pending = None;
-            s.hybrid_history_len = 0;
-            // Кеш K/V рахувався зі старим адаптером (він змінює q і v) — скидаємо.
-            s.hf_lora.clear();
-            s.hf_kv.clear();
-            s.hf_draft_kv.clear();
-            s.agent_kv.clear();
+            s.reset_state();
         }
     }
 
@@ -702,11 +725,7 @@ impl Engine {
             .map_or_else(|| self.adapters.clone(), |i| self.adapter_store(&self.pool.slots[i].name))
     }
 
-    pub fn adapters_info(&self, user_id: &str) -> AdaptersInfo {
-        self.adapters_info_for(user_id, None)
-    }
-
-    pub fn adapters_info_for(&self, user_id: &str, model: Option<&str>) -> AdaptersInfo {
+    pub fn adapters_info(&self, user_id: &str, model: Option<&str>) -> AdaptersInfo {
         let key = sanitize_user(user_id);
         let user = base_user(&key);
         let store = self.store_for(model);
@@ -718,14 +737,6 @@ impl Engine {
     }
 
     pub fn rollback_adapter(
-        &mut self,
-        user_id: &str,
-        to: Option<u32>,
-    ) -> anyhow::Result<Option<u32>> {
-        self.rollback_adapter_for(user_id, to, None)
-    }
-
-    pub fn rollback_adapter_for(
         &mut self,
         user_id: &str,
         to: Option<u32>,
@@ -772,9 +783,7 @@ impl Engine {
     pub fn unload_hf(&mut self) {
         self.pool.unload_all();
         for s in self.users.values_mut() {
-            s.hf_kv.clear();
-            s.hf_draft_kv.clear();
-            s.agent_kv.clear();
+            s.clear_kv();
         }
     }
 
@@ -1114,36 +1123,16 @@ impl Engine {
         let warnings = if end == res.tokens.len() { vec![cut_warning(end)] } else { vec![] };
 
         // 5. Запис нових фактів у пам'ять і збереження на диск.
-        let memory_writes = extract_facts(message)
-            .into_iter()
-            .map(|(k, t, multi)| MemoryWrite {
-                outcome: sess.memory.write(&k, &t, multi),
-                fact: t,
-            })
-            .collect();
-        sess.memory.save(&path)?;
+        let memory_writes = sess.remember_facts(message, &path)?;
 
         // 6. Журнал для онлайн-донавчання (оцінки й виправлення додаються пізніше).
-        let ts_ms = now_ms();
-        let turn_id = format!("{ts_ms}-{}", sess.ts.pos);
+        let turn_suffix = sess.ts.pos;
         let adapter = sess.adapter;
         sess.chat_history.push(("user".into(), message.to_owned()));
         sess.chat_history.push(("assistant".into(), reply.clone()));
         sess.hybrid_history_len = sess.chat_history.len();
         trim_chat_history(sess);
-        log.append(
-            base_user(&user),
-            &Turn {
-                id: turn_id.clone(),
-                ts: ts_ms,
-                user: message.to_string(),
-                assistant: reply.clone(),
-                memory: mem_texts.clone(),
-                rating: None,
-                correction: None,
-                model: None,
-            },
-        )?;
+        let turn_id = log.record(base_user(&user), turn_suffix, message, &reply, mem_texts, None)?;
 
         let experts_used = tstats
             .expert_counts
@@ -1214,6 +1203,7 @@ impl Engine {
     /// Репліка готової HF-моделі. Пам'ять і результати пошуку йдуть у текст запиту
     /// (у Transformer немає cross-attention на memory tokens), а K/V спільного префікса
     /// діалогу беруться з кешу попередньої репліки.
+    #[allow(clippy::too_many_arguments)]
     fn chat_hf(
         &mut self,
         idx: usize,
@@ -1382,7 +1372,8 @@ impl Engine {
         // Обірваний або зупинений код перевіряти немає сенсу.
         let mut notes = Vec::new();
         if cfg.check_code && spec.finished && !crate::progress::cancelled() {
-            let mut msgs: Vec<_> = hf.opts.system.iter().map(|sys| ("system".to_string(), sys.clone())).collect();
+            // Той самий початок, що й у першого запиту: інакше губляться правила й кеш K/V.
+            let mut msgs: Vec<_> = system.iter().map(|sys| ("system".to_string(), sys.clone())).collect();
             msgs.extend(history.iter().cloned());
             msgs.push(("user".into(), user_turn.clone()));
             msgs.push(("assistant".into(), reply.clone()));
@@ -1440,29 +1431,8 @@ impl Engine {
         self.evict_idle_kv(&user);
         let sess = self.session(&user);
 
-        let memory_writes = extract_facts(message)
-            .into_iter()
-            .map(|(k, t, multi)| MemoryWrite {
-                outcome: sess.memory.write(&k, &t, multi),
-                fact: t,
-            })
-            .collect();
-        sess.memory.save(&path)?;
-        let ts_ms = now_ms();
-        let turn_id = format!("{ts_ms}-{context_tokens}");
-        log.append(
-            base_user(&user),
-            &Turn {
-                id: turn_id.clone(),
-                ts: ts_ms,
-                user: message.to_string(),
-                assistant: reply.clone(),
-                memory: mem_texts,
-                rating: None,
-                correction: None,
-                model: Some(name.clone()),
-            },
-        )?;
+        let memory_writes = sess.remember_facts(message, &path)?;
+        let turn_id = log.record(base_user(&user), context_tokens, message, &reply, mem_texts, Some(&name))?;
         Ok(ChatReply {
             turn_id: Some(turn_id),
             adapter: lora.map(|l| l.0),
@@ -1507,7 +1477,7 @@ impl Engine {
             })
             .map(|(k, s)| (k, s.kv_used))
             .collect();
-        hot.sort_by(|a, b| b.1.cmp(&a.1));
+        hot.sort_by_key(|(_, used)| std::cmp::Reverse(*used));
         let cold: Vec<String> = hot
             .into_iter()
             .skip(HOT_CHATS.saturating_sub(1))
@@ -1532,18 +1502,9 @@ impl Engine {
         SavedRun::remove(&self.saved_run_path(&user));
         let sess = self.session(&user);
         let rep = sess.memory.consolidate();
-        sess.ts = sess.target.new_state();
-        sess.ds = sess.draft.new_state();
-        sess.accept_ema = 0.5;
-        sess.spec_on = true;
-        sess.pending = None;
-        sess.chat_history.clear();
-        sess.hybrid_history_len = 0;
-        sess.hf_kv.clear();
-        sess.hf_draft_kv.clear();
         // Нова сесія підхопить адаптер, донавчений у фоні чи вночі (kerno-tools hf-lora).
-        sess.hf_lora.clear();
-        sess.agent_kv.clear();
+        sess.reset_state();
+        sess.chat_history.clear();
         sess.agent_run = None;
         sess.agent_model = None;
         sess.memory.save(&path)?;
@@ -1683,18 +1644,7 @@ impl Engine {
         model: Option<&str>,
         max_ctx: Option<usize>,
     ) -> anyhow::Result<AgentReply> {
-        self.agent_with_attachment(user_id, task, model, max_ctx, None)
-    }
-
-    pub fn agent_with_attachment(
-        &mut self,
-        user_id: &str,
-        task: &str,
-        model: Option<&str>,
-        max_ctx: Option<usize>,
-        issue: Option<&str>,
-    ) -> anyhow::Result<AgentReply> {
-        self.agent_with_profile(user_id, task, model, max_ctx, issue, crate::agent::AgentProfile::General)
+        self.agent_with_profile(user_id, task, model, max_ctx, None, crate::agent::AgentProfile::General)
     }
 
     pub fn agent_with_profile(
@@ -2019,16 +1969,7 @@ impl Engine {
         // моделі не можуть загубити дозволену дію.
         if let Some(approve) = decision {
             let sess = self.session(user);
-            let mut env = ToolEnv {
-                memory: &mut sess.memory,
-                web: web.as_deref(),
-                sandbox: dir.join("files"),
-                documents: dir.join("docs"),
-                tasks_path: dir.join("tasks.json"),
-                now: chrono::Local::now(),
-                code: acfg.code.as_ref(),
-                journal: Some(journal.clone()),
-            };
+            let mut env = tool_env(&dir, &mut sess.memory, web.as_deref(), acfg.code.as_ref(), Some(journal.clone()));
             let action = Instant::now();
             run.resolve_pending(&mut env, approve)?;
             run.active_time += action.elapsed();
@@ -2084,23 +2025,8 @@ impl Engine {
         );
         let mut turn_id = None;
         if !matches!(status, AgentStatus::NeedsConfirmation | AgentStatus::Stopped) {
-            let ts_ms = now_ms();
-            let id = format!("{ts_ms}-agent");
-            log.append(
-                base_user(user),
-                &Turn {
-                    id: id.clone(),
-                    ts: ts_ms,
-                    user: run.task.clone(),
-                    // Без приписки сервера про тести: модель не має вчитися її писати.
-                    assistant: run.answer(status),
-                    memory: vec![],
-                    rating: None,
-                    correction: None,
-                    model: Some(name.to_string()),
-                },
-            )?;
-            turn_id = Some(id);
+            // Без приписки сервера про тести: модель не має вчитися її писати.
+            turn_id = Some(log.record(base_user(user), "agent", &run.task, &run.answer(status), vec![], Some(name))?);
         }
         if matches!(status, AgentStatus::Answered | AgentStatus::ChecksFailed) {
             self.remember_turn(user, &run.task, &run.answer(status));
@@ -2154,16 +2080,7 @@ impl Engine {
         self.evict_idle_kv(user);
         let sess = self.session(user);
         sess.kv_used = Instant::now();
-        let mut env = ToolEnv {
-            memory: &mut sess.memory,
-            web,
-            sandbox: dir.join("files"),
-            documents: dir.join("docs"),
-            tasks_path: dir.join("tasks.json"),
-            now: chrono::Local::now(),
-            code: acfg.code.as_ref(),
-            journal: Some(Journal::new(&dir, &run.id)),
-        };
+        let mut env = tool_env(&dir, &mut sess.memory, web, acfg.code.as_ref(), Some(Journal::new(&dir, &run.id)));
         let workspace_evidence = if run.steps.is_empty() && run.messages[1].1 == run.task {
             env.code.and_then(|code| crate::agent::workspace_tasks::evidence(code, &run.task))
         } else {
@@ -2223,16 +2140,7 @@ impl Engine {
         let dir = self.agent_dir(user);
         let mem_path = self.memory_path(user);
         let sess = self.session(user);
-        let mut env = ToolEnv {
-            memory: &mut sess.memory,
-            web: web.as_deref(),
-            sandbox: dir.join("files"),
-            documents: dir.join("docs"),
-            tasks_path: dir.join("tasks.json"),
-            now: chrono::Local::now(),
-            code: code.as_ref(),
-            journal: None,
-        };
+        let mut env = tool_env(&dir, &mut sess.memory, web.as_deref(), code.as_ref(), None);
         let out = run_tool(&mut env, tool, args, confirmed)?;
         sess.memory.save(&mem_path)?;
         Ok(out)
@@ -2255,6 +2163,26 @@ impl Engine {
             reminders: store.due_soon(now, 24),
             now: now.format(crate::agent::tasks::DUE_FMT).to_string(),
         }
+    }
+}
+
+/// Середовище інструментів користувача; `dir` — його тека агента.
+fn tool_env<'a>(
+    dir: &std::path::Path,
+    memory: &'a mut MemoryStore,
+    web: Option<&'a WebClient>,
+    code: Option<&'a crate::agent::code::CodeConfig>,
+    journal: Option<Journal>,
+) -> ToolEnv<'a> {
+    ToolEnv {
+        memory,
+        web,
+        sandbox: dir.join("files"),
+        documents: dir.join("docs"),
+        tasks_path: dir.join("tasks.json"),
+        now: chrono::Local::now(),
+        code,
+        journal,
     }
 }
 

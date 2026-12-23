@@ -483,7 +483,7 @@ impl AgentRun {
 
     /// Відповідь після готового кроку. Відмова користувача теж завершує завдання.
     fn close(&mut self, answer: String, code: Option<&code::CodeConfig>, limits: &Limits) -> Option<AgentStatus> {
-        let Some(step) = self.steps.last() else { return None };
+        let step = self.steps.last()?;
         let observation = step.observation.clone().unwrap_or_default();
         if step.ok {
             self.finish(answer, code, limits)
@@ -1321,16 +1321,7 @@ fn looping(partial: &str) -> bool {
 
 /// Семплінг лише серед токенів, які лишають текст валідним префіксом JSON.
 /// Повертає токен і новий стан граматики; None — жоден токен не підходить.
-pub fn sample_constrained(
-    logits: &[f32],
-    s: &Sampling,
-    rng: &mut Rng,
-    g: &JsonGrammar,
-    vocab: &[Vec<u8>],
-) -> Option<(u32, JsonGrammar)> {
-    sample_with_buffer(logits, s, rng, g, vocab, &mut Vec::new())
-}
-
+/// `idx` — робочий буфер, спільний для всіх кроків.
 fn sample_with_buffer(
     logits: &[f32],
     s: &Sampling,
@@ -1668,7 +1659,7 @@ impl Llm for HfLlm<'_> {
             let user_tokens = self.tok.encode(user)?.len();
             anyhow::bail!(
                 "завдання не влазить у контекст ({max_ctx} токенів): повідомлення із вкладеннями — {user_tokens} токенів, увесь вхід зі службовим промптом та кроками — {}. На відповідь потрібно щонайменше {} токенів. Максимум чекпойнта — {} токенів.",
-                ids.len(), requested_tokens.min(64).max(1), self.model.cfg.max_ctx
+                ids.len(), requested_tokens.clamp(1, 64), self.model.cfg.max_ctx
             );
         };
         let (model, state, lora) = (self.model, &mut *self.state, self.lora);

@@ -48,6 +48,9 @@ pub struct Draft<'a> {
     pub state: &'a mut HfState,
 }
 
+/// Перевірка, чи вистачить уже згенерованих токенів.
+pub type Enough<'a> = &'a dyn Fn(&[u32]) -> bool;
+
 /// Параметри генерації.
 pub struct GenParams<'a> {
     pub sampling: &'a Sampling,
@@ -59,7 +62,7 @@ pub struct GenParams<'a> {
     /// Вимикати draft-модель, якщо з нею повільніше, ніж без неї (заміряється на ходу).
     pub adaptive: bool,
     /// Чи вистачить уже написаного: модель зупиняється, ніби сама закінчила відповідь.
-    pub enough: Option<&'a dyn Fn(&[u32]) -> bool>,
+    pub enough: Option<Enough<'a>>,
 }
 
 impl GenParams<'_> {
@@ -82,30 +85,12 @@ pub fn generate(
     let Target { model, state, lora } = target;
     let mut out: Vec<u32> = Vec::new();
     let mut stats = SpecStats::default();
-    fn recent(st: &HfState) -> &[u32] { recent_upto(st, st.pos()) }
     let Some(Draft {
         model: dm,
         state: ds,
     }) = draft
     else {
-        while out.len() < p.max_new {
-            if stopped(&out, &mut stats) {
-                break;
-            }
-            let t = sample(&mut logits, recent(state), p.sampling, rng);
-            stats.finished = p.stop.contains(&t);
-            if stats.finished || state.pos() >= p.max_ctx {
-                break;
-            }
-            out.push(t);
-            crate::progress::tokens(&out);
-            stats.finished = p.enough(&out);
-            if stats.finished {
-                break;
-            }
-            logits = model.feed_lora(state, &[t], lora);
-            stats.passes += 1;
-        }
+        generate_plain(Target { model, state, lora }, logits, p, rng, &mut out, &mut stats);
         return (out, stats);
     };
 
@@ -151,24 +136,7 @@ pub fn generate(
             // Далі без draft-моделі.
             logits = model.feed_lora(state, &[pending], lora);
             stats.passes += 1;
-            while out.len() < p.max_new {
-                if stopped(&out, &mut stats) {
-                    break;
-                }
-                let t = sample(&mut logits, recent(state), p.sampling, rng);
-                stats.finished = p.stop.contains(&t);
-                if stats.finished || state.pos() >= p.max_ctx {
-                    break;
-                }
-                out.push(t);
-                crate::progress::tokens(&out);
-                stats.finished = p.enough(&out);
-                if stats.finished {
-                    break;
-                }
-                logits = model.feed_lora(state, &[t], lora);
-                stats.passes += 1;
-            }
+            generate_plain(Target { model, state, lora }, logits, p, rng, &mut out, &mut stats);
             break;
         }
         let t_pass = Instant::now();
@@ -239,14 +207,7 @@ pub fn generate(
             k
         };
         let Some(t) = next else { break };
-        stats.finished = p.stop.contains(&t);
-        if stats.finished || state.pos() >= p.max_ctx {
-            break;
-        }
-        out.push(t);
-        crate::progress::tokens(&out);
-        stats.finished = p.enough(&out);
-        if stats.finished {
+        if !accept(t, state.pos(), p, &mut out, &mut stats) {
             break;
         }
         pending = t;
@@ -254,11 +215,46 @@ pub fn generate(
     (out, stats)
 }
 
+/// Генерація по одному токену, без draft-моделі; `logits` — для наступного токена.
+fn generate_plain(
+    Target { model, state, lora }: Target,
+    mut logits: Vec<f32>,
+    p: &GenParams,
+    rng: &mut Rng,
+    out: &mut Vec<u32>,
+    stats: &mut SpecStats,
+) {
+    while out.len() < p.max_new && !stopped(out, stats) {
+        let t = sample(&mut logits, recent(state), p.sampling, rng);
+        if !accept(t, state.pos(), p, out, stats) {
+            break;
+        }
+        logits = model.feed_lora(state, &[t], lora);
+        stats.passes += 1;
+    }
+}
+
+/// Додає токен до відповіді. false — генерацію закінчено: стоп-токен, межа контексту або вже досить.
+fn accept(t: u32, pos: usize, p: &GenParams, out: &mut Vec<u32>, stats: &mut SpecStats) -> bool {
+    stats.finished = p.stop.contains(&t);
+    if stats.finished || pos >= p.max_ctx {
+        return false;
+    }
+    out.push(t);
+    crate::progress::tokens(out);
+    stats.finished = p.enough(out);
+    !stats.finished
+}
+
 /// Користувач зупинив відповідь: написане лишається, і попереджати про обрив не треба.
 fn stopped(out: &[u32], stats: &mut SpecStats) -> bool {
     let stop = !out.is_empty() && crate::progress::cancelled();
     stats.finished |= stop;
     stop
+}
+
+fn recent(st: &HfState) -> &[u32] {
+    recent_upto(st, st.pos())
 }
 
 /// Останні 64 токени стану до позиції `n` (контекст штрафу за повтори).

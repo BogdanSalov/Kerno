@@ -20,7 +20,7 @@ fn main() {
         let t0 = Instant::now();
         let logits: Vec<Vec<f32>> = tokens
             .iter()
-            .map(|&t| m.step(&mut st, t, false, &mut stats).logits)
+            .map(|&t| m.step(&mut st, t, false, &mut stats))
             .collect();
         (
             logits,

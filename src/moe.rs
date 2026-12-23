@@ -126,7 +126,7 @@ mod tests {
     fn routes_to_top_k_distinct_experts() {
         let mut rng = Rng::new(9);
         let m = MoE::new(16, 32, 8, 2, &mut rng);
-        let mut used = vec![0; 8];
+        let mut used = [0; 8];
         for _ in 0..200 {
             let (y, idx) = m.forward(&rng.normal_vec(16, 1.0));
             assert_eq!(y.len(), 16);

@@ -519,7 +519,7 @@ mod tests {
         assert_eq!(opened.project, Project { name: "app".into(), workspace: "app".into(), repo: Some("acme/app".into()) });
         let copy = dir.path().join("projects/app");
         assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "one");
-        assert_eq!(repos.projects.list(), [opened.project.clone()]);
+        assert_eq!(repos.projects.list(), std::slice::from_ref(&opened.project));
         assert_eq!(std::fs::read_dir(dir.path().join("projects")).unwrap().count(), 1);
 
         assert!(open(&repos, "Acme/App", Login::Anonymous).await.unwrap().message.contains("найновіша"));

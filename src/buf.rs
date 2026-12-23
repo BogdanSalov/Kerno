@@ -8,6 +8,36 @@ use std::sync::Arc;
 
 use bytemuck::Pod;
 use memmap2::Mmap;
+use safetensors::Dtype;
+
+/// Дійсні числа тензора (little-endian) у f32. None — тип не дійсний.
+pub(crate) fn floats(dtype: Dtype, bytes: &[u8]) -> Option<Vec<f32>> {
+    let size = match dtype {
+        Dtype::F16 | Dtype::BF16 => 2,
+        Dtype::F32 => 4,
+        Dtype::F64 => 8,
+        _ => return None,
+    };
+    let mut out = vec![0.0; bytes.len() / size];
+    read_floats(dtype, bytes, &mut out);
+    Some(out)
+}
+
+/// Те саме в готовий буфер. Дійсність типу перевіряє викликач.
+pub(crate) fn read_floats(dtype: Dtype, bytes: &[u8], out: &mut [f32]) {
+    fn each<const N: usize>(bytes: &[u8], out: &mut [f32], decode: impl Fn([u8; N]) -> f32) {
+        for (o, c) in out.iter_mut().zip(bytes.chunks_exact(N)) {
+            *o = decode(c.try_into().unwrap());
+        }
+    }
+    match dtype {
+        Dtype::BF16 => each(bytes, out, |b| half::bf16::from_le_bytes(b).to_f32()),
+        Dtype::F16 => each(bytes, out, |b| half::f16::from_le_bytes(b).to_f32()),
+        Dtype::F32 => each(bytes, out, f32::from_le_bytes),
+        Dtype::F64 => each(bytes, out, |b| f64::from_le_bytes(b) as f32),
+        _ => unreachable!("тип {dtype:?} не дійсний"),
+    }
+}
 
 #[derive(Clone)]
 pub enum Buf<T: Pod> {
@@ -25,7 +55,7 @@ impl<T: Pod> Buf<T> {
         let size = std::mem::size_of::<T>();
         let len = bytes / size;
         let ptr = unsafe { map.as_ptr().add(offset) };
-        if (ptr as usize) % std::mem::align_of::<T>() == 0 {
+        if (ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
             Buf::Mapped {
                 map: Arc::clone(map),
                 offset,
