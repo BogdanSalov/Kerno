@@ -1715,6 +1715,7 @@ mod tests {
             sandbox: dir.join("files"),
             documents: dir.join("docs"),
             tasks_path: dir.join("tasks.json"),
+            market: dir.join("market"),
             now: Local::now(),
             code: None,
             journal: None,

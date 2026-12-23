@@ -21,6 +21,8 @@ pub enum AgentProfile {
     Documents,
     /// To-do list, reminders and planning.
     Organizer,
+    /// Price forecasts and practice trading.
+    Markets,
 }
 
 impl AgentProfile {
@@ -38,12 +40,13 @@ impl AgentProfile {
             Self::Research => "Пошук джерел",
             Self::Documents => "Документи",
             Self::Organizer => "Задачі",
+            Self::Markets => "Ринки",
         }
     }
 
     /// Whether the helper works on the project's code rather than on general tasks.
     pub fn is_code(self) -> bool {
-        !matches!(self, Self::General | Self::Research | Self::Documents | Self::Organizer)
+        !matches!(self, Self::General | Self::Research | Self::Documents | Self::Organizer | Self::Markets)
     }
 
     pub(crate) fn allows(self, tool: &str) -> bool {
@@ -52,6 +55,7 @@ impl AgentProfile {
             Research => return matches!(tool, "web_search" | "fetch" | "calc" | "now"),
             Documents => return tool == "calc" || super::docs::TOOLS.contains(&tool),
             Organizer => return matches!(tool, "task_add" | "task_list" | "task_done" | "task_delete" | "calc" | "now"),
+            Markets => return matches!(tool, "web_search" | "fetch" | "calc" | "now") || crate::market::TOOLS.contains(&tool),
             _ => {}
         }
         if matches!(tool, "code_tree" | "code_search" | "code_symbol" | "code_read" | "web_search" | "fetch") {
@@ -65,7 +69,7 @@ impl AgentProfile {
             Documentation => matches!(tool, "review_diff" | "code_edit" | "code_edit_batch" | "run_test"),
             Dependencies => matches!(tool, "dependency_info" | "review_diff" | "code_edit" | "code_edit_batch" | "run_test"),
             Performance => matches!(tool, "benchmark_compare" | "benchmark_run"),
-            Research | Documents | Organizer => false,
+            Research | Documents | Organizer | Markets => false,
         }
     }
 
@@ -82,6 +86,7 @@ impl AgentProfile {
             Self::Research => "Answer from web sources. Search results may already be given below; if they are not enough, call web_search again with other short keywords or fetch a promising source by its number. State only what the sources say and put the source number after each claim, like [1]. Never write URLs or a list of sources: the program shows them. Say so when sources disagree or when nothing reliable was found.",
             Self::Documents => "Answer from the user's documents. Relevant excerpts may already be given below; if they are not enough, use doc_search with other words or doc_read. After each claim give its place exactly as shown in brackets, for example [contract.pdf, с. 3]. Never add up or compare numbers from a table yourself: use table_query. If the documents do not contain the answer, say so.",
             Self::Organizer => "Manage the user's to-do list. Turn the request into short concrete tasks with a deadline when one is given or clearly follows from the request. Check task_list before you change or complete a task, and never invent deadlines. Finish with the list of what was added or changed.",
+            Self::Markets => "Help the user think about asset prices. Every price, range, percentage and direction comes from market_forecast: never invent or adjust one. Always give the forecast together with its backtest: how often the direction was right and how buy-and-hold did. When the tool says there is no reliable direction, say exactly that and do not pick one. Use web_search for news that may explain a move, and keep news separate from the calculated forecast. Do not tell the user to put real money in; paper_trade is practice with virtual money, and real orders are impossible here.",
         }
     }
 }

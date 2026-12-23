@@ -6,6 +6,7 @@
 //! - [`agent`]: агент ReAct з інструментами й constrained decoding;
 //! - [`router`]: складність запиту, роль моделі й потреба в інтернеті;
 //! - [`memory`]: довготривала пам'ять (запис, пошук, консолідація, забування);
+//! - [`market`]: прогнози цін, їх перевірка на історії й навчальна торгівля;
 //! - [`sessions`]: журнал реплік і відбір прикладів для донавчання;
 //! - [`web`], [`searxng`], `sources`: пошук в інтернеті й відбір речень із джерел;
 //! - [`projects`], [`repos`]: проєкти агента й репозиторії GitHub;
@@ -38,6 +39,7 @@ mod gguf_quant;
 pub mod hf;
 pub mod hf_lora;
 pub mod hf_spec;
+pub mod market;
 pub mod memory;
 pub mod model;
 pub mod models;

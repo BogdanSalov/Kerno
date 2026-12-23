@@ -146,6 +146,8 @@ fn remember(task: &str) -> Option<(&'static str, Value)> {
 pub fn reply(tool: &str, args: &Value, output: String) -> String {
     match tool {
         "calc" => output,
+        // Відповідь може починатися з назви файлу.
+        _ if crate::market::TOOLS.contains(&tool) => output,
         "now" => format!("Зараз {output}."),
         "task_add" => match args["due"].as_str().and_then(|d| chrono::NaiveDateTime::parse_from_str(d, DUE_FMT).ok()) {
             Some(due) => format!("Додав у задачі: «{}», термін {}.", args["title"].as_str().unwrap_or_default(), super::tools::day_line(due)),

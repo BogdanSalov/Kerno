@@ -62,7 +62,7 @@ pub fn number(text: &str) -> Option<f64> {
 }
 
 /// Дата з клітинки або умови: «2026-11-05», «05.11.2026», з часом або без.
-fn date(text: &str) -> Option<NaiveDate> {
+pub fn date(text: &str) -> Option<NaiveDate> {
     let day = text.split(['T', ' ']).next()?;
     ["%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y"].iter().find_map(|f| NaiveDate::parse_from_str(day, f).ok()).filter(|d| (1000..3000).contains(&d.year()))
 }
@@ -102,6 +102,18 @@ impl Table {
             [i] => Ok(i),
             _ => bail!("немає стовпця «{name}». Є: {}", self.header.join(", ")),
         }
+    }
+
+    /// Дати й ціни з таблиці котирувань. З кількох цін береться скоригована або ціна закриття.
+    pub fn prices(&self) -> Result<Vec<(NaiveDate, f64)>> {
+        const NAMES: &[&str] = &["adj close", "adjusted close", "close", "закритт", "ціна", "price", "курс", "rate", "value", "значення"];
+        let columns = 0..self.header.len();
+        let day = columns.clone().find(|c| self.share(*c, |cell| date(cell).is_some())).context("немає стовпця з датами")?;
+        let numeric: Vec<usize> = columns.filter(|c| *c != day && self.numeric(*c)).collect();
+        let price = NAMES.iter().find_map(|name| numeric.iter().find(|c| key(&self.header[**c]).contains(name)))
+            .or(if let [one] = &numeric[..] { Some(one) } else { None })
+            .with_context(|| format!("не зрозуміло, де ціна. Назвіть потрібний стовпець «Ціна». Є: {}", self.header.join(", ")))?;
+        Ok(self.rows.iter().filter_map(|row| Some((date(&row[day])?, number(&row[*price])?))).collect())
     }
 
     fn numeric(&self, column: usize) -> bool {

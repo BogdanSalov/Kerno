@@ -1674,18 +1674,22 @@ impl Engine {
     ) -> anyhow::Result<AgentReply> {
         let started = Instant::now();
         use crate::agent::{docs, quick, save, workspace_tasks, AgentProfile};
+        use crate::market;
         const MAX_RECENT_CODE: usize = 6000;
         let user = sanitize_user(user_id);
         let code = self.code_for(&user);
         let ws = code.is_some();
         if attachment.is_none() {
+            let uploads = self.agent_dir(&user).join("docs");
+            let documents = docs::Library { uploads: &uploads, project: code.as_ref() };
             let command = workspace_tasks::direct(task)?;
             let simple = if command.is_none() && (dispatched || profile == AgentProfile::General) {
                 quick::parse(task, chrono::Local::now()).or_else(|| {
+                    let files: Vec<String> = documents.list().into_iter().map(|f| f.0).collect();
+                    (dispatched && profile == AgentProfile::Markets).then(|| market::direct(task, &files, true)).flatten()
+                }).or_else(|| {
                     // Однозначний підрахунок у таблиці не потребує переказу моделлю.
-                    let documents = self.agent_dir(&user).join("docs");
-                    let library = docs::Library { uploads: &documents, project: code.as_ref() };
-                    (dispatched && profile == AgentProfile::Documents).then(|| docs::first_step(library, task)).flatten().filter(|(tool, _)| *tool == "table_query")
+                    (dispatched && profile == AgentProfile::Documents).then(|| docs::first_step(documents, task)).flatten().filter(|(tool, _)| *tool == "table_query")
                 })
             } else {
                 None
@@ -1708,7 +1712,7 @@ impl Engine {
                 if !is_command {
                     self.remember_turn(&user, task, &answer);
                 }
-                let profile = if is_command || tool == "table_query" { profile } else { AgentProfile::Organizer };
+                let profile = if is_command || tool == "table_query" || market::TOOLS.contains(&tool) { profile } else { AgentProfile::Organizer };
                 return Ok(AgentReply {
                     profile,
                     helper: profile.label(),
@@ -1767,12 +1771,20 @@ impl Engine {
         let mut specs = tools::specs(self.web.is_some(), code.is_some());
         let documents = self.agent_dir(&user).join("docs");
         let library = docs::Library { uploads: &documents, project: code.as_ref() };
-        let has_documents = !library.list().is_empty();
-        specs.retain(|tool| profile.allows(tool.name) && (has_documents || profile == AgentProfile::Documents || !docs::TOOLS.contains(&tool.name)));
+        let files: Vec<String> = library.list().into_iter().map(|f| f.0).collect();
+        let has_documents = !files.is_empty();
+        let trading = profile == AgentProfile::Markets || market::concerns(task, &files);
+        specs.retain(|tool| profile.allows(tool.name) && (has_documents || profile == AgentProfile::Documents || !docs::TOOLS.contains(&tool.name))
+            && (trading || !market::TOOLS.contains(&tool.name)));
         let plan = self.cfg.agent.limits.plan && crate::agent::plan::needed(task);
         // Коли модель спершу складає план, дані вона добирає вже на своїх кроках.
         let first = (profile == AgentProfile::Documents && !plan && attachment.is_none()).then(|| docs::first_step(library, task)).flatten()
-            .and_then(|(tool, args)| Some((tool, docs::run(library, tool, &args).ok()?, args)));
+            .and_then(|(tool, args)| Some((tool, docs::run(library, tool, &args).ok()?, args)))
+            .or_else(|| {
+                let (tool, args) = market::first_step(task, &files).filter(|_| profile == AgentProfile::Markets && !plan && attachment.is_none())?;
+                let desk = market::Desk { web: self.web.as_deref(), library, dir: &self.agent_dir(&user).join("market"), now };
+                Some((tool, market::run(&desk, tool, &args).ok()?, args))
+            });
         let sess = self.session(&user);
         let recalled = sess.memory.retrieve(task, 3);
         let ready = (attachment.is_none() && (dispatched || profile == AgentProfile::General)).then(|| {
@@ -2180,6 +2192,7 @@ fn tool_env<'a>(
         sandbox: dir.join("files"),
         documents: dir.join("docs"),
         tasks_path: dir.join("tasks.json"),
+        market: dir.join("market"),
         now: chrono::Local::now(),
         code,
         journal,

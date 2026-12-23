@@ -7,6 +7,7 @@
 //!   cargo run --release --bin kerno-tools -- hf-lora --model models/mamaylm-4b --user bogdan   # «нічне» донавчання
 //!   cargo run --release --bin kerno-tools -- hf-lora-list --model mamaylm-4b --user bogdan
 //!   cargo run --release --bin kerno-tools -- hf-lora-rollback --model mamaylm-4b --user bogdan --to 0
+//!   ./kerno-tools market BTC --days 7    # прогноз ціни з перевіркою на історії; замість BTC можна файл CSV
 //!   ./kerno-tools status                 # стан сервера, що працює на цьому комп'ютері (зручно через SSH)
 //!   ./kerno-tools admin [номер]          # пристрої; з номером: дати права адміністратора (--revoke — забрати)
 
@@ -50,6 +51,16 @@ enum Cmd {
         quant: Precision,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Прогноз ціни активу з перевіркою на історії (без моделі й без сервера)
+    Market {
+        /// Назва (біткоїн, золото, долар), позначення (AAPL, BTCUSDT) або файл CSV у поточній теці
+        asset: String,
+        #[arg(long, default_value_t = 7)]
+        days: usize,
+        /// Де зберігати ціни й записи прогнозів
+        #[arg(long, default_value = "./data/market")]
+        dir: PathBuf,
     },
     /// Створити випадкову модель заданого розміру (для перевірки швидкості й пам'яті)
     Random {
@@ -291,6 +302,12 @@ fn main() -> Result<()> {
                 m.weight_bytes() as f64 / 1e6,
                 t0.elapsed().as_secs_f64()
             );
+        }
+        Cmd::Market { asset, days, dir } => {
+            let web = kerno::web::WebClient::new(Default::default())?;
+            let library = kerno::agent::docs::Library { uploads: std::path::Path::new("."), project: None };
+            let desk = kerno::market::Desk { web: Some(&web), library, dir: &dir, now: chrono::Local::now() };
+            println!("{}", kerno::market::run(&desk, "market_forecast", &serde_json::json!({"asset": asset, "days": days}))?);
         }
         Cmd::Random {
             preset,

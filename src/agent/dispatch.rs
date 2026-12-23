@@ -65,6 +65,9 @@ pub fn choose(task: &str, at: &Situation) -> Option<AgentProfile> {
     if at.workspace && super::workspace_tasks::direct(task).map_or(true, |d| d.is_some()) {
         return Some(AgentProfile::General);
     }
+    if crate::market::direct(task, &at.documents, false).is_some() {
+        return Some(AgentProfile::Markets);
+    }
     if !at.agent {
         return None;
     }
@@ -79,7 +82,12 @@ pub fn choose(task: &str, at: &Situation) -> Option<AgentProfile> {
     if reading(&text, task, at) {
         found.push(AgentProfile::Documents);
     }
-    if at.web && researching(&text) {
+    let markets = crate::market::concerns(task, &at.documents);
+    if markets {
+        found = vec![AgentProfile::Markets];
+    }
+    // Новини про актив шукає той самий помічник.
+    if at.web && !markets && researching(&text) {
         found.push(AgentProfile::Research);
     }
     if at.workspace {
@@ -223,6 +231,9 @@ mod tests {
             ("Порівняй ціни з витрати.xlsx з тими, що в інтернеті", General),
             ("Напиши список покупок і збережи у файл", General),
             ("Агенте, розберися з цим", General),
+            ("Прогноз біткоїна на тиждень", Markets),
+            ("Пошукай новини про Tesla і скажи, чи впаде ціна", Markets),
+            ("Чи варто зараз купувати золото?", Markets),
             ("збережи цей код у sort.cpp", General),
         ] {
             assert_eq!(choose(task, &home()), Some(helper), "{task}");
@@ -247,6 +258,7 @@ mod tests {
         let after = |previous| Situation { previous, ..home() };
         assert_eq!(choose("А за листопад?", &after(Some(Documents))), Some(Documents));
         assert_eq!(choose("А за листопад?", &after(None)), None);
+        assert_eq!(choose("А ефір?", &after(Some(Markets))), Some(Markets));
         assert_eq!(choose("Дякую!", &after(Some(Documents))), None);
     }
 
@@ -255,5 +267,7 @@ mod tests {
         let at = Situation { agent: false, ..home() };
         assert_eq!(choose("Стисло перекажи документ", &at), None);
         assert_eq!(choose("Нагадай завтра о 9 оплатити рахунок", &at), Some(Organizer));
+        assert_eq!(choose("Прогноз курсу долара", &at), Some(Markets));
+        assert_eq!(choose("Чи варто зараз купувати золото?", &at), None);
     }
 }
