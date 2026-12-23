@@ -52,6 +52,8 @@ pub const STEP_PREFIX: &str = "{\"thought\": \"";
 pub(crate) const MORE_TOOLS: &str = "more_tools";
 /// Скільки разів крок, обірваний лімітом токенів, дописується автоматично.
 const MAX_EXTENSIONS: usize = 4;
+/// Правка до стількох байтів лишається в історії моделі разом із текстом.
+const MAX_KEPT_EDIT: usize = 1500;
 /// Скільки однакових викликів поспіль без жодної правки між ними означають, що модель зациклилась.
 const MAX_REPEATS: usize = 5;
 /// Після скількох невдалих перевірок агент зупиняється й чесно каже, що тести не проходять.
@@ -715,34 +717,14 @@ impl AgentRun {
         if matches!(tool, "code_edit" | "code_edit_batch")
             && self.steps.last().is_some_and(|s| s.ok)
         {
-            if let Some((_, text)) = self.messages.last_mut().filter(|(role, _)| role == "assistant") {
+            if let Some((_, text)) = self.messages.last_mut().filter(|(role, text)| role == "assistant" && !text.ends_with(text_blocks::END.trim())) {
                 *text = serde_json::json!({"tool": tool, "result": "applied; see affected paths in observation"}).to_string();
             }
         }
-        let change = self.small_change().unwrap_or_default();
         self.messages.push((
             "user".into(),
-            format!("Observation ({tool}):\n{}{change}", clip(&obs, MAX_OBSERVATION)),
+            format!("Observation ({tool}):\n{}", clip(&obs, MAX_OBSERVATION)),
         ));
-    }
-
-    /// Назви, яких після короткої правки не стало. Мала модель, виправляючи одне, губить сусіднє
-    /// (`text.lower().replace(…)` → `text.split()`), а перелік загубленого помічає.
-    fn small_change(&self) -> Option<String> {
-        const MAX_CHANGE: usize = 600;
-        let step = self.steps.last().filter(|s| s.ok && s.tool.as_deref() == Some("code_edit"))?;
-        let args = step.file_args.as_ref()?;
-        let (old, new) = (args["old"].as_str()?, args["new"].as_str()?);
-        let names = |text: &str| text.split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|w| w.chars().count() > 1 && !w.starts_with(|c: char| c.is_ascii_digit())).map(str::to_owned).collect::<Vec<_>>();
-        let kept = names(new);
-        let mut removed = names(old);
-        removed.retain(|w| !kept.contains(w));
-        removed.sort();
-        removed.dedup();
-        (!removed.is_empty() && removed.len() <= 6 && old.chars().count() + new.chars().count() <= MAX_CHANGE).then(|| format!(
-            "\nNo longer in this fragment: {}. If the task still needs any of them, read the file and put it back; otherwise answer.", removed.join(", ")
-        ))
     }
 
     fn record_report(&mut self, tool: &str, report: code::CommandResult) {
@@ -944,7 +926,10 @@ impl AgentRun {
                 }
                 Err(_) => String::new(),
             };
-            self.messages.push(("assistant".into(), public_header.clone()));
+            // Коротку правку модель бачить у своїй історії цілою. Без тексту після заголовка історія
+            // показувала б хибний формат, і наступну правку модель писала б так само.
+            let whole = matches!(parsed, Ok((_, Some(_)))) && raw.len() <= MAX_KEPT_EDIT;
+            self.messages.push(("assistant".into(), if whole { raw.trim_end().to_owned() } else { public_header.clone() }));
             let mut step = AgentStep {
                 n: self.steps.len() + 1,
                 thought: String::new(),
@@ -2616,19 +2601,16 @@ mod tests {
     }
 
     #[test]
-    fn model_sees_names_its_small_edit_dropped() {
-        let edited = |old: &str, new: &str| {
-            let args = serde_json::json!({"path": "slug.py", "old": old, "new": new});
-            let mut run = AgentRun::new("e".into(), "s".into(), "t");
-            run.steps.push(AgentStep::local("code_edit", args.clone(), String::new(), None, true, 0));
-            run.steps[0].file_args = Some(args);
-            run.observe("code_edit", "Записано slug.py".into());
-            assert_eq!(run.steps[0].observation.as_deref(), Some("Записано slug.py"));
-            run.messages.pop().unwrap().1
-        };
-        assert!(edited("return text.lower().replace(a, b)", "return b.join(text.split())").contains("No longer in this fragment: lower, replace."));
-        assert!(!edited("return a - b", "return a + b").contains("No longer"));
-        assert!(!edited("", "x = 1").contains("No longer"));
+    fn small_edits_stay_in_history_exactly_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| format!("{}\n{text}{}", serde_json::json!({"tool":"write_file","args":{"path":path,"content":{"text":true}}}), text_blocks::END);
+        let (small, large) = (write("a.md", "one\n"), write("b.md", &"long line\n".repeat(200)));
+        let mut memory = MemoryStore::new(64);
+        let mut run = AgentRun::new("h".into(), "s".into(), "t");
+        let status = run.drive(&mut Script(vec![&small, &large, r#"{"answer":"ok"}"#]), &mut env(dir.path(), &mut memory), &Limits::default());
+        assert_eq!(status, AgentStatus::Answered);
+        assert_eq!(run.messages[2].1, small.trim_end());
+        assert!(!run.messages[4].1.contains("long line"));
     }
 
     #[test]
