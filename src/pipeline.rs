@@ -1243,7 +1243,10 @@ impl Engine {
         let system = match &hf.opts.system {
             Some(own) => Some(own.clone()).filter(|s| !s.trim().is_empty()),
             None => {
-                let rules = crate::prompts::chat(chrono::Local::now().date_naive());
+                let rules = crate::prompts::chat(
+                    chrono::Local::now().date_naive(),
+                    std::iter::once(message).chain(history.iter().rev().filter(|(role, _)| role == "user").map(|(_, text)| text.as_str())),
+                );
                 crate::prompts::fits(hf.tok.encode(&rules)?.len(), max_ctx).then_some(rules)
             }
         };
@@ -1791,7 +1794,7 @@ impl Engine {
             context.push_str("Full code from your previous reply in this chat:\n");
             context.push_str(&text);
         }
-        let system = system_prompt(&specs, &now, &context, plan, self.workspace(&user).as_ref().map(PathBuf::as_path),);
+        let system = system_prompt(&specs, &now, &context, plan, self.cfg.agent.limits.verify, self.workspace(&user).as_deref());
         let mut run = AgentRun::new(format!("{}-{}", now_ms(), user), system, task);
         run.compact_system = Some(compact);
         run.planning = plan;

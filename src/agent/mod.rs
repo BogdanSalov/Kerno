@@ -305,7 +305,7 @@ const RULES: &str = "You are Kerno, a careful assistant that solves tasks step b
 
 /// Системний промпт: формат, інструменти, приклад. Англійською, бо так малі моделі
 /// краще тримають формат; відповідь користувачу — його мовою.
-pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, workspace_root: Option<&Path>,) -> String {
+pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, verify: bool, workspace_root: Option<&Path>) -> String {
     let has = |name: &str| specs.iter().any(|t| t.name == name);
 
     let mut s = format!("{RULES}\nTools:\n");
@@ -333,16 +333,21 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
             - Look before you edit: find the place with code_symbol (exact name) or code_search (text), then code_read it. \
             Fix the cause, not the test, unless the user asks to change the test.\n\
             - Edit an existing file with code_edit: \"old\" is a small unique fragment copied exactly from code_read, without line numbers; \
-            \"new\" replaces the whole fragment, so keep its indentation and the lines that must stay.\n",
+            \"new\" replaces the whole fragment: change only what the request needs and keep the rest, \
+            such as indentation and other calls on the same line.\n",
         );
         if has("code_edit_batch") {
-            s.push_str("- Use code_edit_batch when several files change together: one entry per path, complete content for new files.\n");
+            s.push_str("- Use code_edit_batch when several files change together: one entry per path, complete content for new files. ");
+            s.push_str(text_blocks::BATCH_EXAMPLE);
         }
         s.push_str("- New code must be complete: imports, edge cases such as empty input, no placeholders.\n");
-        if has("run_test") {
-            s.push_str("- After an edit run the related test with run_test");
-            s.push_str(if has("run") { "; use run for wider checks and builds. " } else { ". " });
-            s.push_str("Never claim that code works without a passing observation.\n");
+        s.push_str("- A successful write saved exactly the text you gave: do not read the file again to check it. Do not add files or tests nobody asked for.\n");
+        if verify {
+            s.push_str("- After the last edit give the answer at once. The program then runs the project's tests itself and returns any failure to you.");
+            s.push_str(if has("run_test") { " Use run_test only to reproduce a failure whose cause is unclear.\n" } else { "\n" });
+            s.push_str(CODE_EXAMPLE);
+        } else if has("run_test") {
+            s.push_str("- After an edit run the related test with run_test, using a test path you have seen in the project. If there is no test, say that the change is not tested.\n");
             s.push_str(CODE_EXAMPLE);
         }
     }
@@ -382,23 +387,22 @@ pub fn system_prompt(specs: &[ToolSpec], now: &str, context: &str, plan: bool, w
 }
 
 /// Приклад показує справжні аргументи й справжній формат правки: мала модель копіює його буквально.
+/// Правка навмисно лишає `round(..., 2)`: решту рядка модель інакше губить.
 const CODE_EXAMPLE: &str = r#"Example:
-User: тест test_add падає, виправ
-{"thought": "Find add", "tool": "code_search", "args": {"pattern": "def add"}}
-Observation (code_search): src/math_ops.py:1: def add(a, b):
-{"thought": "Read it before editing", "tool": "code_read", "args": {"path": "src/math_ops.py", "start": 1, "end": 5}}
-Observation (code_read): src/math_ops.py (рядки 1–2 з 2):
-    1| def add(a, b):
-    2|     return a - b
-{"thought": "It subtracts instead of adding", "tool": "code_edit", "args": {"path": "src/math_ops.py", "old": {"text":true}, "new": {"text":true}}}
-    return a - b
+User: тест test_total падає, виправ
+{"thought": "Find total", "tool": "code_search", "args": {"pattern": "total("}}
+Observation (code_search): src/bill.py:1: def total(price, tax):
+{"thought": "Read it before editing", "tool": "code_read", "args": {"path": "src/bill.py", "start": 1, "end": 5}}
+Observation (code_read): src/bill.py (рядки 1–2 з 2):
+    1| def total(price, tax):
+    2|     return round(price - tax, 2)
+{"thought": "It subtracts instead of adding. Change the operator, keep round", "tool": "code_edit", "args": {"path": "src/bill.py", "old": {"text":true}, "new": {"text":true}}}
+    return round(price - tax, 2)
 <<<KERNO_END>>>
-    return a + b
+    return round(price + tax, 2)
 <<<KERNO_END>>>
-Observation (code_edit): ok
-{"thought": "Check the fix", "tool": "run_test", "args": {"path": "tests/test_math_ops.py", "test": "test_add"}}
-Observation (run_test): 1 passed
-{"thought": "The test passes", "answer": "Виправив add у src/math_ops.py: було a - b, стало a + b. Тест test_add проходить."}
+Observation (code_edit): Записано src/bill.py
+{"thought": "The cause is fixed", "answer": "Виправив total у src/bill.py: податок віднімався, тепер додається."}
 "#;
 
 /// Keep the role, arguments and write rules when examples and tool prose exceed the budget.
@@ -706,10 +710,30 @@ impl AgentRun {
                 *text = serde_json::json!({"tool": tool, "result": "applied; see affected paths in observation"}).to_string();
             }
         }
+        let change = self.small_change().unwrap_or_default();
         self.messages.push((
             "user".into(),
-            format!("Observation ({tool}):\n{}", clip(&obs, MAX_OBSERVATION)),
+            format!("Observation ({tool}):\n{}{change}", clip(&obs, MAX_OBSERVATION)),
         ));
+    }
+
+    /// Назви, яких після короткої правки не стало. Мала модель, виправляючи одне, губить сусіднє
+    /// (`text.lower().replace(…)` → `text.split()`), а перелік загубленого помічає.
+    fn small_change(&self) -> Option<String> {
+        const MAX_CHANGE: usize = 600;
+        let step = self.steps.last().filter(|s| s.ok && s.tool.as_deref() == Some("code_edit"))?;
+        let args = step.file_args.as_ref()?;
+        let (old, new) = (args["old"].as_str()?, args["new"].as_str()?);
+        let names = |text: &str| text.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|w| w.chars().count() > 1 && !w.starts_with(|c: char| c.is_ascii_digit())).map(str::to_owned).collect::<Vec<_>>();
+        let kept = names(new);
+        let mut removed = names(old);
+        removed.retain(|w| !kept.contains(w));
+        removed.sort();
+        removed.dedup();
+        (!removed.is_empty() && removed.len() <= 6 && old.chars().count() + new.chars().count() <= MAX_CHANGE).then(|| format!(
+            "\nThe file now has:\n{new}\nNo longer there: {}. Put back what the task still needs; if nothing, answer.", removed.join(", ")
+        ))
     }
 
     fn record_report(&mut self, tool: &str, report: code::CommandResult) {
@@ -884,6 +908,8 @@ impl AgentRun {
             }
             let (raw, tokens) = match result {
                 Ok(r) => r,
+                // Дописувати зациклений текст марно: модель отримає помилку формату й почне крок заново.
+                Err(_) if self.partial.as_deref().is_some_and(looping) => (self.partial.take().unwrap_or_default(), 0),
                 Err(e) => {
                     let truncated = e.downcast_ref::<Interrupted>().is_some_and(|part| part.progress);
                     if truncated && extensions < MAX_EXTENSIONS {
@@ -1253,6 +1279,15 @@ impl AgentRun {
     }
 }
 
+/// Кінець обірваного кроку — ті самі кілька рядків по колу.
+fn looping(partial: &str) -> bool {
+    const TAIL: usize = 40;
+    let tail: Vec<&str> = partial.lines().rev().skip(1).map(str::trim).filter(|l| !l.is_empty()).take(TAIL).collect();
+    // Самі дужки й коми повторюються і в справжніх даних.
+    let distinct: std::collections::HashSet<&str> = tail.iter().copied().filter(|l| l.chars().filter(|c| c.is_alphanumeric()).count() > 8).collect();
+    tail.len() == TAIL && (1..=6).contains(&distinct.len()) && tail.iter().filter(|l| distinct.contains(*l)).count() * 4 >= TAIL
+}
+
 // ---------------------------------------------------------------- constrained decoding
 
 /// Семплінг лише серед токенів, які лишають текст валідним префіксом JSON.
@@ -1391,6 +1426,9 @@ fn generate_json_with_status(
     }
     if complete {
         return (String::from_utf8_lossy(&out).into_owned(), 0, true);
+    }
+    if file_blocks {
+        g = g.on_one_line();
     }
     let mut logits = next_logits(None);
     let mut n = 0;
@@ -2535,7 +2573,7 @@ mod tests {
     #[test]
     fn prompt_start_does_not_depend_on_time_or_task() {
         let specs = tools::specs(true, true);
-        let prompt = |now, context, plan| system_prompt(&specs, now, context, plan, Some(Path::new("/project")));
+        let prompt = |now, context, plan| system_prompt(&specs, now, context, plan, true, Some(Path::new("/project")));
         let (a, b) = (prompt("2026-12-22 11:30", "one", false), prompt("2026-12-23 09:05", "two", true));
         let common = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
         assert!(common + 100 > a.len(), "{common} of {}", a.len());
@@ -2554,7 +2592,7 @@ mod tests {
         ] {
             let mut specs = tools::specs(true, code);
             specs.retain(|t| profile.allows(t.name));
-            let prompt = system_prompt(&specs, "now", "", false, None);
+            let prompt = system_prompt(&specs, "now", "", false, true, None);
             for call in prompt.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["tool"].is_string()) {
                 let spec = specs.iter().find(|t| t.name == call["tool"]).unwrap_or_else(|| panic!("{profile:?}: {call}"));
                 let known = keys(&serde_json::from_str(spec.args).unwrap());
@@ -2566,12 +2604,67 @@ mod tests {
     }
 
     #[test]
+    fn model_sees_names_its_small_edit_dropped() {
+        let edited = |old: &str, new: &str| {
+            let args = serde_json::json!({"path": "slug.py", "old": old, "new": new});
+            let mut run = AgentRun::new("e".into(), "s".into(), "t");
+            run.steps.push(AgentStep::local("code_edit", args.clone(), String::new(), None, true, 0));
+            run.steps[0].file_args = Some(args);
+            run.observe("code_edit", "Записано slug.py".into());
+            assert_eq!(run.steps[0].observation.as_deref(), Some("Записано slug.py"));
+            run.messages.pop().unwrap().1
+        };
+        assert!(edited("return text.lower().replace(a, b)", "return b.join(text.split())").contains("No longer there: lower, replace."));
+        assert!(!edited("return a - b", "return a + b").contains("No longer"));
+        assert!(!edited("", "x = 1").contains("No longer"));
+    }
+
+    #[test]
+    fn looping_file_text_is_rejected_instead_of_extended() {
+        struct Looping(usize);
+        impl Llm for Looping {
+            fn step(&mut self, messages: &[(String, String)]) -> Result<(String, usize)> {
+                self.0 += 1;
+                if self.0 > 1 {
+                    assert!(messages.last().unwrap().1.contains("without repeating"), "{messages:?}");
+                    return Ok((r#"{"thought":"done","answer":"ok"}"#.into(), 1));
+                }
+                let header = r#"{"thought":"x","tool":"write_file","args":{"path":"a.py","content":{"text":true}}}"#;
+                let partial = format!("{header}\ndef test():\n{}", "    assert slugify('a') == 'a'\n    assert slugify('b') == 'b'\n".repeat(30));
+                Err(Interrupted { partial, tokens: 700, progress: true }.into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut run = AgentRun::new("l".into(), "s".into(), "t");
+        let mut llm = Looping(0);
+        assert_eq!(run.drive(&mut llm, &mut env(dir.path(), &mut memory), &Limits::default()), AgentStatus::Answered);
+        assert_eq!((llm.0, run.tokens), (2, 701));
+
+        let unique: String = (0..60).map(|i| format!("    value_{i} = compute({i})\n")).collect();
+        assert!(!looping(&unique) && !looping(&"  },\n  {\n".repeat(40)));
+    }
+
+    #[test]
+    fn step_header_stays_on_one_line_but_old_partial_steps_resume() {
+        let mut g = JsonGrammar::new().with_file_blocks();
+        assert!(g.feed_all(b"{\n  \"thought\": \"x\","));
+        let g = g.on_one_line();
+        assert!(g.accepts(b"\n").is_none());
+        assert!(g.accepts(b" \"tool\": \"calc\", \"args\": {}}").is_some_and(|g| g.is_done()));
+    }
+
+    #[test]
     fn code_example_is_a_valid_edit() {
         let start = CODE_EXAMPLE.find("{\"thought\": \"It subtracts").unwrap();
         let end = CODE_EXAMPLE.find("Observation (code_edit)").unwrap();
         let call = text_blocks::parse(&CODE_EXAMPLE[start..end]).1.unwrap().1.unwrap();
-        assert_eq!(call["args"]["old"], "    return a - b");
-        assert_eq!(call["args"]["new"], "    return a + b");
+        assert_eq!(call["args"]["old"], "    return round(price - tax, 2)");
+        assert_eq!(call["args"]["new"], "    return round(price + tax, 2)");
+        let batch = &text_blocks::BATCH_EXAMPLE[text_blocks::BATCH_EXAMPLE.find('{').unwrap()..];
+        let call = text_blocks::parse(batch).1.unwrap().1.unwrap();
+        assert_eq!(call["args"]["edits"][0]["new"], "print(\"Hi\")\n");
+        assert_eq!(call["args"]["edits"][1]["new"], "# Demo\n");
     }
 
     #[test]

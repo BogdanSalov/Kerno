@@ -152,6 +152,7 @@ def run_case(name, args):
                         steps=len(reply["steps"]), generated_tokens=tokens, status=reply["status"],
                         symbol_searches=sum(s["tool"] == "code_symbol" for s in reply["steps"]),
                         targeted_tests=sum(s["tool"] == "run_test" for s in reply["steps"]),
+                        trace=[f"{s['tool'] or 'answer'}: {(s['answer'] or s['observation'] or '')[:160]}" for s in reply["steps"]],
                     )
                     module = checks + "\nunittest.main(verbosity=2)\n"
                     graded = subprocess.run(

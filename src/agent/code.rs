@@ -611,7 +611,10 @@ impl CodeConfig {
 
     /// Формує точковий запуск за існуючим файлом або текою в workspace.
     pub(super) fn test_command(&self, path: &str, test: Option<&str>) -> Result<String> {
-        let path = self.path(path, true)?;
+        // Малі моделі вгадують шлях тесту, а потім пишуть неіснуючий тест самі.
+        let path = self.path(path, true).context(
+            "Do not guess test paths. Find the test with code_search; if the project has none, finish the task and say that the change is not tested",
+        )?;
         let test = test.unwrap_or_default();
         anyhow::ensure!(
             test.len() <= 160 && test.chars().all(|c| c.is_alphanumeric() || "_:".contains(c))

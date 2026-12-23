@@ -4,8 +4,8 @@ use serde_json::Value;
 
 pub(super) const END: &str = "\n<<<KERNO_END>>>\n";
 pub(super) const INSTRUCTIONS: &str = concat!(
-    "\nFile text never goes inside the JSON. In old, new or content put {\"text\":true}, close the JSON, start a new line and write the text itself: ",
-    "literally, without Markdown fences or escaping. End each block with a line containing only <<<KERNO_END>>>. ",
+    "\nFile text never goes inside the JSON. In old, new or content put {\"text\":true}, close the JSON on the same line, start a new line and write the text itself: ",
+    "literally, without Markdown fences, file names or extra indentation. End each block with a line containing only <<<KERNO_END>>>. ",
     "Leave an empty line before it if the file should end with a newline. ",
     "Blocks go in the order of the fields: old, then new, edit after edit. Use old=\"\" (no block) to create a file.\n",
 );
@@ -14,6 +14,12 @@ pub(super) const EXAMPLE: &str = concat!(
     "Example:\n",
     r#"{"thought":"create","tool":"code_edit","args":{"path":"hello.txt","old":"","new":{"text":true}}}"#,
     "\nHello!\n\n<<<KERNO_END>>>\n",
+);
+
+pub(super) const BATCH_EXAMPLE: &str = concat!(
+    "Example:\n",
+    r#"{"thought":"create both","tool":"code_edit_batch","args":{"edits":[{"path":"hi.py","old":"","new":{"text":true}},{"path":"README.md","old":"","new":{"text":true}}]}}"#,
+    "\nprint(\"Hi\")\n\n<<<KERNO_END>>>\n# Demo\n\n<<<KERNO_END>>>\n",
 );
 
 /// Без проєкту коду файли пише write_file: приклад із code_edit кликав би інструмент, якого немає.
@@ -130,7 +136,7 @@ fn decode(rest: &str, header: Value) -> Result<(Value, Option<Value>)> {
         .context("expected a newline before file text")?;
     let mut args = header.clone();
     for field in fields {
-        let (text, next) = body.split_once(END).context("missing <<<KERNO_END>>> for file text")?;
+        let (text, next) = body.split_once(END).context("missing <<<KERNO_END>>> after file text; write the text once, without repeating lines, and close it")?;
         let (parent, name) = field.rsplit_once('/').expect("поле має шлях");
         let edit = args.pointer(parent).unwrap_or(&Value::Null);
         // Фрагмент наявного рядка не закінчується переносом, а цілий файл закінчується.

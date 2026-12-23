@@ -452,7 +452,7 @@ fn short_workspace_task_fits_by_shrinking_agent_prompt() {
     let tokenizer = HfTokenizer::load(&dir, &model.cfg).unwrap();
     let text = "x".repeat(40);
     assert_eq!(tokenizer.encode(&text).unwrap().len(), 40);
-    let full_prompt = system_prompt(&tools::specs(false, true), "2026-01-01", "", false, Some(&dir));
+    let full_prompt = system_prompt(&tools::specs(false, true), "2026-01-01", "", false, true, Some(&dir));
     assert!(tokenizer.encode(&full_prompt).unwrap().len() > 2048);
 
     let workspace = CodeConfig::new(&dir, &[], Duration::from_secs(5)).unwrap();
