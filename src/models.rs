@@ -44,7 +44,7 @@ pub struct Settings {
     pub workspace_roots: Vec<PathBuf>,
     /// Розділ `[web]`: інтернет-пошук і автозапуск SearXNG.
     pub web: WebSettings,
-    /// Розділ `[server]`: доступ з локальної мережі.
+    /// Розділ `[server]`: доступ з локальної мережі та інтернету.
     pub server: ServerSettings,
 }
 
@@ -54,6 +54,12 @@ pub struct Settings {
 pub struct ServerSettings {
     /// Те саме, що `--lan`. Явний `--host` має пріоритет.
     pub lan: bool,
+    /// Домен, за яким сервер відкрито в інтернет через HTTPS. Те саме, що `--domain`.
+    pub domain: Option<String>,
+    /// Порт цього комп'ютера, на який приходить зовнішній порт 443. Те саме, що `--https-port`.
+    pub https_port: Option<u16>,
+    /// Посилання служби динамічного DNS: сервер відкриває його кожні 5 хвилин, щоб домен вказував на поточну адресу.
+    pub ddns_url: Option<String>,
 }
 
 /// `[web]` у `kerno.toml`. Параметри командного рядка мають пріоритет.

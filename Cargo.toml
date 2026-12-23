@@ -52,6 +52,11 @@ toml = "1"
 axum = "0.8"
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["full"] }
+# HTTPS для доступу з інтернету: сертифікат Let's Encrypt отримує й поновлює сам сервер
+tokio-rustls-acme = { version = "0.11", default-features = false, features = ["axum", "tls-aws-lc-rs", "tls-webpki-roots"] }
+axum-server = { version = "0.9", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+sha2 = "0.10"
 tower-http = { version = "0.7", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

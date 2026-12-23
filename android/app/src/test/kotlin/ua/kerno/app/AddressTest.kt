@@ -13,6 +13,7 @@ class AddressTest {
         assertEquals(Address("http://10.0.0.5:8080", "AB2C-D3EF"), Address.parse("http://10.0.0.5:8080/?token=AB2C-D3EF"))
         assertEquals(Address("http://laptop.local:8080", null), Address.parse("laptop.local"))
         assertEquals(Address("https://kerno.example.com", null), Address.parse("https://kerno.example.com/"))
+        assertEquals(Address("https://kerno.example.com", "AB2C"), Address.parse("kerno.example.com/?token=AB2C"))
     }
 
     @Test

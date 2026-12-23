@@ -74,6 +74,11 @@
   dialog form input.name { text-transform:none; letter-spacing:normal; }
   dialog img { display:block; margin:0 auto 10px; width:220px; border-radius:8px; }
   .code { font-size:22px; font-weight:600; letter-spacing:.08em; text-align:center; }
+  .device { margin:10px 0; }
+  .device .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
+  .device button { padding:4px 8px; font-size:13px; }
+  .device small { color:var(--muted); }
+  dialog { max-height:90vh; overflow:auto; }
   .error { color:#d33; min-height:1.5em; margin:8px 0 0; }
   @media (max-width: 800px) {
     aside { display:none; }
@@ -141,7 +146,7 @@
   <button id="projectClose">Скасувати</button>
 </dialog>
 <dialog id="phoneDialog">
-  <h2>Підключити телефон</h2>
+  <h2 id="phoneTitle">Підключити телефон</h2>
   <div id="phoneBody"></div>
   <button id="phoneClose">Закрити</button>
 </dialog>
@@ -168,15 +173,35 @@ const cleanCode = (raw) => raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
     history.replaceState(null, "", url);
   }
 }
+// Код доступу лише реєструє пристрій: сервер видає натомість довгий ключ, який можна відкликати окремо.
+const KEY_LEN = 32;
+function deviceName() {
+  const ua = navigator.userAgent;
+  const browser = [["Edg", "Edge"], ["OPR", "Opera"], ["Firefox", "Firefox"], ["Chrome", "Chrome"], ["Safari", "Safari"]].find(([k]) => ua.includes(k))?.[1] || "Браузер";
+  const system = [["Android", "Android"], ["iPhone", "iPhone"], ["iPad", "iPad"], ["Windows", "Windows"], ["Mac", "macOS"], ["Linux", "Linux"]].find(([k]) => ua.includes(k))?.[1];
+  return system ? `${browser} · ${system}` : browser;
+}
+async function register(code) {
+  if (code.length >= KEY_LEN) return code;
+  const r = await fetch("/api/devices", withCode({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: deviceName() }) }, code));
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j.token;
+}
 const accessCode = () => localStorage.getItem("kerno-code") || "";
 const withCode = (opts, code) => code ? { ...opts, headers: { ...opts.headers, Authorization: "Bearer " + code } } : opts;
 
+const signedIn = accessCode()
+  ? register(accessCode()).then(key => localStorage.setItem("kerno-code", key)).catch(() => {}) // чому не вийшло, покаже перший запит
+  : Promise.resolve();
+
 async function request(path, opts = {}) {
+  await signedIn;
   for (;;) {
     const code = accessCode();
     const r = await fetch(path, withCode(opts, code));
     if (r.status !== 401) return r;
-    if (accessCode() === code) await askCode(code && "Цей код більше не діє.");
+    if (accessCode() === code) await askCode(code && "Цей пристрій відключено, або код змінився.");
   }
 }
 
@@ -191,48 +216,99 @@ function askCode(message) {
       const code = cleanCode($("codeInput").value);
       if (!code) return;
       try {
-        const r = await fetch("/api/info", withCode({}, code));
-        if (!r.ok) throw new Error((await r.json()).error);
+        localStorage.setItem("kerno-code", await register(code));
       } catch (err) {
         $("codeError").textContent = err instanceof TypeError ? "Немає з’єднання з сервером." : err.message;
         return;
       }
-      localStorage.setItem("kerno-code", code);
       $("codeDialog").close();
       codeAsked = null;
       resolve();
+      loadPairing().catch(() => {});
     };
   });
 }
 
-// Кнопка «Телефон» є лише на комп'ютері із сервером: іншим пристроям він код не показує.
+// Код і QR видно лише на комп'ютері із сервером. З інших пристроїв ця кнопка показує список пристроїв.
 async function loadPairing() {
-  const r = await fetch("/api/pairing");
-  if (!r.ok) return null;
+  await signedIn;
+  const r = await fetch("/api/pairing", withCode({}, accessCode()));
+  if (r.ok) {
+    $("phone").hidden = false;
+    return r.json();
+  }
+  if (r.status !== 403) return null;
+  $("phone").textContent = "📱 Пристрої";
+  $("phone").title = "Пристрої, які мають доступ до цього сервера";
   $("phone").hidden = false;
-  return r.json();
+  return {};
 }
 $("phone").onclick = async () => {
   const p = await loadPairing().catch(() => null);
   if (!p) return add("sys", "Немає з’єднання з сервером.");
+  $("phoneTitle").textContent = p.code ? "Підключити телефон" : p.open === false ? "Доступ з інших пристроїв" : "Підключені пристрої";
   const box = $("phoneBody");
   box.replaceChildren();
-  if (!p.lan) {
+  if (p.open === false) {
     box.append(el("p", "", "Зараз сервер доступний лише на цьому комп'ютері. Щоб відкрити його для пристроїв у тій самій мережі Wi-Fi, перезапустіть його з параметром --lan."));
-  } else if (!p.urls.length) {
-    box.append(el("p", "", "Комп'ютер не під'єднано до мережі. Під'єднайте його до Wi-Fi або точки доступу телефона й відкрийте це вікно знову."));
-  } else {
-    box.append(el("p", "", "Телефон і комп'ютер мають бути в одній мережі. Підійде й точка доступу телефона. Наведіть камеру на код:"));
-    if (p.qr_svg) {
-      const img = el("img");
-      img.alt = "QR-код з адресою чату";
-      img.src = "data:image/svg+xml," + encodeURIComponent(p.qr_svg);
-      box.append(img);
+  } else if (p.code) {
+    const online = p.remote && !p.remote.problem;
+    if (p.remote?.problem) box.append(el("p", "error", "Доступу з інтернету ще немає. " + p.remote.problem));
+    const urls = [...(online ? [p.remote.url] : []), ...p.urls];
+    if (!urls.length) {
+      if (!p.remote) box.append(el("p", "", "Комп'ютер не під'єднано до мережі. Під'єднайте його до Wi-Fi або точки доступу телефона й відкрийте це вікно знову."));
+    } else {
+      box.append(el("p", "", online ? "Телефон може бути в будь-якій мережі. Наведіть камеру на код:" : "Телефон і комп'ютер мають бути в одній мережі. Підійде й точка доступу телефона. Наведіть камеру на код:"));
+      if (p.qr_svg) {
+        const img = el("img");
+        img.alt = "QR-код з адресою чату";
+        img.src = "data:image/svg+xml," + encodeURIComponent(p.qr_svg);
+        box.append(img);
+      }
+      box.append(el("p", "", "Або відкрийте адресу в браузері: " + urls.join(" чи ")), el("p", "", "Код доступу:"), el("p", "code", p.code));
     }
-    box.append(el("p", "", "Або відкрийте адресу в браузері: " + p.urls.join(" чи ")), el("p", "", "Код доступу:"), el("p", "code", p.code));
   }
-  $("phoneDialog").showModal();
+  if (p.open !== false) {
+    const list = el("div");
+    box.append(list);
+    showDevices(list).catch(e => list.replaceChildren(el("p", "error", e.message)));
+  }
+  if (!$("phoneDialog").open) $("phoneDialog").showModal();
 };
+async function showDevices(box) {
+  const { devices, current, admin } = await api("/api/devices");
+  box.replaceChildren();
+  if (!devices.length) return;
+  if ($("phoneTitle").textContent !== "Підключені пристрої") box.append(el("h2", "", "Підключені пристрої"));
+  for (const d of devices.sort((a, b) => b.seen - a.seen)) {
+    const row = el("div", "device");
+    const seen = new Date(d.seen * 1000).toLocaleString("uk-UA", { dateStyle: "medium", timeStyle: "short" });
+    const text = el("div");
+    text.append(el("div", "", d.name), el("small", "", (d.admin ? "адміністратор · " : "") + (d.id === current ? "цей пристрій" : "на зв’язку: " + seen)));
+    const path = "/api/devices/" + encodeURIComponent(d.id);
+    const button = (title, act) => {
+      const b = el("button", "", title);
+      b.onclick = async () => {
+        b.disabled = true;
+        try { await act(); }
+        catch (e) { box.append(el("p", "error", e.message)); b.disabled = false; }
+      };
+      return b;
+    };
+    const actions = el("div", "actions");
+    if (admin) actions.append(button(d.admin ? "Зняти права" : "Зробити адміністратором", async () => {
+      await api(path, { method: "PATCH", body: JSON.stringify({ admin: !d.admin }) });
+      await showDevices(box);
+    }));
+    if (admin || d.id === current) actions.append(button("Відключити", async () => {
+      await api(path, { method: "DELETE" });
+      if (d.id === current) { localStorage.removeItem("kerno-code"); location.reload(); }
+      else await showDevices(box);
+    }));
+    row.append(text, actions);
+    box.append(row);
+  }
+}
 $("phoneClose").onclick = () => $("phoneDialog").close();
 loadPairing().catch(() => {});
 
