@@ -109,7 +109,7 @@ fn split_line(line: &str) -> Vec<&str> {
 }
 
 /// Речення тексту. Короткі рядки (клітинки, підписи, «+2°») зливаються із сусідніми, задовгі діляться.
-fn sentences(text: &str) -> Vec<String> {
+pub(crate) fn sentences(text: &str) -> Vec<String> {
     let digit = |c: char| c.is_ascii_digit();
     let text = without_notes(text);
     let mut out: Vec<String> = Vec::new();

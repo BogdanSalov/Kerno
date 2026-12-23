@@ -39,6 +39,8 @@ pub struct WebConfig {
     pub language: String,
     /// Двигуни SearXNG через кому (порожньо — як налаштовано в інстансі).
     pub engines: String,
+    /// Бази наукових статей.
+    pub papers: crate::papers::PapersConfig,
 }
 
 impl Default for WebConfig {
@@ -51,6 +53,7 @@ impl Default for WebConfig {
             allow_private: false,
             language: "uk".into(),
             engines: String::new(),
+            papers: Default::default(),
         }
     }
 }
@@ -91,6 +94,7 @@ struct SearxResponse {
 /// Скільки різних сторінок потрапляє у відповідь.
 const MAX_SOURCES: usize = 4;
 const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const BUSY: &str = "забагато запитів";
 const MAX_REDIRECTS: usize = 5;
 
 pub struct WebClient {
@@ -220,7 +224,14 @@ pub fn html_to_text(html: &str) -> (String, String) {
 pub fn chunk_text(text: &str, size: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cur = String::new();
-    for sentence in text.split_inclusive(['.', '!', '?', '\n']) {
+    let mut start = 0;
+    let ends = text.char_indices().filter(|&(i, c)| {
+        // Крапка всередині «20.5%» чи адреси речення не закінчує.
+        c == '\n' || matches!(c, '.' | '!' | '?') && text[i + 1..].chars().next().is_none_or(char::is_whitespace)
+    }).map(|(i, _)| i + 1).chain([text.len()]);
+    for end in ends {
+        let sentence = &text[start..end];
+        start = end;
         if cur.chars().count() + sentence.chars().count() > size && !cur.is_empty() {
             chunks.push(cur.trim().to_string());
             cur.clear();
@@ -271,7 +282,7 @@ impl WebClient {
         &self.cfg
     }
 
-    fn request_timeout(&self) -> Result<Duration> {
+    pub(crate) fn request_timeout(&self) -> Result<Duration> {
         crate::progress::check()?;
         Ok(crate::progress::remaining().map_or(self.cfg.timeout, |remaining| self.cfg.timeout.min(remaining)))
     }
@@ -309,6 +320,27 @@ impl WebClient {
             .collect();
         hits.truncate(self.cfg.max_results);
         Ok(hits)
+    }
+
+    /// Файл або відповідь API цілком, якщо вона не більша за `limit` байтів. Адреса перевіряється, як і для сторінок.
+    pub(crate) fn download(&self, url: Url, header: Option<(&str, &str)>, timeout: Duration, limit: u64) -> Result<Vec<u8>> {
+        check_url(&url, self.cfg.allow_private)?;
+        let mut request = self.http().pages.get(url).timeout(timeout);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        // Адреса в тексті помилки могла б показати ключ доступу до бази.
+        let response = request.send().map_err(reqwest::Error::without_url)?;
+        match response.status().as_u16() {
+            200..=299 => {}
+            429 => bail!("{BUSY}, спробуйте пізніше"),
+            404 => bail!("не знайдено"),
+            code => bail!("сайт відповів {code}"),
+        }
+        let mut body = Vec::new();
+        response.take(limit + 1).read_to_end(&mut body).context("завантаження обірвалося")?;
+        anyhow::ensure!(body.len() as u64 <= limit, "файл більший за {} МБ", limit / 1024 / 1024);
+        Ok(body)
     }
 
     /// Завантажує сторінку й повертає (заголовок, текст).
@@ -498,6 +530,7 @@ mod tests {
             find_urls("глянь (https://uk.wikipedia.org/wiki/Київ), будь ласка"),
             vec!["https://uk.wikipedia.org/wiki/Київ"]
         );
+        assert_eq!(chunk_text("Recall rose by 20.5% (p < 0.01). Next one.", 34), ["Recall rose by 20.5% (p < 0.01).", "Next one."]);
         let text = "Речення один. ".repeat(100);
         assert!(chunk_text(&text, 200)
             .iter()

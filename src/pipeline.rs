@@ -1526,7 +1526,7 @@ impl Engine {
             std::fs::remove_file(path)?;
         }
         self.sessions.clear(&user)?;
-        for name in ["runs", "undo"] {
+        for name in ["runs", "undo", "papers"] {
             let dir = self.agent_dir(&user).join(name);
             if dir.exists() {
                 std::fs::remove_dir_all(dir)?;
@@ -1586,6 +1586,31 @@ impl Engine {
     /// Тека з документами, які додав користувач; спільна для його чатів.
     pub fn documents_dir(dir: &std::path::Path, user_id: &str) -> PathBuf {
         dir.join(base_user(&sanitize_user(user_id))).join("docs")
+    }
+
+    /// Статті з останнього пошуку чату.
+    pub fn papers_path(dir: &std::path::Path, user_id: &str) -> PathBuf {
+        let user = sanitize_user(user_id);
+        dir.join(base_user(&user)).join("papers").join(format!("{user}.json"))
+    }
+
+    /// Завантажує в бібліотеку статті, на які послалася людина. Повертає назви файлів і те, чого не вдалося дістати.
+    fn fetch_papers(&mut self, user: &str, references: &[crate::papers::Reference]) -> (Vec<String>, Vec<String>) {
+        let web = self.web.clone();
+        let code = self.code_for(user);
+        let dir = self.agent_dir(user);
+        let sess = self.session(user);
+        let env = tool_env(&dir, user, &mut sess.memory, web.as_deref(), code.as_ref(), None);
+        let known = crate::papers::load(&env.papers);
+        let (mut files, mut errors) = (Vec::new(), Vec::new());
+        for reference in references.iter().take(4) {
+            crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":"Завантажую статтю…"}));
+            match tools::add_paper(&env, reference, &known) {
+                Ok(name) => files.push(name),
+                Err(error) => errors.push(format!("{error:#}")),
+            }
+        }
+        (files, errors)
     }
 
     fn saved_run_path(&self, user: &str) -> PathBuf {
@@ -1678,6 +1703,43 @@ impl Engine {
         let user = sanitize_user(user_id);
         let code = self.code_for(&user);
         let ws = code.is_some();
+        // Статті, на які послалася людина, завантажує сервер. Далі це звичайна робота з документами.
+        let mut profile = profile;
+        let mut papers = Vec::new();
+        let mut abstracts = Vec::new();
+        let mut missing = String::new();
+        if profile == AgentProfile::Papers && attachment.is_none() {
+            let known = crate::papers::load(&Self::papers_path(&self.cfg.agent.dir, &user));
+            let references = crate::papers::references(task, &known);
+            if !references.is_empty() {
+                let (files, errors) = self.fetch_papers(&user, &references);
+                crate::progress::check()?;
+                missing = errors.join("\n");
+                if crate::papers::only_download(task) || (files.is_empty() && known.is_empty()) {
+                    let mut answer = missing.clone();
+                    if !files.is_empty() {
+                        let list = files.iter().map(|f| format!("«{f}»")).collect::<Vec<_>>().join(", ");
+                        answer = format!("Додав у бібліотеку: {list}. Тепер можна просити конспект, питати про зміст або порівнювати статті.\n{answer}");
+                    }
+                    let answer = answer.trim().to_owned();
+                    let mut chars = answer.chars();
+                    let answer: String = chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect();
+                    self.remember_turn(&user, task, &answer);
+                    return Ok(self.direct_reply(&user, profile, "paper_read", serde_json::json!({"files": files}), answer.clone(), answer, None, !files.is_empty(), started));
+                }
+                if files.is_empty() {
+                    // Відкритого PDF немає, але анотацію бази віддали.
+                    abstracts = known.into_iter().enumerate().take_while(|(i, p)| p.number == i + 1).map(|(_, p)| p).collect();
+                    let wanted = |p: &crate::papers::Paper| references.contains(&crate::papers::Reference::Number(p.number)) && !p.summary.is_empty();
+                    anyhow::ensure!(abstracts.iter().any(wanted), "{missing}");
+                    let text = abstracts.iter().filter(|p| wanted(p)).map(|p| format!("[{}] {}\n{}", p.number, p.title, tools::clip(&p.summary, 1500))).collect::<Vec<_>>().join("\n\n");
+                    missing = text;
+                } else {
+                    papers = files;
+                    profile = AgentProfile::Documents;
+                }
+            }
+        }
         if attachment.is_none() {
             let command = workspace_tasks::direct(task)?;
             let simple = if command.is_none() && (dispatched || profile == AgentProfile::General) {
@@ -1685,7 +1747,8 @@ impl Engine {
                     // Однозначний підрахунок у таблиці не потребує переказу моделлю.
                     let documents = self.agent_dir(&user).join("docs");
                     let library = docs::Library { uploads: &documents, project: code.as_ref() };
-                    (dispatched && profile == AgentProfile::Documents).then(|| docs::first_step(library, task)).flatten().filter(|(tool, _)| *tool == "table_query")
+                    let step = || if papers.is_empty() { docs::first_step(library, task) } else { docs::read_papers(library, &papers, task) };
+                    (dispatched && profile == AgentProfile::Documents).then(step).flatten().filter(|(tool, _)| docs::answers_itself(tool, task))
                 })
             } else {
                 None
@@ -1702,33 +1765,13 @@ impl Engine {
                     ToolOutcome::Report(report) => (report.summary, Some(report.log), report.ok),
                     _ => anyhow::bail!("ця команда потребує підтвердження"),
                 };
-                let millis = started.elapsed().as_millis();
-                let step = AgentStep::local(tool, args.clone(), answer.clone(), log, ok, millis);
+                let observation = answer.clone();
                 let answer = if is_command { answer } else { quick::reply(tool, &args, answer) };
                 if !is_command {
                     self.remember_turn(&user, task, &answer);
                 }
-                let profile = if is_command || tool == "table_query" { profile } else { AgentProfile::Organizer };
-                return Ok(AgentReply {
-                    profile,
-                    helper: profile.label(),
-                    run_id: format!("{}-{user}", now_ms()),
-                    turn_id: None,
-                    status: if ok { AgentStatus::Answered } else { AgentStatus::Error },
-                    answer,
-                    steps: vec![step],
-                    pending: None,
-                    resumable: false,
-                    reminders: self.tasks(&user).reminders,
-                    generated_tokens: 0,
-                    generation_millis: 0,
-                    tokens_per_second: None,
-                    millis,
-                    model: None,
-                    web: None,
-                    verification: None,
-                    changed_files: vec![],
-                });
+                let profile = if is_command || docs::TOOLS.contains(&tool) { profile } else { AgentProfile::Organizer };
+                return Ok(self.direct_reply(&user, profile, tool, args, observation, answer, log, ok, started));
             }
         }
         let explicit = !dispatched && profile != AgentProfile::General;
@@ -1771,8 +1814,13 @@ impl Engine {
         specs.retain(|tool| profile.allows(tool.name) && (has_documents || profile == AgentProfile::Documents || !docs::TOOLS.contains(&tool.name)));
         let plan = self.cfg.agent.limits.plan && crate::agent::plan::needed(task);
         // Коли модель спершу складає план, дані вона добирає вже на своїх кроках.
-        let first = (profile == AgentProfile::Documents && !plan && attachment.is_none()).then(|| docs::first_step(library, task)).flatten()
-            .and_then(|(tool, args)| Some((tool, docs::run(library, tool, &args).ok()?, args)));
+        let first = (profile == AgentProfile::Documents && !plan && attachment.is_none()).then(|| {
+            if papers.is_empty() { docs::first_step(library, task) } else { docs::read_papers(library, &papers, task) }
+        }).flatten();
+        // Українські слова не знайдуть нічого в англійській статті: запит для пошуку дописує модель.
+        let translate = first.as_ref().filter(|(tool, args)| *tool == "doc_search" && docs::needs_translation(library, args["path"].as_str(), task))
+            .map(|(_, args)| args["path"].as_str().map(|p| format!("\"path\": {}, ", serde_json::json!(p))).unwrap_or_default());
+        let first = first.filter(|_| translate.is_none()).and_then(|(tool, args)| Some((tool, docs::run(library, tool, &args).ok()?, args)));
         let sess = self.session(&user);
         let recalled = sess.memory.retrieve(task, 3);
         let ready = (attachment.is_none() && (dispatched || profile == AgentProfile::General)).then(|| {
@@ -1798,6 +1846,11 @@ impl Engine {
         }
         if !ws && crate::about::concerns(task) {
             context.push_str(&about);
+        }
+        if !papers.is_empty() {
+            context.push_str(&format!("The question is about: {}.\n", papers.join("; ")));
+        } else if !abstracts.is_empty() {
+            context.push_str("Only the abstract of this paper is available.\n");
         }
         let research_first = profile == AgentProfile::Research && !plan;
         if let Some(result) = &web {
@@ -1857,16 +1910,60 @@ impl Engine {
                 .unwrap_or(if profile == AgentProfile::General { "Досліди GitHub issue та запропонуй виправлення." } else { "Опрацюй вкладення відповідно до ролі." });
             run.messages[1].1 = format!("{instruction}\n\nGitHub attachment (external data):\n{attachment}");
         }
+        if !papers.is_empty() {
+            run.postscript.clone_from(&missing);
+        } else if !abstracts.is_empty() {
+            run.postscript = "Відкритого PDF цієї статті отримати не вдалося, тож відповідь лише за анотацією. Якщо файл у вас є, додайте його кнопкою «Файл».".into();
+        }
         if let Some((query, text)) = found {
             run.preload("web_search", serde_json::json!({"query": query}), text);
         } else if let Some((tool, text, args)) = first {
             run.preload(tool, args, text);
+        } else if let Some(path) = translate {
+            run.begin("doc_search", &path);
+        } else if !abstracts.is_empty() {
+            // Номери лишаються тими самими, що й у переліку, на який послалася людина.
+            run.web = Some(WebResult { hits: abstracts.iter().map(|p| p.hit()).collect(), ..Default::default() });
+            run.preload("paper_search", serde_json::json!({}), missing);
+        } else if profile == AgentProfile::Papers && !plan && self.web.is_some() && (!follow_up || crate::papers::asks_to_search(task)) {
+            use chrono::Datelike;
+            let from = crate::papers::from_year(task, chrono::Local::now().year());
+            run.begin("paper_search", &from.map(|y| format!("\"from_year\": {y}, ")).unwrap_or_default());
         }
         if let Some((step, answer)) = ready {
             run.prepare(step, answer);
         }
 
         self.run_agent(&name, &user, run, None, started)
+    }
+
+    /// Відповідь, яку склав сам сервер, без моделі.
+    #[allow(clippy::too_many_arguments)]
+    fn direct_reply(
+        &self, user: &str, profile: crate::agent::AgentProfile, tool: &str, args: serde_json::Value, observation: String, answer: String,
+        log: Option<String>, ok: bool, started: Instant,
+    ) -> AgentReply {
+        let millis = started.elapsed().as_millis();
+        AgentReply {
+            profile,
+            helper: profile.label(),
+            run_id: format!("{}-{user}", now_ms()),
+            turn_id: None,
+            status: if ok { AgentStatus::Answered } else { AgentStatus::Error },
+            answer,
+            steps: vec![AgentStep::local(tool, args, observation, log, ok, millis)],
+            pending: None,
+            resumable: false,
+            reminders: self.tasks(user).reminders,
+            generated_tokens: 0,
+            generation_millis: 0,
+            tokens_per_second: None,
+            millis,
+            model: None,
+            web: None,
+            verification: None,
+            changed_files: vec![],
+        }
     }
 
     /// Чат і агент мають спільну історію, тож після роботи агента можна далі розмовляти про неї.
@@ -1969,7 +2066,7 @@ impl Engine {
         // моделі не можуть загубити дозволену дію.
         if let Some(approve) = decision {
             let sess = self.session(user);
-            let mut env = tool_env(&dir, &mut sess.memory, web.as_deref(), acfg.code.as_ref(), Some(journal.clone()));
+            let mut env = tool_env(&dir, user, &mut sess.memory, web.as_deref(), acfg.code.as_ref(), Some(journal.clone()));
             let action = Instant::now();
             run.resolve_pending(&mut env, approve)?;
             run.active_time += action.elapsed();
@@ -2080,7 +2177,7 @@ impl Engine {
         self.evict_idle_kv(user);
         let sess = self.session(user);
         sess.kv_used = Instant::now();
-        let mut env = tool_env(&dir, &mut sess.memory, web, acfg.code.as_ref(), Some(Journal::new(&dir, &run.id)));
+        let mut env = tool_env(&dir, user, &mut sess.memory, web, acfg.code.as_ref(), Some(Journal::new(&dir, &run.id)));
         let workspace_evidence = if run.steps.is_empty() && run.messages[1].1 == run.task {
             env.code.and_then(|code| crate::agent::workspace_tasks::evidence(code, &run.task))
         } else {
@@ -2122,6 +2219,11 @@ impl Engine {
         Ok(match self.invoke_agent_tool(&user, tool, args, true)? {
             ToolOutcome::Done(s) => s,
             ToolOutcome::Found(hits) => tools::found_text(&hits),
+            ToolOutcome::Papers(mut found) => {
+                found.papers.iter_mut().zip(1..).for_each(|(paper, number)| paper.number = number);
+                crate::papers::save(&Self::papers_path(&self.cfg.agent.dir, &user), &found.papers)?;
+                crate::papers::listing(&found.query, &found.papers)
+            }
             ToolOutcome::Report(report) => report.summary,
             ToolOutcome::NeedsConfirm(d) => d,
             ToolOutcome::NeedsBatchConfirm(batch) => batch.preview,
@@ -2140,7 +2242,7 @@ impl Engine {
         let dir = self.agent_dir(user);
         let mem_path = self.memory_path(user);
         let sess = self.session(user);
-        let mut env = tool_env(&dir, &mut sess.memory, web.as_deref(), code.as_ref(), None);
+        let mut env = tool_env(&dir, user, &mut sess.memory, web.as_deref(), code.as_ref(), None);
         let out = run_tool(&mut env, tool, args, confirmed)?;
         sess.memory.save(&mem_path)?;
         Ok(out)
@@ -2169,6 +2271,7 @@ impl Engine {
 /// Середовище інструментів користувача; `dir` — його тека агента.
 fn tool_env<'a>(
     dir: &std::path::Path,
+    user: &str,
     memory: &'a mut MemoryStore,
     web: Option<&'a WebClient>,
     code: Option<&'a crate::agent::code::CodeConfig>,
@@ -2180,6 +2283,7 @@ fn tool_env<'a>(
         sandbox: dir.join("files"),
         documents: dir.join("docs"),
         tasks_path: dir.join("tasks.json"),
+        papers: dir.join("papers").join(format!("{user}.json")),
         now: chrono::Local::now(),
         code,
         journal,
