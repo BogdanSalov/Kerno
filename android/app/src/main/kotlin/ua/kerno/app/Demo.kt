@@ -108,7 +108,10 @@ object Demo {
 
     private fun chat(body: JSONObject, pause: (Long) -> Unit) = sequence {
         val text = answers[(asked.merge(body.optString("user_id"), 1, Int::plus)!! - 1) % answers.size]
-        pause(700)
+        for (progress in listOf("…", " · 35%", " · 70%")) {
+            yield(stage("Читаю запит$progress"))
+            pause(300)
+        }
         var end = 0
         while (end < text.length) {
             end = text.indexOf(' ', end + 1).takeIf { it > 0 } ?: text.length

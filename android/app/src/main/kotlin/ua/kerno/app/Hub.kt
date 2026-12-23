@@ -272,18 +272,22 @@ class Hub(private val context: Context) {
     // ---------- Запити ----------
 
     /** Чи вистачить звичайної відповіді, чи потрібен агент, вирішує сервер. */
-    fun send(chat: Chat, text: String) {
+    fun send(chat: Chat, text: String, replaces: List<String> = emptyList(), again: Boolean = false) {
         if (chat.busy) return
         uploads.removeAll { !it.running }
         listener?.uploadsChanged()
-        chat.messages += Message(true, text)
         val reply = Message(false)
+        // Попередня заміна могла не дійти до сервера.
+        reply.replaces = chat.messages.lastOrNull()?.replaces.orEmpty() + replaces
+        chat.messages.lastOrNull()?.replaces = emptyList()
+        chat.messages += Message(true, text)
         chat.messages += reply
         chat.titleFrom(text)
         chat.draft = ""
         chat.updated = System.currentTimeMillis()
         val body = JSONObject().put("user_id", userId(chat)).put("message", text).put("model", chat.model)
             .put("web_search", chat.web && webAvailable).put("workspace", chat.workspace)
+            .put("replaces", JSONArray(reply.replaces))
         val client = current()
         val call = Call()
         reply.live = true
@@ -300,7 +304,7 @@ class Hub(private val context: Context) {
             Unit
         }
         background({
-            val route = client.route(body)
+            val route = if (again) Route(null) else client.route(body)
             route to route.repo?.let { client.createProject(it, call, update) }
         }) { result ->
             // Поки сервер вирішував, повідомлення зупинили або чат видалили.
@@ -363,8 +367,20 @@ class Hub(private val context: Context) {
     /** Надіслати останнє повідомлення ще раз, коли воно завершилося помилкою. */
     fun retry(chat: Chat) {
         val question = chat.messages.dropLast(1).lastOrNull()?.takeIf { it.mine && !chat.busy } ?: return
-        repeat(2) { chat.messages.removeAt(chat.messages.lastIndex) }
-        send(chat, question.text)
+        send(chat, question.text, chat.cut(chat.messages.size - 2))
+    }
+
+    /** Замінює повідомлення виправленим; розмова після нього починається заново. */
+    fun edit(chat: Chat, message: Message, text: String) {
+        val at = chat.messages.indexOf(message)
+        if (at < 0 || chat.busy) return
+        send(chat, text, chat.cut(at))
+    }
+
+    /** Просить іншу відповідь на останнє запитання. */
+    fun again(chat: Chat) {
+        val question = chat.messages.dropLast(1).lastOrNull()?.takeIf { it.mine && !chat.busy } ?: return
+        send(chat, question.text, chat.cut(chat.messages.size - 2), again = true)
     }
 
     /** Знову стежити за запитом, відстеження якого припинили. */

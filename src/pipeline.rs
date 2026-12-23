@@ -278,6 +278,8 @@ struct UserSession {
     chat_history: Vec<(String, String)>,
     /// Скільки записів спільної історії вже враховано в стані гібрида.
     hybrid_history_len: usize,
+    /// Попросили іншу відповідь на те саме запитання: наступна пишеться з більшою випадковістю.
+    vary: bool,
     /// Кеш K/V окремо для кожної моделі (ключ — ім'я моделі).
     hf_kv: HashMap<String, HfState>,
     /// Кеш K/V draft-моделі (speculative decoding) для кожної моделі.
@@ -643,6 +645,7 @@ impl Engine {
                 pending: None,
                 chat_history: vec![],
                 hybrid_history_len: 0,
+                vary: false,
                 hf_kv: HashMap::new(),
                 hf_draft_kv: HashMap::new(),
                 hf_rng: Rng::new(
@@ -878,6 +881,10 @@ impl Engine {
 
     /// Модель зі слота (довантажується за потреби; кеші K/V вивантажених моделей скидаються).
     fn acquire(&mut self, idx: usize) -> anyhow::Result<Arc<HfBundle>> {
+        let slot = &self.pool.slots[idx];
+        if slot.bundle.is_none() {
+            crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Завантажується модель {}…", slot.name)}));
+        }
         let (b, evicted) = self.pool.acquire(idx)?;
         for name in evicted {
             self.agent_vocab.remove(&name);
@@ -1226,6 +1233,10 @@ impl Engine {
         let log = self.sessions.clone();
         let sess = self.session(&user);
         sess.kv_used = Instant::now();
+        let mut sampling = hf.opts.sampling.clone();
+        if std::mem::take(&mut sess.vary) {
+            sampling.temperature = sampling.temperature.max(0.8);
+        }
 
         let complex = r.complexity == Complexity::Complex;
         let recalled = sess.memory.retrieve(message, cfg.recall_k);
@@ -1306,7 +1317,7 @@ impl Engine {
         history.drain(..removed);
         sess.hybrid_history_len = sess.hybrid_history_len.saturating_sub(removed);
         let t_prefill = Instant::now();
-        let (logits, lcp) = hf.model.prefill_checked(state, &ids, lora_ref, |_, _| crate::progress::check())?;
+        let (logits, lcp) = hf.model.prefill_checked(state, &ids, lora_ref, crate::progress::reading("Читаю запит"))?;
         let prefill_millis = t_prefill.elapsed().as_millis();
         let t_gen = Instant::now();
         // Speculative decoding, якщо є draft-модель (з LoRA — теж: перевіряє адаптована модель).
@@ -1336,7 +1347,7 @@ impl Engine {
                 .map(|(model, state)| crate::hf_spec::Draft { model, state }),
             logits,
             &crate::hf_spec::GenParams {
-                sampling: &hf.opts.sampling,
+                sampling: &sampling,
                 stop: &hf.tok.stop,
                 max_new,
                 max_ctx,
@@ -1391,8 +1402,7 @@ impl Engine {
                 if ids.len() + max_new > max_ctx {
                     return None;
                 }
-                crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":"Модель читає помилки в коді…"}));
-                let (logits, _) = hf.model.prefill_checked(state, &ids, lora_ref, |_, _| crate::progress::check()).ok()?;
+                let (logits, _) = hf.model.prefill_checked(state, &ids, lora_ref, crate::progress::reading("Модель читає помилки в коді")).ok()?;
                 crate::progress::decoder(|| {
                     let (hf, shown) = (Arc::clone(&hf_arc), shown.clone());
                     Box::new(move |ids| format!("{shown}{}", hf.tok.decode(ids).trim_end_matches('\u{FFFD}')))
@@ -1877,6 +1887,33 @@ impl Engine {
         trim_chat_history(sess);
     }
 
+    /// Забуває повідомлення `replaces` (найдавніше першим) разом із відповідями: замість них буде `message`.
+    /// Клієнт не знає, які з них дійшли до історії (зупинені й помилкові — ні), тож зайві пропускаються.
+    pub fn rewind(&mut self, user_id: &str, replaces: &[String], message: &str) {
+        let Some(first) = replaces.first() else { return };
+        let user = sanitize_user(user_id);
+        let saved = self.saved_run_path(&user);
+        let sess = self.session(&user);
+        for text in replaces.iter().rev() {
+            if sess.chat_history.iter().rev().nth(1).is_some_and(|(role, asked)| role == "user" && asked == text) {
+                sess.chat_history.truncate(sess.chat_history.len() - 2);
+            }
+        }
+        sess.vary = first == message;
+        if sess.hybrid_history_len > sess.chat_history.len() {
+            // Стан SSM не можна вкоротити: гібрид прочитає решту історії заново.
+            sess.ts = sess.target.new_state();
+            sess.ds = sess.draft.new_state();
+            sess.pending = None;
+            sess.hybrid_history_len = 0;
+        }
+        if sess.agent_run.as_ref().is_some_and(|run| replaces.contains(&run.task)) {
+            sess.agent_run = None;
+            sess.agent_model = None;
+            SavedRun::remove(&saved);
+        }
+    }
+
     /// Рішення користувача щодо небезпечної дії: виконати чи ні, і продовжити завдання.
     pub fn agent_confirm(
         &mut self,
@@ -2069,9 +2106,6 @@ impl Engine {
     ) -> anyhow::Result<AgentStatus> {
         // Після перезапуску вибраної моделі ще немає в пулі.
         let idx = self.named_slot(name)?;
-        if self.pool.slots[idx].bundle.is_none() {
-            crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":format!("Завантажується модель {name}…")}));
-        }
         let hf_arc = self.acquire(idx)?;
         let hf = &*hf_arc;
         let lora = self.user_lora(user, name, hf);

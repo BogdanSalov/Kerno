@@ -446,6 +446,10 @@ struct ChatReq {
     /// Ключ, за яким клієнт знайде завдання агента або відповідь чату після обриву зв'язку.
     #[serde(default)]
     request_id: Option<String>,
+    /// Попередні повідомлення користувача, найдавніше першим, які це замінює: він виправив
+    /// перше з них або попросив іншу відповідь. Розмова повертається до моменту перед ними.
+    #[serde(default)]
+    replaces: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -536,11 +540,15 @@ async fn chat(
     // Без ключа знайти її не можна, і закрите з'єднання означає «Стоп».
     if req.request_id.is_some() {
         let job = jobs.start(jobs::Kind::Chat, e, &req.user_id.clone(), msg.clone(), req.request_id.clone(), move |e| {
+            e.rewind(&req.user_id, &req.replaces, &msg);
             e.chat_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, req.web_search)
         })?;
         return Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?);
     }
-    reply_with_progress(&headers, e, move |e| e.chat_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, req.web_search)).await
+    reply_with_progress(&headers, e, move |e| {
+        e.rewind(&req.user_id, &req.replaces, &msg);
+        e.chat_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, req.web_search)
+    }).await
 }
 
 async fn end_session(
@@ -864,6 +872,7 @@ async fn agent(
         if let Some(ws) = ws {
             e.set_workspace(&req.user_id, ws);
         }
+        e.rewind(&req.user_id, &req.replaces, &msg);
         e.agent_dispatched(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), profile, req.web_search, dispatched)
     })?;
     Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?)

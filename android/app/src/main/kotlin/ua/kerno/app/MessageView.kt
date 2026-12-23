@@ -14,29 +14,33 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import org.json.JSONObject
 
-/** Шматок відповіді: звичайний текст або блок коду між ```. */
-data class Block(val text: String, val code: Boolean)
+/** Шматок відповіді: звичайний текст або блок коду між ``` (`lang` — мова з першого рядка). */
+data class Block(val text: String, val code: Boolean, val lang: String = "")
 
 fun blocks(text: String): List<Block> {
     val out = mutableListOf<Block>()
     val lines = mutableListOf<String>()
     var code = false
+    var lang = ""
     fun flush() {
         val body = lines.joinToString("\n").let { if (code) it.trimEnd() else it.trim() }
-        if (body.isNotEmpty()) out += Block(body, code)
+        if (body.isNotEmpty()) out += Block(body, code, if (code) lang else "")
         lines.clear()
     }
     for (line in text.lines()) {
         if (line.trimStart().startsWith("```")) {
             flush()
             code = !code
+            lang = line.trim().trim('`').trim()
         } else lines += line
     }
     flush()
     return out
 }
 
-class MessageView(private val activity: MainActivity, private val chat: Chat, val message: Message, private val last: Boolean) {
+class MessageView(
+    private val activity: MainActivity, private val chat: Chat, val message: Message, private val last: Boolean, private val edit: (Message) -> Unit,
+) {
     private val hub = activity.hub
     private val stage = activity.label("", 14, R.color.muted)
     private val answer = activity.label("", 16)
@@ -48,8 +52,11 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
     val view: View = if (message.mine) question() else reply()
 
     private fun question() = activity.row {
-        gravity = Gravity.END
-        setPadding(context.dp(40), 0, 0, 0)
+        gravity = Gravity.END or Gravity.TOP
+        put(context.iconButton(R.drawable.ic_edit, "Виправити повідомлення", R.color.muted) { edit(message) }.apply {
+            // Поки Kerno відповідає, місце лишається, щоб текст не стрибав.
+            visibility = if (chat.busy) View.INVISIBLE else View.VISIBLE
+        }, context.dp(48), context.dp(48))
         put(context.label(message.text, 16).apply {
             setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
             background = context.shape(R.color.user_bubble, 16)
@@ -69,7 +76,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
             return@column
         }
         val status = STATUS[message.status]
-        blocks(message.text).forEachIndexed { i, block -> put(if (block.code) code(block.text) else prose(block.text), top = if (i == 0) 0 else 8) }
+        blocks(message.text).forEachIndexed { i, block -> put(if (block.code) code(colored(block)) else prose(block.text), top = if (i == 0) 0 else 8) }
         if (message.text.isEmpty() && message.error == null && status == null && message.pending == null) {
             put(context.label("(порожня відповідь)", 16, R.color.muted))
         }
@@ -144,6 +151,22 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         setOnClickListener { click() }
     }
 
+    private fun colored(block: Block): CharSequence {
+        if (block.lang == "diff") return diff(block.text)
+        val out = SpannableStringBuilder(block.text)
+        for (token in highlight(block.text, block.lang)) {
+            val color = when (token.kind) {
+                Kind.KEYWORD -> R.color.keyword
+                Kind.STR -> R.color.ok
+                Kind.COMMENT -> R.color.muted
+                Kind.NUMBER -> R.color.warn
+                Kind.NAME -> R.color.accent
+            }
+            out.setSpan(ForegroundColorSpan(activity.getColor(color)), token.start, token.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return out
+    }
+
     /** Рядки diff: додане зеленим, видалене червоним. */
     private fun diff(text: String): CharSequence {
         val out = SpannableStringBuilder(text)
@@ -183,6 +206,8 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
         message.detached -> activity.button("Підключитися знову", primary = true) { hub.reattach(chat, message) }
         message.resumable -> activity.button("Продовжити", primary = true) { hub.resume(chat, message) }
         message.error != null && message.steps.length() == 0 -> activity.button("Повторити") { hub.retry(chat) }
+        // Агент міг уже щось змінити, тож заново виконується лише звичайна відповідь.
+        !message.agent && message.turnId != null -> link("Відповісти інакше") { hub.again(chat) }.apply { setPadding(0, 0, 0, 0) }
         else -> null
     }
 

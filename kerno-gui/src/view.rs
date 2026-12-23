@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::api::{self, Client, Event, Feedback};
 use crate::text::{diff, duration, fmt_num, human_size, rich_text, Step};
 use crate::theme::{dot, palette, quiet, working};
-use crate::{now, project_name, App, Bot, Chat, ChatState, Conn, Dialog, Drawer, Msg, Project, SideTab};
+use crate::{now, project_name, App, Bot, Chat, ChatState, Conn, Dialog, Drawer, Editing, Msg, Project, SideTab};
 
 /// Найбільша ширина розмови: довші рядки важко читати.
 const COLUMN: f32 = 820.0;
@@ -31,6 +31,10 @@ enum Action {
     Resume(String),
     Undo(String, Vec<String>),
     Retry,
+    /// Інша відповідь на те саме запитання.
+    Again,
+    /// Виправити це повідомлення користувача.
+    Edit,
 }
 
 impl App {
@@ -215,16 +219,21 @@ impl App {
                     example = welcome(ui, chat);
                 }
                 let busy = chat.busy;
+                let last = chat.log.len().saturating_sub(1);
                 for (idx, m) in chat.log.iter_mut().enumerate() {
                     match m {
-                        Msg::User(t) => user_message(ui, t),
+                        Msg::User(t) => {
+                            if user_message(ui, t, !busy) {
+                                action = Some((idx, Action::Edit));
+                            }
+                        }
                         Msg::Sys(t) => {
                             ui.vertical_centered(|ui| ui.add(egui::Label::new(RichText::new(t.as_str()).small().weak()).wrap()));
                         }
                         Msg::Bot(b) => {
                             // Окремий id: блоки з'являються й зникають, а розгорнуте має лишатися розгорнутим.
                             ui.push_id(idx, |ui| {
-                                if let Some(chosen) = bot_message(ui, b, idx, busy) {
+                                if let Some(chosen) = bot_message(ui, b, idx, busy, idx == last) {
                                     action = Some((idx, chosen));
                                 }
                             });
@@ -243,6 +252,8 @@ impl App {
             Some((idx, Action::Resume(run_id))) => self.resume_agent(&ctx, idx, run_id),
             Some((idx, Action::Undo(run_id, files))) => self.dialog = Some(Dialog::Undo { idx, run_id, files }),
             Some((idx, Action::Retry)) => self.retry(&ctx, idx),
+            Some((idx, Action::Again)) => self.answer_again(&ctx, idx),
+            Some((idx, Action::Edit)) => self.edit(&ctx, idx),
             None => {}
         }
     }
@@ -253,6 +264,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let p = palette(ui);
         self.queue(ui);
+        self.editing(ui);
         egui::Frame::new().fill(p.side).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(12.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             let id = input_id();
             let focused = ui.memory(|m| m.has_focus(id));
@@ -318,6 +330,49 @@ impl App {
         egui::TextEdit::store_state(ctx, input_id(), state);
         self.cur().input = text;
         self.focus_input = true;
+    }
+
+    /// Повертає повідомлення в поле вводу, щоб його виправити.
+    fn edit(&mut self, ctx: &egui::Context, idx: usize) {
+        let chat = self.cur();
+        let Some(Msg::User(text)) = chat.log.get(idx) else { return };
+        let text = text.clone();
+        let draft = chat.editing.take().map_or_else(|| std::mem::take(&mut chat.input), |e| e.draft);
+        chat.editing = Some(Editing { idx, draft });
+        self.fill_input(ctx, text);
+    }
+
+    fn cancel_edit(&mut self) {
+        let chat = self.cur();
+        if let Some(editing) = chat.editing.take() {
+            chat.input = editing.draft;
+            self.focus_input = true;
+        }
+    }
+
+    /// Нагадує, яке повідомлення виправляють і що станеться з розмовою після нього.
+    fn editing(&mut self, ui: &mut egui::Ui) {
+        let chat = self.cur();
+        let Some(editing) = &chat.editing else { return };
+        let after = &chat.log[(editing.idx + 1).min(chat.log.len())..];
+        let mut text = String::from(if after.iter().any(|m| matches!(m, Msg::User(_))) {
+            "Виправляєте повідомлення: відповідь і вся розмова після нього зникнуть."
+        } else {
+            "Виправляєте повідомлення: відповідь на нього зміниться."
+        });
+        if after.iter().any(|m| matches!(m, Msg::Bot(b) if b.undo.is_some())) {
+            text.push_str(" Зміни у файлах лишаться.");
+        }
+        let mut cancel = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                cancel |= quiet(ui, "✖", "Не виправляти (Esc)").clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(text).small().color(palette(ui).warn)).wrap()));
+            });
+        });
+        if cancel {
+            self.cancel_edit();
+        }
     }
 
     /// Повідомлення, що чекають своєї черги.
@@ -849,6 +904,7 @@ impl App {
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "надіслати або поставити в чергу"),
     ("Shift+Enter", "новий рядок"),
+    ("Esc", "не виправляти повідомлення"),
     ("⬆", "попередній запит (у порожньому полі)"),
     ("Ctrl+N", "новий чат"),
     ("Ctrl+K", "пошук чатів"),
@@ -964,22 +1020,30 @@ fn welcome(ui: &mut egui::Ui, chat: &Chat) -> Option<String> {
     chosen
 }
 
-fn user_message(ui: &mut egui::Ui, text: &str) {
+/// Повертає true, коли повідомлення хочуть виправити.
+fn user_message(ui: &mut egui::Ui, text: &str, editable: bool) -> bool {
     let p = palette(ui);
     let max = ui.available_width() * 0.8 - 24.0;
     let font = egui::TextStyle::Body.resolve(ui.style());
     let width = ui.painter().layout(text.to_owned(), font, p.strong, max).size().x;
     let width = width.min(max).ceil() + 1.0;
+    let mut edit = false;
     ui.horizontal_top(|ui| {
-        ui.add_space((ui.available_width() - width - 24.0 - ui.spacing().item_spacing.x).max(0.0));
+        let button = 28.0;
+        ui.add_space((ui.available_width() - width - 24.0 - button - ui.spacing().item_spacing.x * 2.0).max(0.0));
+        ui.add_enabled_ui(editable, |ui| {
+            let label = RichText::new("✏").color(p.muted);
+            edit = ui.add_sized([button, button], egui::Button::new(label).frame_when_inactive(false)).on_hover_text("Виправити повідомлення").clicked();
+        });
         egui::Frame::new().fill(p.user).corner_radius(12.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_max_width(width);
             ui.add(egui::Label::new(RichText::new(text).color(p.strong)).wrap().selectable(true));
         });
     });
+    edit
 }
 
-fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option<Action> {
+fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool, last: bool) -> Option<Action> {
     let p = palette(ui);
     let running = b.running();
     let mut action = None;
@@ -1057,6 +1121,10 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
         }
         if !b.error && !b.text.is_empty() && quiet(ui, RichText::new("Копіювати").small(), "Копіювати відповідь").clicked() {
             ui.ctx().copy_text(b.text.clone());
+        }
+        // Агент міг уже щось змінити, тож заново виконується лише звичайна відповідь.
+        if last && b.plain && b.turn_id.is_some() && quiet(ui, RichText::new("Відповісти інакше").small(), "Написати іншу відповідь замість цієї").clicked() {
+            action = Some(Action::Again);
         }
         if let Some(turn) = &b.turn_id {
             for (rating, icon, tip) in [(1, "👍", "Добра відповідь: використати для донавчання"), (-1, "👎", "Погана відповідь: не вчитися на ній")] {
@@ -1253,9 +1321,9 @@ mod tests {
             frame(&ctx, width, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     column(ui, |ui| {
-                        user_message(ui, &long);
+                        user_message(ui, &long, true);
                         let mut b = Bot { text: long.clone(), steps: vec![format!("1. 💭 {long}\n   🔧 run {{}}\n   → {long}")], ..Default::default() };
-                        bot_message(ui, &mut b, 0, false);
+                        bot_message(ui, &mut b, 0, false, true);
                         right = ui.min_rect().right();
                         assert!(ui.min_rect().width() <= COLUMN + 1.0);
                     });
@@ -1271,7 +1339,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame(&ctx, 300.0, |_| {});
         let font = egui::FontId::proportional(14.0);
-        let missing: Vec<_> = ["☰", "…", "⚙", "✖", "■", "⏷", "🛠", "📁", "📎", "👍", "👎", "•", "⬆", "·"]
+        let missing: Vec<_> = ["☰", "…", "⚙", "✖", "■", "⏷", "🛠", "📁", "📎", "✏", "👍", "👎", "•", "⬆", "·"]
             .into_iter()
             .filter(|icon| !ctx.fonts_mut(|f| f.has_glyphs(&font, icon)))
             .collect();
