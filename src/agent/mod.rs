@@ -732,7 +732,7 @@ impl AgentRun {
         removed.sort();
         removed.dedup();
         (!removed.is_empty() && removed.len() <= 6 && old.chars().count() + new.chars().count() <= MAX_CHANGE).then(|| format!(
-            "\nThe file now has:\n{new}\nNo longer there: {}. Put back what the task still needs; if nothing, answer.", removed.join(", ")
+            "\nNo longer in this fragment: {}. If the task still needs any of them, read the file and put it back; otherwise answer.", removed.join(", ")
         ))
     }
 
@@ -2617,7 +2617,7 @@ mod tests {
             assert_eq!(run.steps[0].observation.as_deref(), Some("Записано slug.py"));
             run.messages.pop().unwrap().1
         };
-        assert!(edited("return text.lower().replace(a, b)", "return b.join(text.split())").contains("No longer there: lower, replace."));
+        assert!(edited("return text.lower().replace(a, b)", "return b.join(text.split())").contains("No longer in this fragment: lower, replace."));
         assert!(!edited("return a - b", "return a + b").contains("No longer"));
         assert!(!edited("", "x = 1").contains("No longer"));
     }

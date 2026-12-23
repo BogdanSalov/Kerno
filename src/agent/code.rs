@@ -206,7 +206,11 @@ fn edit_text(rel: &str, original: Option<&str>, old: &str, new: &str) -> Result<
     let result = if let Some(text) = original {
         anyhow::ensure!(!old.is_empty(), "файл {rel} уже є. Спочатку викличте code_read з path={rel}, потім code_edit з точним фрагментом old і заміною new");
         let mut matches = text.match_indices(old);
-        let (pos, _) = matches.next().with_context(|| format!("фрагмент old не знайдено в {rel}"))?;
+        let (pos, _) = matches.next().with_context(|| {
+            // Короткий файл дешевше показати одразу, ніж чекати на ще один code_read від моделі.
+            let current = if text.chars().count() <= 800 { format!(". Зараз у файлі:\n{text}") } else { String::new() };
+            format!("фрагмент old не знайдено в {rel}{current}")
+        })?;
         let extra = matches.count();
         anyhow::ensure!(
             extra == 0,
