@@ -4,6 +4,8 @@
 #   ./autostart.sh --lan       те саме з параметрами сервера; вони збережуться
 #   ./autostart.sh --status    чи працює, адреса й код для телефона
 #   ./autostart.sh --remove    вимкнути
+#   ./autostart.sh --headless  комп'ютер без монітора: не засинає, і його можна перезавантажити здалеку (потрібен sudo)
+#   ./autostart.sh --headless-off   повернути звичайний сон і заборонити перезавантаження здалеку
 # Якщо перенесли теку Kerno, запустіть ще раз. Інший порт: KERNO_PORT=8081 ./autostart.sh
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
@@ -33,7 +35,42 @@ systemctl --user show-environment >/dev/null 2>&1 ||
 USER_NAME=$(id -un)
 LINGER_MARK="# linger увімкнув autostart.sh"
 
+# Сон вимикається для всього комп'ютера: на екрані входу та із закритою кришкою запит самого Kerno не діє.
+SLEEP_TARGETS=(sleep.target suspend.target hibernate.target hybrid-sleep.target)
+LOGIND_FILE=/etc/systemd/logind.conf.d/50-kerno.conf
+POLKIT_FILE=/etc/polkit-1/rules.d/50-kerno.rules
+
 case "${1:-}" in
+--headless)
+    echo "Потрібен пароль sudo, щоб змінити системні налаштування живлення."
+    # Служба працює поза сеансом, тож без цього правила systemd не дозволяє їй перезавантаження.
+    # Не install -d: він змінив би права наявної теки, а у Fedora /etc/polkit-1/rules.d навмисно закрита.
+    sudo mkdir -p /etc/polkit-1/rules.d /etc/systemd/logind.conf.d
+    sudo tee "$POLKIT_FILE" >/dev/null <<RULE
+// Створив autostart.sh --headless: Kerno може перезавантажити комп'ютер на вимогу адміністратора.
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.reboot" || action.id == "org.freedesktop.login1.reboot-multiple-sessions") &&
+        subject.user == "$USER_NAME") {
+        return polkit.Result.YES;
+    }
+});
+RULE
+    printf '%s\n' '# Створив autostart.sh --headless' '[Login]' HandleLidSwitch=ignore HandleLidSwitchExternalPower=ignore IdleAction=ignore |
+        sudo tee "$LOGIND_FILE" >/dev/null
+    sudo chmod 644 "$POLKIT_FILE" "$LOGIND_FILE"
+    sudo systemctl mask --quiet "${SLEEP_TARGETS[@]}"
+    sudo systemctl kill -s HUP systemd-logind
+    echo "Готово: комп'ютер не засинає навіть із закритою кришкою, і його можна перезавантажити зі сторінки керування."
+    [ -f "$UNIT" ] || echo "Автозапуск ще не ввімкнено: ./autostart.sh --lan"
+    exit 0
+    ;;
+--headless-off)
+    sudo rm -f "$POLKIT_FILE" "$LOGIND_FILE"
+    sudo systemctl unmask --quiet "${SLEEP_TARGETS[@]}"
+    sudo systemctl kill -s HUP systemd-logind
+    echo "Звичайні налаштування сну повернуто."
+    exit 0
+    ;;
 --remove)
     linger_ours=$(grep -cxF "$LINGER_MARK" "$UNIT" 2>/dev/null || true)
     systemctl --user disable --now "$SERVICE" 2>/dev/null || true

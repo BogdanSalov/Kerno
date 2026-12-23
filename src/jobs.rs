@@ -36,6 +36,7 @@ pub enum Kind {
 
 pub struct Job {
     seq: u64,
+    started: std::time::Instant,
     pub kind: Kind,
     pub task: String,
     /// Ключ, який придумав клієнт: за ним він упізнає своє завдання після обриву зв'язку.
@@ -194,6 +195,31 @@ pub struct Jobs {
     seq: AtomicU64,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     awake: crate::awake::Awake,
+    totals: Arc<Mutex<Totals>>,
+}
+
+/// Підсумок від запуску сервера.
+#[derive(Clone, Default, Serialize)]
+pub struct Totals {
+    pub done: u64,
+    /// Помилки, без зупинених користувачем.
+    pub failed: u64,
+    /// Швидкість останньої відповіді моделі, токенів за секунду.
+    pub speed: Option<f64>,
+}
+
+impl Totals {
+    fn add(&mut self, outcome: &std::result::Result<Value, String>, cancelled: bool) {
+        match outcome {
+            Ok(result) => {
+                self.done += 1;
+                let speed = result["stats"]["tokens_per_second"].as_f64().or(result["tokens_per_second"].as_f64());
+                self.speed = speed.or(self.speed);
+            }
+            Err(_) if cancelled => {}
+            Err(_) => self.failed += 1,
+        }
+    }
 }
 
 impl Jobs {
@@ -204,6 +230,22 @@ impl Jobs {
     /// Скільки завдань зараз виконується або чекає в черзі.
     pub fn active(&self) -> usize {
         self.lock().values().filter(|job| job.active()).count()
+    }
+
+    pub fn totals(&self) -> Totals {
+        self.totals.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// Незавершені завдання для сторінки керування, найдавніші першими.
+    pub fn list(&self) -> Vec<Value> {
+        let mut active: Vec<_> = self.lock().iter().filter(|(_, job)| job.active()).map(|(key, job)| (key.clone(), job.clone())).collect();
+        active.sort_by_key(|(_, job)| job.seq);
+        active.into_iter().map(|(key, job)| json!({
+            "user_id": key,
+            "chat": job.kind == Kind::Chat,
+            "task": job.task.chars().take(120).collect::<String>(),
+            "seconds": job.started.elapsed().as_secs(),
+        })).collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<Job>>> {
@@ -279,6 +321,7 @@ impl Jobs {
         let key = sanitize_user(user_id);
         let job = Arc::new(Job {
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            started: std::time::Instant::now(),
             kind,
             task,
             request_id,
@@ -302,6 +345,7 @@ impl Jobs {
         }
         let worker = job.clone();
         let awake = self.awake.hold();
+        let totals = self.totals.clone();
         tokio::spawn(async move {
             let _awake = awake;
             if engine.try_lock().is_err() {
@@ -323,13 +367,15 @@ impl Jobs {
                     || run(&mut guard),
                 )
             }).await;
-            worker.finish(match result {
+            let outcome = match result {
                 Ok(Ok(reply)) => serde_json::to_value(reply).map_err(|e| e.to_string()),
                 // Користувач сам натиснув «Стоп» ще до першого слова: це не помилка моделі.
                 Ok(Err(_)) if kind == Kind::Chat && worker.cancel.load(Ordering::SeqCst) => Err(STOPPED.into()),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(error) => Err(format!("завдання аварійно завершилося: {error}")),
-            });
+            };
+            totals.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).add(&outcome, worker.cancel.load(Ordering::SeqCst));
+            worker.finish(outcome);
         });
         Ok(job)
     }
@@ -409,6 +455,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(job.active(), "обрив зв'язку не зупиняє завдання");
         assert_eq!(jobs.active(), 1);
+        assert_eq!((&jobs.list()[0]["user_id"], &jobs.list()[0]["task"]), (&json!("u~c"), &json!("task")));
         assert!(jobs.start(Kind::Agent, engine.clone(), "u~c", "again".into(), None, endless).is_err());
 
         // Завдання іншого чату чекає в черзі, і його можна скасувати ще до початку.

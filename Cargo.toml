@@ -59,7 +59,7 @@ rustls = { version = "0.23", default-features = false, features = ["std"] }
 sha2 = "0.10"
 tower-http = { version = "0.7", features = ["cors", "trace"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
 clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 half = { version = "2", features = ["bytemuck"] }

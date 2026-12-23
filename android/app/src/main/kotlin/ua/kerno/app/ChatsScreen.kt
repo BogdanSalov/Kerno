@@ -85,6 +85,7 @@ class ChatsScreen(activity: MainActivity) : Screen(activity) {
     private fun menu(anchor: View) {
         PopupMenu(activity, anchor).apply {
             menu.add("Користувач: ${hub.user}").setOnMenuItemClickListener { editUser(); true }
+            if (!hub.demo) menu.add("Стан сервера").setOnMenuItemClickListener { activity.show(ServerScreen(activity)); true }
             menu.add(if (hub.demo) "Підключити комп'ютер" else "Інший комп'ютер").setOnMenuItemClickListener {
                 hub.disconnect()
                 activity.show(ConnectScreen(activity))

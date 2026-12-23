@@ -7,6 +7,8 @@
 //!   cargo run --release --bin kerno-tools -- hf-lora --model models/mamaylm-4b --user bogdan   # «нічне» донавчання
 //!   cargo run --release --bin kerno-tools -- hf-lora-list --model mamaylm-4b --user bogdan
 //!   cargo run --release --bin kerno-tools -- hf-lora-rollback --model mamaylm-4b --user bogdan --to 0
+//!   ./kerno-tools status                 # стан сервера, що працює на цьому комп'ютері (зручно через SSH)
+//!   ./kerno-tools admin [номер]          # пристрої; з номером: дати права адміністратора (--revoke — забрати)
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -130,6 +132,81 @@ enum Cmd {
         #[arg(long)]
         to: Option<u32>,
     },
+    /// Стан сервера Kerno, що працює на цьому комп'ютері
+    Status {
+        #[arg(short, long, default_value_t = 8080, env = "KERNO_PORT")]
+        port: u16,
+    },
+    /// Пристрої, які мають доступ до сервера, і права адміністратора для них
+    Admin {
+        /// Номер зі списку; без нього команда лише показує пристрої
+        device: Option<usize>,
+        /// Забрати права
+        #[arg(long, requires = "device")]
+        revoke: bool,
+        #[arg(short, long, default_value_t = 8080, env = "KERNO_PORT")]
+        port: u16,
+    },
+}
+
+/// Запит до сервера на цьому ж комп'ютері: код доступу для нього не потрібен.
+fn ask_server(method: reqwest::Method, port: u16, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    let client = reqwest::blocking::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(10)).build()?;
+    let mut request = client.request(method, format!("http://127.0.0.1:{port}{path}"));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().map_err(|_| anyhow::anyhow!("Kerno не відповідає на порту {port}. Він ще завантажує модель або не запущений (./autostart.sh --status)"))?;
+    let ok = response.status().is_success();
+    let value: serde_json::Value = response.json()?;
+    anyhow::ensure!(ok, "{}", value["error"].as_str().unwrap_or("сервер відмовив"));
+    Ok(value)
+}
+
+fn show_status(port: u16) -> Result<()> {
+    let s = ask_server(reqwest::Method::GET, port, "/api/admin/status", None)?;
+    let system = &s["system"];
+    let gb = |key: &str| system[key].as_u64().unwrap_or(0) as f64 / (1u64 << 30) as f64;
+    let time = |v: &serde_json::Value| {
+        let minutes = v.as_u64().unwrap_or(0) / 60;
+        format!("{} дн {} год {} хв", minutes / 1440, minutes / 60 % 24, minutes % 60)
+    };
+    println!("{} · Kerno {} працює {}", s["name"].as_str().unwrap_or(""), s["version"].as_str().unwrap_or(""), time(&s["uptime"]));
+    println!("Модель:     {}", s["model"].as_str().unwrap_or("—"));
+    let cpu = system["cpu"].as_f64().map_or("—".into(), |c| format!("{c:.0}%"));
+    println!("Процесор:   {cpu}{}", system["temp"].as_f64().map_or(String::new(), |t| format!(", {t:.0} °C")));
+    println!("Пам'ять:    {:.1} з {:.1} ГБ, Kerno: {:.1} ГБ", gb("mem_total") - gb("mem_available"), gb("mem_total"), gb("process_mem"));
+    println!("Диск:       вільно {:.1} з {:.1} ГБ", gb("disk_free"), gb("disk_total"));
+    if let Some(percent) = system["battery"]["percent"].as_u64() {
+        println!("Батарея:    {percent}%{}", if system["battery"]["on_battery"] == true { ", живлення немає" } else { "" });
+    }
+    println!("Комп'ютер:  увімкнено {}", time(&system["uptime"]));
+    println!("Виконується: {}", s["jobs"].as_array().map_or(0, Vec::len));
+    for warning in s["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
+        println!("⚠ {warning}");
+    }
+    Ok(())
+}
+
+fn admin(port: u16, number: Option<usize>, revoke: bool) -> Result<()> {
+    let mut list = ask_server(reqwest::Method::GET, port, "/api/devices", None)?["devices"].as_array().cloned().unwrap_or_default();
+    list.sort_by_key(|d| d["created"].as_i64());
+    if let Some(number) = number {
+        let device = number.checked_sub(1).and_then(|i| list.get_mut(i)).ok_or_else(|| anyhow::anyhow!("пристрою з номером {number} немає"))?;
+        let path = format!("/api/devices/{}", device["id"].as_str().unwrap_or_default());
+        ask_server(reqwest::Method::PATCH, port, &path, Some(serde_json::json!({ "admin": !revoke })))?;
+        device["admin"] = (!revoke).into();
+    }
+    if list.is_empty() {
+        println!("Жоден пристрій ще не входив. Відкрийте чат на телефоні, введіть код доступу й повторіть.");
+    }
+    for (i, d) in list.iter().enumerate() {
+        println!("{:>3}  {}{}", i + 1, d["name"].as_str().unwrap_or(""), if d["admin"] == true { "  (адміністратор)" } else { "" });
+    }
+    if number.is_none() && !list.is_empty() {
+        println!("Дати права адміністратора: ./kerno-tools admin НОМЕР. Забрати: додайте --revoke.");
+    }
+    Ok(())
 }
 
 fn hf_store(root: PathBuf, model: &str) -> kerno::adapters::AdapterStore {
@@ -173,6 +250,8 @@ fn bytes_for(cfg: &Config, bulk: Precision) -> (usize, usize, usize) {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Status { port } => show_status(port)?,
+        Cmd::Admin { device, revoke, port } => admin(port, device, revoke)?,
         Cmd::Presets {
             out,
             vocab,
