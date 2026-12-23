@@ -59,6 +59,13 @@ pub(crate) fn date(message: &str, now: DateTime<Local>) -> Option<String> {
     (!stated && RELATIVE.iter().any(|w| text.contains(w))).then(|| format!("Зараз {}.\n", crate::agent::tools::now_line(now)))
 }
 
+/// Чи шаблон чату сам додає системний промпт моделі, як у Qwen2.5 («You are Qwen, …»). Модель навчали
+/// саме з ним: Qwen2.5-Coder 7B з правилами замість нього відповідала гірше, тому його лишаємо.
+/// `rendered` — запит з одного короткого повідомлення користувача.
+pub(crate) fn template_has_own(rendered: &str) -> bool {
+    rendered.contains("You are ")
+}
+
 /// Вбудовані правила займають не більше восьмої частини контексту: у малому вони витіснили б сам діалог.
 pub(crate) fn fits(tokens: usize, max_ctx: usize) -> bool {
     tokens <= max_ctx / 8
@@ -73,6 +80,12 @@ mod tests {
         let prompt = chat(["Привіт"]);
         assert!(prompt.starts_with("You are") && !prompt.contains("  "), "{prompt}");
         assert!(fits(250, 4096) && !fits(250, 1024));
+    }
+
+    #[test]
+    fn models_own_system_prompt_is_kept() {
+        assert!(template_has_own("<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n?<|im_end|>\n"));
+        assert!(!template_has_own("<bos><start_of_turn>user\n?<end_of_turn>\n<start_of_turn>model\n"));
     }
 
     #[test]

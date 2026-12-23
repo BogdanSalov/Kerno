@@ -1275,6 +1275,7 @@ impl Engine {
         // Порожній --system вимикає правила.
         let system = match &hf.opts.system {
             Some(own) => Some(own.clone()).filter(|s| !s.trim().is_empty()),
+            None if crate::prompts::template_has_own(&hf.tok.render(&[("user".into(), "?".into())])?) => None,
             None => {
                 let rules = crate::prompts::chat(
                     std::iter::once(message).chain(history.iter().rev().filter(|(role, _)| role == "user").map(|(_, text)| text.as_str())),
