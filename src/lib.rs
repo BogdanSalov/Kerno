@@ -4,6 +4,7 @@
 //! Чат і агент:
 //! - [`pipeline`]: повний цикл обробки запиту, сесії користувачів;
 //! - [`agent`]: агент ReAct з інструментами й constrained decoding;
+//! - `sandbox`: обмеження ядра Linux для програм, які написала модель;
 //! - [`router`]: складність запиту, роль моделі й потреба в інтернеті;
 //! - [`memory`]: довготривала пам'ять (запис, пошук, консолідація, забування);
 //! - [`sessions`]: журнал реплік і відбір прикладів для донавчання;
@@ -51,6 +52,7 @@ pub mod quant;
 mod rank;
 pub mod repos;
 pub mod router;
+mod sandbox;
 pub mod searxng;
 pub mod sessions;
 mod sources;

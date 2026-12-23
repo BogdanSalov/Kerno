@@ -11,6 +11,7 @@ import android.text.style.TypefaceSpan
 import android.view.Gravity
 import android.view.View
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import org.json.JSONObject
 
@@ -74,6 +75,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
             put(context.label("(порожня відповідь)", 16, R.color.muted))
         }
         message.error?.let { put(context.label(it, 15, R.color.error), top = if (message.text.isEmpty()) 0 else 8) }
+        for (i in 0 until message.charts.length()) put(chart(message.charts.optString(i)), top = 10)
         message.note?.let { put(context.label("✓ $it", 14, R.color.muted), top = 6) }
         message.warning?.let { put(context.label("⚠ $it", 14, R.color.warn), top = 6) }
         status?.let { put(context.label("Зупинка: $it", 14, R.color.warn), top = 6) }
@@ -133,6 +135,24 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
             })
         })
         if (copy) put(link("Копіювати") { context.copy(text.toString()) })
+    }
+
+    /** Графік з обчислення; фон білий, як його й намальовано. */
+    private fun chart(path: String) = activity.column {
+        val status = context.label("Завантажую графік…", 14, R.color.muted)
+        put(status)
+        hub.chart(path) { picture ->
+            if (picture == null) {
+                status.text = "⚠ Графік не завантажився"
+                return@chart
+            }
+            removeAllViews()
+            put(ImageView(context).apply {
+                adjustViewBounds = true
+                contentDescription = "Графік"
+                setImageBitmap(picture)
+            })
+        }
     }
 
     private fun link(text: String, click: () -> Unit) = activity.label(text, 14, R.color.accent, bold = true).apply {

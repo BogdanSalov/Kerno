@@ -1,6 +1,8 @@
 package ua.kerno.app
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -497,6 +499,21 @@ class Hub(private val context: Context) {
                 changed(chat)
                 failed(it.message.orEmpty())
             }
+        }
+    }
+
+    /** Графіки відкритих чатів; екран будується заново часто, а файл на сервері не змінюється. */
+    private val charts = object : android.util.LruCache<String, Bitmap>(32 shl 20) {
+        override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+    }
+
+    fun chart(path: String, done: (Bitmap?) -> Unit) {
+        charts.get(path)?.let { return done(it) }
+        val client = current()
+        background({ client.bytes(path).let { BitmapFactory.decodeByteArray(it, 0, it.size) } }) { result ->
+            val picture = result.getOrNull()
+            if (picture != null) charts.put(path, picture)
+            done(picture)
         }
     }
 

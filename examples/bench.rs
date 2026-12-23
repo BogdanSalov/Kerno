@@ -63,6 +63,7 @@ fn main() -> anyhow::Result<()> {
     let tmp = std::env::temp_dir().join(format!("kerno-bench-{}", std::process::id()));
     let mut engine = Engine::new(EngineConfig {
         check_code: true,
+        python: None,
         seed: 42,
         target_precision: Precision::Int8,
         draft: DraftKind::Int4,

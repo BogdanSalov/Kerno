@@ -72,6 +72,8 @@ pub struct EngineConfig {
     pub agent: AgentConfig,
     /// Перевіряти код у відповідях (збирання без запуску) і повертати помилки моделі.
     pub check_code: bool,
+    /// Рахувати програмами на Python, які пише модель (None — вимкнено).
+    pub python: Option<Arc<crate::agent::python::Python>>,
     /// Ролі моделей (розмова / код) і довантаження за потреби.
     pub roles: RolesConfig,
 }
@@ -246,6 +248,9 @@ pub struct ChatReply {
     pub warnings: Vec<String>,
     /// Чим закінчилася перевірка коду у відповіді, якщо все гаразд; помилки йдуть у `warnings`.
     pub notes: Vec<String>,
+    /// Адреси графіків, які побудувала програма обчислення: `/api/charts/<користувач>/<файл>.png`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub charts: Vec<String>,
     pub route: Route,
     pub reasoning_mode: bool,
     pub recalled: Vec<Recalled>,
@@ -1145,6 +1150,7 @@ impl Engine {
             reply,
             warnings,
             notes: vec![],
+            charts: vec![],
             route: r,
             reasoning_mode: complex,
             recalled,
@@ -1189,6 +1195,7 @@ impl Engine {
             reply,
             warnings: vec![],
             notes: vec![],
+            charts: vec![],
             route: route(message),
             reasoning_mode: false,
             recalled: vec![],
@@ -1224,6 +1231,7 @@ impl Engine {
         let cfg = self.cfg.clone();
         let path = self.memory_path(&user);
         let log = self.sessions.clone();
+        let charts_dir = Self::charts_dir(&cfg.agent.dir, &user);
         let sess = self.session(&user);
         sess.kv_used = Instant::now();
 
@@ -1244,13 +1252,19 @@ impl Engine {
             mem_texts.extend(wr.passages.iter().map(|p| p.text.clone()));
             cites = !wr.passages.is_empty();
         }
-        let user_turn = if context.is_empty() {
+        // Знайдене в інтернеті модель має переказати, а не порахувати.
+        let previous = sess.chat_history.last().map(|(_, text)| text.as_str());
+        let python = cfg.python.as_ref().filter(|python| web_result.is_none() && crate::agent::compute::needed(message, previous) && python.available());
+        let mut user_turn = if context.is_empty() {
             message.to_string()
         } else {
             // Прочитане посилання теж замінює номер: сама адреса може коштувати сотні токенів.
             let asked = web_result.as_ref().map_or_else(|| message.to_string(), |wr| sources::links_to_numbers(message, wr));
             format!("{context}\nЗапит: {asked}")
         };
+        if let Some(python) = python {
+            user_turn.push_str(&crate::agent::compute::instructions(python, message));
+        }
 
         let state = sess
             .hf_kv
@@ -1319,8 +1333,14 @@ impl Engine {
         });
         crate::progress::decoder(|| {
             let hf = Arc::clone(&hf_arc);
-            Box::new(move |ids| hf.tok.decode(ids).trim_end_matches('\u{FFFD}').to_owned())
+            let title = if python.is_some() { "⏳ Модель готує обчислення…\n\n" } else { "" };
+            Box::new(move |ids| format!("{title}{}", hf.tok.decode(ids).trim_end_matches('\u{FFFD}')))
         });
+        // Після закритого блоку коду чекати нічого.
+        let complete = |ids: &[u32]| {
+            hf.tok.decode(&ids[ids.len().saturating_sub(4)..]).trim_end().ends_with("```")
+                && !crate::agent::save::code_blocks(&hf.tok.decode(ids)).is_empty()
+        };
         // Перелік джерел складає програма. Якщо модель усе ж узялася його переписувати, далі чекати нічого:
         // кожна адреса — це десятки зайвих токенів.
         const TAIL: usize = 64;
@@ -1342,7 +1362,7 @@ impl Engine {
                 max_ctx,
                 k: cfg.spec_k,
                 adaptive: true,
-                enough: if cites { Some(&listing) } else { None },
+                enough: if cites { Some(&listing) } else if python.is_some() { Some(&complete) } else { None },
             },
             rng,
         );
@@ -1369,32 +1389,27 @@ impl Engine {
         if !spec.finished {
             warnings.push(cut_warning(out.len()));
         }
+        let (mut notes, mut charts) = (Vec::new(), Vec::new());
         // Обірваний або зупинений код перевіряти немає сенсу.
-        let mut notes = Vec::new();
-        if cfg.check_code && spec.finished && !crate::progress::cancelled() {
+        if (cfg.check_code || python.is_some()) && spec.finished && !crate::progress::cancelled() {
             // Той самий початок, що й у першого запиту: інакше губляться правила й кеш K/V.
             let mut msgs: Vec<_> = system.iter().map(|sys| ("system".to_string(), sys.clone())).collect();
             msgs.extend(history.iter().cloned());
             msgs.push(("user".into(), user_turn.clone()));
             msgs.push(("assistant".into(), reply.clone()));
-            let shown = format!("{reply}\n\n⏳ Модель виправляє помилки в коді…\n\n");
             // Виклики інструментів агент робить жадібно; виправлення коду теж не місце для випадковості.
             let sampling = Sampling { temperature: 0.0, repetition_penalty: 1.0, ..hf.opts.sampling.clone() };
-            // Після закритого блоку коду чекати нічого.
-            let complete = |ids: &[u32]| {
-                hf.tok.decode(&ids[ids.len().saturating_sub(4)..]).trim_end().ends_with("```")
-                    && !crate::agent::save::code_blocks(&hf.tok.decode(ids)).is_empty()
-            };
-            let review = crate::agent::code_check::review(&mut reply, message, |request| {
+            // Наступне прохання до моделі в межах цієї відповіді; `shown` — що тим часом бачить людина.
+            let mut ask = |request: &str, reading: &str, shown: &str| {
                 msgs.push(("user".into(), request.to_owned()));
                 let ids = hf.tok.encode(&hf.tok.render(&msgs).ok()?).ok()?;
                 if ids.len() + max_new > max_ctx {
                     return None;
                 }
-                crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":"Модель читає помилки в коді…"}));
+                crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":reading}));
                 let (logits, _) = hf.model.prefill_checked(state, &ids, lora_ref, |_, _| crate::progress::check()).ok()?;
                 crate::progress::decoder(|| {
-                    let (hf, shown) = (Arc::clone(&hf_arc), shown.clone());
+                    let (hf, shown) = (Arc::clone(&hf_arc), shown.to_owned());
                     Box::new(move |ids| format!("{shown}{}", hf.tok.decode(ids).trim_end_matches('\u{FFFD}')))
                 });
                 let started = Instant::now();
@@ -1418,9 +1433,24 @@ impl Engine {
                 let text = hf.tok.decode(&out).trim().to_owned();
                 msgs.push(("assistant".into(), text.clone()));
                 (spec.finished && !crate::progress::cancelled()).then_some(text)
-            });
-            notes = review.notes;
-            warnings.extend(review.warnings);
+            };
+            let solution = python.and_then(|python| crate::agent::compute::solve(python, &reply, |request| {
+                ask(request, "Модель читає помилку в обчисленні…", "⏳ Модель виправляє обчислення…\n\n")
+            }));
+            if let Some(solution) = solution {
+                reply = solution.reply;
+                notes = solution.notes;
+                warnings.extend(solution.warnings);
+                charts = save_charts(&charts_dir, base_user(&user), &solution.charts);
+                if charts.len() < solution.charts.len() {
+                    warnings.push("Графік побудовано, але зберегти його не вдалося.".into());
+                }
+            } else if cfg.check_code {
+                let shown = format!("{reply}\n\n⏳ Модель виправляє помилки в коді…\n\n");
+                let review = crate::agent::code_check::review(&mut reply, message, |request| ask(request, "Модель читає помилки в коді…", &shown));
+                notes = review.notes;
+                warnings.extend(review.warnings);
+            }
         }
         // В історію йде саме повідомлення: факти пам'яті й результати пошуку потрібні лише
         // для поточної відповіді, а інакше вони накопичувалися б у контексті з кожною реплікою.
@@ -1439,6 +1469,7 @@ impl Engine {
             reply,
             warnings,
             notes,
+            charts,
             route: r,
             reasoning_mode: complex,
             recalled,
@@ -1526,7 +1557,7 @@ impl Engine {
             std::fs::remove_file(path)?;
         }
         self.sessions.clear(&user)?;
-        for name in ["runs", "undo"] {
+        for name in ["runs", "undo", "charts"] {
             let dir = self.agent_dir(&user).join(name);
             if dir.exists() {
                 std::fs::remove_dir_all(dir)?;
@@ -1586,6 +1617,11 @@ impl Engine {
     /// Тека з документами, які додав користувач; спільна для його чатів.
     pub fn documents_dir(dir: &std::path::Path, user_id: &str) -> PathBuf {
         dir.join(base_user(&sanitize_user(user_id))).join("docs")
+    }
+
+    /// Графіки з відповідей чату.
+    pub fn charts_dir(dir: &std::path::Path, user_id: &str) -> PathBuf {
+        dir.join(base_user(&sanitize_user(user_id))).join("charts")
     }
 
     fn saved_run_path(&self, user: &str) -> PathBuf {
@@ -2186,6 +2222,17 @@ fn tool_env<'a>(
     }
 }
 
+/// Зберігає графіки й повертає їхні адреси на сервері.
+fn save_charts(dir: &std::path::Path, user: &str, charts: &[Vec<u8>]) -> Vec<String> {
+    let save = |png: &Vec<u8>| -> std::io::Result<String> {
+        std::fs::create_dir_all(dir)?;
+        let name = format!("{:032x}.png", rand::random::<u128>());
+        std::fs::write(dir.join(&name), png)?;
+        Ok(format!("/api/charts/{user}/{name}"))
+    };
+    charts.iter().filter_map(|png| save(png).inspect_err(|e| tracing::warn!("графік не збережено: {e}")).ok()).collect()
+}
+
 fn cut_warning(tokens: usize) -> String {
     format!("Відповідь обірвано на ліміті в {tokens} токенів, тож кінця тексту чи коду бракує. Попросіть продовжити або збільште --hf-max-new і контекст.")
 }
@@ -2224,6 +2271,7 @@ mod tests {
             hf: None,
             agent: AgentConfig { dir: dir.join("agent"), ..Default::default() },
             check_code: true,
+            python: None,
         })
         .unwrap()
     }

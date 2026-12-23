@@ -252,6 +252,17 @@ class Client(
         }
     }
 
+    /** Файл із сервера, наприклад графік. */
+    fun bytes(path: String): ByteArray {
+        val c = connect("GET", path, null, false, null)
+        try {
+            check(c, null)
+            return lossy(null) { c.inputStream.use { it.readBytes() } }
+        } finally {
+            c.disconnect()
+        }
+    }
+
     fun get(path: String, call: Call? = null): JSONObject = json(text("GET", path, call = call))
 
     fun post(path: String, body: JSONObject): JSONObject = json(text("POST", path, body))

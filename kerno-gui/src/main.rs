@@ -68,6 +68,13 @@ enum Msg {
     Bot(Box<Bot>),
 }
 
+/// Графік із відповіді.
+enum Picture {
+    Loading,
+    Ready(egui::TextureHandle),
+    Failed(String),
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Bot {
@@ -84,6 +91,11 @@ struct Bot {
     /// Попередження сервера: відповідь обірвано або запит не вмістився в контекст.
     warnings: Vec<String>,
     notes: Vec<String>,
+    /// Адреси графіків на сервері й самі графіки; після перезапуску програми вони завантажуються знову.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    charts: Vec<String>,
+    #[serde(skip)]
+    pictures: Vec<Picture>,
     rating: i8,
     #[serde(skip)]
     details: bool,
@@ -721,6 +733,18 @@ impl App {
         api::spawn(&self.tx, ctx, move || Event::Undone { chat, idx, res: c.undo(&key, &run_id) });
     }
 
+    fn load_charts(&mut self, ctx: &egui::Context, idx: usize) {
+        let client = self.client.clone();
+        let chat = self.cur();
+        let id = chat.id.clone();
+        let Some(Msg::Bot(b)) = chat.log.get_mut(idx) else { return };
+        b.pictures = b.charts.iter().map(|_| Picture::Loading).collect();
+        for (n, path) in b.charts.clone().into_iter().enumerate() {
+            let (client, chat) = (client.clone(), id.clone());
+            api::spawn(&self.tx, ctx, move || Event::Chart { chat, idx, n, res: client.chart(&path) });
+        }
+    }
+
     fn continue_agent(&mut self, ctx: &egui::Context, idx: usize, path: &'static str, mut body: Value) {
         let chat = self.cur();
         if let Some(Msg::Bot(b)) = chat.log.get_mut(idx) {
@@ -820,6 +844,8 @@ impl App {
                             b.diag = if b.turn_id.is_some() { api::diagnostics(&r) } else { Vec::new() };
                             b.warnings = api::warnings(&r);
                             b.notes = api::notes(&r);
+                            b.charts = api::charts(&r);
+                            b.pictures.clear();
                             success = true;
                         }
                         // Написане до «Стоп» лишається.
@@ -876,6 +902,15 @@ impl App {
                     }
                 }
                 self.finished(ctx, &chat, success);
+            }
+            Event::Chart { chat, idx, n, res } => {
+                let Some(Msg::Bot(b)) = self.chat_by_id(&chat).and_then(|ch| ch.log.get_mut(idx)) else { return };
+                if let Some(picture) = b.pictures.get_mut(n) {
+                    *picture = match res {
+                        Ok(image) => Picture::Ready(ctx.load_texture(format!("chart-{chat}-{idx}-{n}"), image, egui::TextureOptions::LINEAR)),
+                        Err(e) => Picture::Failed(e),
+                    };
+                }
             }
             Event::Undone { chat, idx, res } => {
                 let Some(ch) = self.chat_by_id(&chat) else { return };

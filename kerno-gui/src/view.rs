@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::api::{self, Client, Event, Feedback};
 use crate::text::{diff, duration, fmt_num, human_size, rich_text, Step};
 use crate::theme::{dot, palette, quiet, working};
-use crate::{now, project_name, App, Bot, Chat, ChatState, Conn, Dialog, Drawer, Msg, Project, SideTab};
+use crate::{now, project_name, App, Bot, Chat, ChatState, Conn, Dialog, Drawer, Msg, Picture, Project, SideTab};
 
 /// Найбільша ширина розмови: довші рядки важко читати.
 const COLUMN: f32 = 820.0;
@@ -31,6 +31,8 @@ enum Action {
     Resume(String),
     Undo(String, Vec<String>),
     Retry,
+    /// Завантажити графіки відповіді.
+    Charts,
 }
 
 impl App {
@@ -243,6 +245,7 @@ impl App {
             Some((idx, Action::Resume(run_id))) => self.resume_agent(&ctx, idx, run_id),
             Some((idx, Action::Undo(run_id, files))) => self.dialog = Some(Dialog::Undo { idx, run_id, files }),
             Some((idx, Action::Retry)) => self.retry(&ctx, idx),
+            Some((idx, Action::Charts)) => self.load_charts(&ctx, idx),
             None => {}
         }
     }
@@ -1009,6 +1012,17 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
         ui.add(egui::Label::new(RichText::new(b.text.as_str()).color(p.err)).wrap().selectable(true));
     } else {
         rich_text(ui, &b.text, idx);
+        for picture in &b.pictures {
+            match picture {
+                Picture::Loading => ui.label(RichText::new("Завантажую графік…").weak()),
+                Picture::Ready(texture) => {
+                    // Графік щільніший за екран, щоб підписи були чіткі.
+                    let size = texture.resolution_vec2() / 1.5;
+                    ui.add(egui::Image::new(texture).max_width(ui.available_width().min(size.x)).corner_radius(8.0))
+                }
+                Picture::Failed(error) => ui.label(RichText::new(format!("⚠ Графік не завантажився: {error}")).color(p.warn)),
+            };
+        }
         for note in &b.notes {
             ui.add(egui::Label::new(RichText::new(format!("✓ {note}")).small().weak()).wrap().selectable(true));
         }
@@ -1018,6 +1032,9 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
     }
     if running {
         return None;
+    }
+    if b.pictures.len() != b.charts.len() {
+        action = Some(Action::Charts);
     }
     if b.undone {
         ui.label(RichText::new("Зміни скасовано: файли такі, як були до завдання").color(p.muted));
@@ -1242,6 +1259,24 @@ mod tests {
     fn frame(ctx: &egui::Context, width: f32, add: impl FnMut(&mut egui::Ui)) {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))), ..Default::default() };
         ctx.run_ui(input, add).textures_delta.clear();
+    }
+
+    #[test]
+    fn charts_are_requested_once_and_fit_the_window() {
+        let ctx = egui::Context::default();
+        let picture = ctx.load_texture("chart", egui::ColorImage::filled([1200, 800], egui::Color32::WHITE), Default::default());
+        let mut b = Bot { text: "Графік".into(), charts: vec!["/api/charts/u/1.png".into()], ..Default::default() };
+        for (pictures, asks) in [(vec![], true), (vec![Picture::Loading], false), (vec![Picture::Ready(picture)], false)] {
+            b.pictures = pictures;
+            let mut right = 0.0;
+            frame(&ctx, 400.0, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    assert_eq!(matches!(bot_message(ui, &mut b, 0, false), Some(Action::Charts)), asks);
+                    right = ui.min_rect().right();
+                });
+            });
+            assert!(right <= 400.0, "{right}");
+        }
     }
 
     #[test]

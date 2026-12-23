@@ -29,6 +29,8 @@ class Message(val mine: Boolean, var text: String = "") {
     var warning: String? = null
     /** Підсумок перевірки коду у відповіді. */
     var note: String? = null
+    /** Адреси графіків на сервері. */
+    var charts = JSONArray()
     var tokens = 0
     var millis = 0L
     /** Токенів за секунду; 0 — модель ще не писала або сервер старіший і не повідомляє. */
@@ -100,6 +102,7 @@ class Message(val mine: Boolean, var text: String = "") {
         text = r.optString("reply")
         warning = lines(r.optJSONArray("warnings"))
         note = lines(r.optJSONArray("notes"))
+        charts = r.optJSONArray("charts") ?: JSONArray()
         common(r)
     }
 
@@ -117,7 +120,7 @@ class Message(val mine: Boolean, var text: String = "") {
     }
 
     fun toJson(): JSONObject = JSONObject()
-        .put("mine", mine).put("text", text).put("agent", agent).put("live", live).put("detached", detached).put("warning", warning).put("note", note)
+        .put("mine", mine).put("text", text).put("agent", agent).put("live", live).put("detached", detached).put("warning", warning).put("note", note).put("charts", charts)
         .put("error", error).put("request_id", requestId).put("run_id", runId).put("turn_id", turnId)
         .put("status", status).put("steps", steps).put("pending", pending).put("resumable", resumable)
         .put("rating", rating).put("model", model).put("web", web).put("tokens", tokens).put("millis", millis).put("speed", speed)
@@ -131,6 +134,7 @@ class Message(val mine: Boolean, var text: String = "") {
             error = j.text("error")
             warning = j.text("warning")
             note = j.text("note")
+            charts = j.optJSONArray("charts") ?: JSONArray()
             requestId = j.text("request_id")
             runId = j.text("run_id")
             turnId = j.text("turn_id")

@@ -26,6 +26,7 @@
 //!   GET    /api/agent/job?user_id= завдання або відповідь чату: активні, завершені чи збережені на диску
 //!   POST   /api/agent/tool         {"user_id", "tool", "args": {...}} — викликати інструмент напряму
 //!   GET    /api/files?user_id=     файли користувача; POST ?name= з вмістом у тілі — додати, DELETE ?name= — прибрати
+//!   GET    /api/charts/{user}/{файл} графік із відповіді чату (PNG); адресу дає поле charts
 //!   GET    /api/tasks?user_id=...  задачі користувача й нагадування
 //!   GET    /api/models             моделі з теки models_dir (kerno.toml), активна модель, ролі chat/code
 //!   POST   /api/models/select      {"name": "..."} — завантажити іншу модель на льоту
@@ -291,6 +292,12 @@ struct Args {
     /// Не перевіряти код у відповідях чату компілятором (його лише збирають, програму не запускають)
     #[arg(long)]
     no_code_check: bool,
+    /// Не рахувати програмами на Python: числа у відповідях чату рахуватиме сама модель
+    #[arg(long)]
+    no_python: bool,
+    /// Тека для бібліотек Python, якими рахує чат
+    #[arg(long, default_value = "./data/python")]
+    python_dir: PathBuf,
     /// Не запускати тести проєкту перед відповіддю агента, який змінив код
     #[arg(long)]
     agent_no_verify: bool,
@@ -1377,6 +1384,7 @@ async fn serve(args: Args, boot: Arc<admin::Boot>) -> anyhow::Result<bool> {
     };
     let base_cfg = EngineConfig {
         check_code: !args.no_code_check,
+        python: (!args.no_python).then(|| kerno::agent::python::Python::start(&args.python_dir)),
         roles: kerno::pool::RolesConfig {
             chat_name: String::new(),
             code,
@@ -1563,6 +1571,7 @@ async fn serve(args: Args, boot: Arc<admin::Boot>) -> anyhow::Result<bool> {
         .route("/api/agent/tool", post(agent_tool))
         .route("/api/files", get(files::list).delete(files::remove)
             .post(files::upload).layer(axum::extract::DefaultBodyLimit::max(kerno::agent::docs::MAX_FILE as usize)))
+        .route("/api/charts/{user}/{name}", get(files::chart))
         .route("/api/tasks", get(tasks))
         .route("/api/models", get(list_models))
         .route("/api/models/select", post(select_model))

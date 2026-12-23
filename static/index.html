@@ -44,6 +44,8 @@
   .fb button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
   .fb input { flex:1; min-width:160px; padding:3px 6px; border:1px solid var(--border); border-radius:6px; background:var(--card); }
   .note { margin-top:8px; font-size:13px; opacity:.8; }
+  .chart { display:block; width:fit-content; max-width:100%; margin-top:10px; font-size:13px; }
+  .chart img { display:block; max-width:100%; border-radius:8px; background:#fff; }
   .cut { margin-top:8px; padding:6px 10px; border:1px solid #d9a400; border-radius:8px; font-size:13px; }
   .speed { margin-top:6px; font-size:12.5px; color:var(--muted); font-variant-numeric:tabular-nums; }
   .speed:empty { display:none; }
@@ -461,6 +463,7 @@ function liveChat(box, userId) {
 
 function renderChat(box, r) {
   box.textContent = r.reply || "(порожня відповідь)";
+  for (const path of r.charts || []) box.appendChild(chart(path));
   for (const note of r.notes || []) box.appendChild(el("div", "note", "✓ " + note));
   for (const warning of r.warnings || []) box.appendChild(el("div", "cut", "⚠ " + warning));
   box.appendChild(speedLine(r.stats));
@@ -468,6 +471,23 @@ function renderChat(box, r) {
   // Без turn_id відповіла сама програма: оцінювати й пояснювати роботу моделі нічого.
   if (r.turn_id) box.append(feedbackBar(r.turn_id), details(r));
   loadFacts();
+}
+
+// Графік з обчислення. Файли сервер віддає лише з кодом доступу, тож звичайний <img src> не підходить.
+function chart(path) {
+  const link = el("a", "chart", "Завантажую графік…");
+  request(path).then(async r => {
+    if (!r.ok) throw new Error();
+    link.href = URL.createObjectURL(await r.blob());
+    link.download = "графік.png";
+    link.title = "Зберегти графік";
+    const img = el("img");
+    img.alt = "Графік";
+    img.onload = () => log.scrollTop = log.scrollHeight;
+    img.src = link.href;
+    link.replaceChildren(img);
+  }).catch(() => link.textContent = "⚠ Графік не завантажився");
+  return link;
 }
 
 function details(r) {
