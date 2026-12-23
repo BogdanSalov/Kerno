@@ -479,6 +479,30 @@ fn chat_remembers_what_the_agent_did() {
 }
 
 #[test]
+fn edited_message_replaces_the_old_turns() {
+    let dir = model_dir("rewind");
+    let mut e = engine(&dir, Some(dir.clone()));
+    let texts = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for model in [Some("chat"), Some(kerno::models::BUILTIN)] {
+        // Довжина контексту показує, що саме модель бачила перед відповіддю.
+        let prompt = |r: &kerno::pipeline::ChatReply| r.stats.context_tokens - r.stats.generated_tokens;
+        let alone = prompt(&e.chat_with("alone", "Second question", model).unwrap());
+        e.chat_with("u", "First", model).unwrap();
+        e.chat_with("u", "And one more", model).unwrap();
+        // «lost» завершилося помилкою, тож в історії сервера його немає.
+        e.rewind("u", &texts(&["First", "And one more", "lost"]), "Second question");
+        assert_eq!(prompt(&e.chat_with("u", "Second question", model).unwrap()), alone);
+        e.rewind("u", &texts(&["Second question"]), "Second question");
+        assert_eq!(prompt(&e.chat_with("u", "Second question", model).unwrap()), alone, "інша відповідь на те саме");
+        e.rewind("u", &texts(&["not in history"]), "x");
+        assert!(prompt(&e.chat_with("u", "Second question", model).unwrap()) > alone, "решта розмови лишилася");
+        e.end_session("u").unwrap();
+        e.end_session("alone").unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn switching_backends_retains_chat_history_and_can_reset_it() {
     let dir = model_dir("shared-backend-history");
     let mut e = engine(&dir, Some(dir.clone()));

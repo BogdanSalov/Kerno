@@ -1663,11 +1663,7 @@ impl Llm for HfLlm<'_> {
             );
         };
         let (model, state, lora) = (self.model, &mut *self.state, self.lora);
-        let mut first = Some(model.prefill_checked(state, &ids, lora, |done, total| {
-            crate::progress::check()?;
-            crate::progress::stage(|| format!("Агент читає контекст · {done} з {total} токенів"));
-            Ok(())
-        })?.0);
+        let mut first = Some(model.prefill_checked(state, &ids, lora, crate::progress::reading("Агент читає контекст"))?.0);
         let stop_at = max_ctx;
         crate::progress::writing();
         let started = Instant::now();

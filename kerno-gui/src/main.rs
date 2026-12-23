@@ -9,6 +9,7 @@
 
 mod api;
 mod files;
+mod highlight;
 #[cfg(test)]
 mod test_http;
 mod text;
@@ -125,6 +126,9 @@ struct Bot {
     /// Прапорець, після якого програма не чекає звичайної відповіді. Агент після «Стоп» ще надсилає підсумок.
     #[serde(skip)]
     cancel: Option<Arc<AtomicBool>>,
+    /// Повідомлення, які замінює цей запит, доки сервер не підтвердив, що забув їх.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    replaces: Vec<String>,
 }
 
 impl Bot {
@@ -168,6 +172,9 @@ struct Chat {
     queue: Vec<String>,
     /// Чернетка в полі вводу.
     input: String,
+    /// Повідомлення, яке зараз виправляють у полі вводу.
+    #[serde(skip)]
+    editing: Option<Editing>,
     #[serde(skip)]
     busy: bool,
     /// Результат перевірки workspace сервером: Ok(шлях) або Err(помилка).
@@ -189,10 +196,17 @@ impl Default for Chat {
             updated: 0,
             queue: Vec::new(),
             input: String::new(),
+            editing: None,
             busy: false,
             ws_status: None,
         }
     }
+}
+
+struct Editing {
+    idx: usize,
+    /// Що було в полі вводу до цього.
+    draft: String,
 }
 
 #[derive(Clone)]
@@ -250,6 +264,24 @@ impl Chat {
             return self.updated;
         }
         self.id.strip_prefix('c').and_then(|hex| u64::from_str_radix(hex, 16).ok()).unwrap_or(0) / 1000
+    }
+
+    /// Прибирає повідомлення від `idx` до кінця й повертає тексти, які має забути сервер, найдавніший першим.
+    fn cut(&mut self, idx: usize) -> Vec<String> {
+        let mut texts = Vec::new();
+        for message in self.log.drain(idx..) {
+            match message {
+                Msg::User(text) => texts.push(text),
+                Msg::Bot(b) => {
+                    // Помилкового запиту в історії сервера немає, а попередню заміну він міг ще й не отримати.
+                    let asked = texts.pop().filter(|_| !b.error);
+                    texts.extend(b.replaces);
+                    texts.extend(asked);
+                }
+                Msg::Sys(_) => {}
+            }
+        }
+        texts
     }
 
     fn last_user_text(&self) -> Option<&str> {
@@ -579,34 +611,65 @@ impl App {
         let chat = self.cur();
         if chat.busy {
             chat.queue.push(text);
-        } else {
-            let id = chat.id.clone();
-            self.dispatch(ctx, &id, text);
+            return;
         }
+        let id = chat.id.clone();
+        let replaces = match chat.editing.take() {
+            Some(editing) => {
+                chat.input = editing.draft;
+                chat.cut(editing.idx)
+            }
+            None => Vec::new(),
+        };
+        self.dispatch(ctx, &id, text, replaces);
+    }
+
+    /// Просить іншу відповідь на останнє запитання.
+    fn answer_again(&mut self, ctx: &egui::Context, idx: usize) {
+        let chat = self.cur();
+        let Some(Msg::User(text)) = idx.checked_sub(1).and_then(|i| chat.log.get(i)) else { return };
+        if chat.busy {
+            return;
+        }
+        let (id, text) = (chat.id.clone(), text.clone());
+        chat.editing = None;
+        let replaces = chat.cut(idx - 1);
+        let Some((idx, body)) = self.push(&id, text, replaces) else { return };
+        self.routed(ctx, id, idx, body, Ok(Route::Chat));
     }
 
     /// Показує повідомлення й питає сервер, чи вистачить звичайної відповіді, чи потрібен агент.
-    fn dispatch(&mut self, ctx: &egui::Context, chat_id: &str, text: String) {
+    fn dispatch(&mut self, ctx: &egui::Context, chat_id: &str, text: String, replaces: Vec<String>) {
+        let Some((idx, body)) = self.push(chat_id, text, replaces) else { return };
+        let (c, id) = (self.client.clone(), chat_id.to_owned());
+        api::spawn(&self.tx, ctx, move || {
+            let res = c.route(&body);
+            Event::Routed { chat: id, idx, body, res }
+        });
+    }
+
+    /// Додає в чат повідомлення й місце для відповіді; повертає індекс відповіді та тіло запиту.
+    fn push(&mut self, chat_id: &str, text: String, mut replaces: Vec<String>) -> Option<(usize, Value)> {
         let web_search = self.search_web && self.web_available();
-        let Some(chat) = self.chat_by_id(chat_id) else { return };
+        let chat = self.chat_by_id(chat_id)?;
         if !chat.titled && chat.is_empty() {
             chat.title = title_from(&text);
         }
+        // Попередня заміна могла не дійти до сервера.
+        if let Some(Msg::Bot(b)) = chat.log.last_mut() {
+            replaces.splice(0..0, std::mem::take(&mut b.replaces));
+        }
         chat.log.push(Msg::User(text.clone()));
-        chat.log.push(Msg::Bot(Box::new(Bot { pending: true, started: Some(now()), cancel: Some(Arc::default()), ..Default::default() })));
+        chat.log.push(Msg::Bot(Box::new(Bot { pending: true, started: Some(now()), cancel: Some(Arc::default()), replaces: replaces.clone(), ..Default::default() })));
         let idx = chat.log.len() - 1;
         chat.busy = true;
         chat.updated = now();
         let (id, ws, max_ctx) = (chat.id.clone(), chat.workspace.clone(), chat.max_ctx);
         self.move_to_top(chat_id);
         let body = serde_json::json!({
-            "user_id":self.chat_key(&id), "message":text, "workspace":ws, "model":self.msg_model, "max_ctx":max_ctx, "web_search":web_search
+            "user_id":self.chat_key(&id), "message":text, "workspace":ws, "model":self.msg_model, "max_ctx":max_ctx, "web_search":web_search, "replaces":replaces
         });
-        let c = self.client.clone();
-        api::spawn(&self.tx, ctx, move || {
-            let res = c.route(&body);
-            Event::Routed { chat: id, idx, body, res }
-        });
+        Some((idx, body))
     }
 
     fn routed(&mut self, ctx: &egui::Context, chat: String, idx: usize, mut body: Value, res: Result<Route, String>) {
@@ -659,7 +722,7 @@ impl App {
         // Після помилки або запиту дозволу черга чекає на користувача.
         let next = (success && !chat.queue.is_empty()).then(|| chat.queue.remove(0));
         match next {
-            Some(text) => self.dispatch(ctx, chat_id, text),
+            Some(text) => self.dispatch(ctx, chat_id, text, Vec::new()),
             None if !focused => {
                 self.attention = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("● Kerno — є відповідь".into()));
@@ -698,10 +761,8 @@ impl App {
         }
         let Some(Msg::User(text)) = idx.checked_sub(1).and_then(|i| chat.log.get(i)) else { return };
         let (id, text) = (chat.id.clone(), text.clone());
-        if idx + 1 == chat.log.len() {
-            chat.log.truncate(idx - 1);
-        }
-        self.dispatch(ctx, &id, text);
+        let replaces = if idx + 1 == chat.log.len() { chat.cut(idx - 1) } else { Vec::new() };
+        self.dispatch(ctx, &id, text, replaces);
     }
 
     fn confirm_action(&mut self, ctx: &egui::Context, idx: usize, run_id: String, approve: bool) {
@@ -779,6 +840,10 @@ impl App {
                 if matches!(event["kind"].as_str(), Some("text" | "thought" | "stage")) {
                     b.speed = api::speed_line(&event);
                 }
+                if matches!(event["kind"].as_str(), Some("text" | "step")) {
+                    // Модель уже відповідає, отже, сервер забув замінене.
+                    b.replaces.clear();
+                }
                 match event["kind"].as_str() {
                     Some("text") => {
                         b.text = text.to_string();
@@ -820,6 +885,7 @@ impl App {
                             b.diag = if b.turn_id.is_some() { api::diagnostics(&r) } else { Vec::new() };
                             b.warnings = api::warnings(&r);
                             b.notes = api::notes(&r);
+                            b.replaces.clear();
                             success = true;
                         }
                         // Написане до «Стоп» лишається.
@@ -845,6 +911,7 @@ impl App {
                             b.text = api::agent_answer(&r);
                             b.speed = api::speed_line(&r);
                             b.error = false;
+                            b.replaces.clear();
                             b.diag = api::model_line(&r).into_iter().collect();
                             b.diag.extend(api::web_diagnostics(&r["web"]));
                             b.steps = api::agent_steps(&r);
@@ -1307,6 +1374,24 @@ mod tests {
     fn window_icon_decodes() {
         let icon = window_icon();
         assert_eq!((icon.width, icon.height), (256, 256));
+    }
+
+    #[test]
+    fn cut_lists_what_the_server_remembers() {
+        let bot = |b: Bot| Msg::Bot(Box::new(b));
+        let user = |t: &str| Msg::User(t.into());
+        let mut chat = Chat {
+            log: vec![
+                user("а"), bot(Bot::default()),
+                user("б"), bot(Bot::default()),
+                user("в"), bot(Bot { error: true, replaces: vec!["старе".into()], ..Default::default() }),
+                Msg::Sys("межа".into()),
+                user("г"), bot(Bot::default()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(chat.cut(2), ["б", "старе", "г"]);
+        assert_eq!(chat.log.len(), 2);
     }
 
     #[test]
