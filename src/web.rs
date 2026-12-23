@@ -91,6 +91,7 @@ struct SearxResponse {
 /// Скільки різних сторінок потрапляє у відповідь.
 const MAX_SOURCES: usize = 4;
 const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 pub struct WebClient {
@@ -341,6 +342,21 @@ impl WebClient {
                 (String::new(), body)
             },
         )
+    }
+
+    /// JSON із відкритого API, адреса якого записана в коді, тож локальною бути не може.
+    /// На відміну від сторінки, обірвана відповідь — помилка.
+    pub(crate) fn json(&self, url: &Url) -> Result<serde_json::Value> {
+        crate::progress::check()?;
+        let resp = self.http().pages.get(url.clone()).timeout(self.request_timeout()?).send()?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            bail!("сайт тимчасово обмежив кількість запитів, спробуйте пізніше");
+        }
+        let resp = resp.error_for_status()?;
+        let mut body = Vec::new();
+        resp.take(MAX_JSON_BYTES + 1).read_to_end(&mut body)?;
+        anyhow::ensure!(body.len() as u64 <= MAX_JSON_BYTES, "відповідь більша за {} МБ", MAX_JSON_BYTES / 1024 / 1024);
+        serde_json::from_slice(&body).context("відповідь не є JSON")
     }
 
     /// Пошук + завантаження сторінок + відбір речень, не більше `budget` символів.

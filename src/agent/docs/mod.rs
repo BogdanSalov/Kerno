@@ -288,6 +288,18 @@ pub fn run(library: Library, tool: &str, args: &Value) -> Result<String> {
     }
 }
 
+pub fn is_table(name: &str) -> bool {
+    TABLES.contains(&extract::extension(Path::new(name)).as_str())
+}
+
+/// Щоденні ціни з таблиці користувача.
+pub fn prices(library: Library, name: &str) -> Result<Vec<(chrono::NaiveDate, f64)>> {
+    let (name, path) = library.resolve(name)?;
+    let doc = open(&path)?;
+    let table = doc.tables.first().with_context(|| format!("у файлі {name} немає таблиці"))?;
+    table.prices().with_context(|| format!("файл {name}"))
+}
+
 /// Файли зі списку, названі в тексті: повним ім'ям або помітною частиною назви.
 pub fn mentioned(files: &[String], text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
@@ -307,7 +319,7 @@ pub fn mentioned(files: &[String], text: &str) -> Vec<String> {
 
 /// Підрахунок, який однозначно підходить рівно до однієї з таблиць.
 fn calculation(library: Library, files: &[String], task: &str) -> Option<Value> {
-    let mut queries = files.iter().filter(|f| TABLES.contains(&extract::extension(Path::new(f)).as_str())).take(MAX_GUESSED).filter_map(|name| {
+    let mut queries = files.iter().filter(|f| is_table(f)).take(MAX_GUESSED).filter_map(|name| {
         let doc = open(&library.path(name)?).ok()?;
         let [table] = &doc.tables[..] else { return None };
         // Слова з назви файлу — не умова: «витрати листопад» у питанні лише називають таблицю.

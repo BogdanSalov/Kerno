@@ -182,6 +182,24 @@ const SPECS: &[ToolSpec] = &[
         dangerous: false, web: false, code: false,
     },
     ToolSpec {
+        name: "market_forecast",
+        args: r#"{"asset": "BTC | AAPL | EURUSD=X | usd | prices.csv", "days": 7}"#,
+        description: "price forecast for an asset (usd, eur mean the hryvnia rate) with a backtest against buy-and-hold",
+        dangerous: false, web: false, code: false,
+    },
+    ToolSpec {
+        name: "paper_trade",
+        args: r#"{"asset": "BTC", "side": "buy | sell", "usd": 500}"#,
+        description: "practice trade with virtual money at the current price; sell without usd sells everything",
+        dangerous: false, web: false, code: false,
+    },
+    ToolSpec {
+        name: "paper_portfolio",
+        args: "{}",
+        description: "value of the practice portfolio and how past forecasts turned out",
+        dangerous: false, web: false, code: false,
+    },
+    ToolSpec {
         name: "code_tree",
         args: r#"{"path": "src", "depth": 2}"#,
         description: "show the project's directory tree",
@@ -305,6 +323,8 @@ pub struct ToolEnv<'a> {
     /// Документи, які додав користувач. Агент їх лише читає.
     pub documents: PathBuf,
     pub tasks_path: PathBuf,
+    /// Збережені ціни, прогнози й навчальний портфель.
+    pub market: PathBuf,
     pub now: DateTime<Local>,
     /// Проєкт коду (None — інструменти коду вимкнені).
     pub code: Option<&'a CodeConfig>,
@@ -575,6 +595,11 @@ pub fn run_tool(
         _ if super::docs::TOOLS.contains(&name) => {
             let library = super::docs::Library { uploads: &env.documents, project: env.code };
             done(clip(&super::docs::run(library, name, args)?, MAX_OBSERVATION))
+        }
+        _ if crate::market::TOOLS.contains(&name) => {
+            let library = super::docs::Library { uploads: &env.documents, project: env.code };
+            let desk = crate::market::Desk { web: env.web, library, dir: &env.market, now: env.now };
+            done(clip(&crate::market::run(&desk, name, args)?, MAX_OBSERVATION))
         }
         "list_files" => {
             let files = list_sandbox(&env.sandbox);
@@ -866,6 +891,7 @@ mod tests {
             sandbox: dir.join("files"),
             documents: dir.join("docs"),
             tasks_path: dir.join("tasks.json"),
+            market: dir.join("market"),
             now: Local::now(),
             code: None,
             journal: None,
