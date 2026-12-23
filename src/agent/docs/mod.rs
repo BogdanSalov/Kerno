@@ -129,7 +129,8 @@ fn best<'c, 'd>(chunks: &'c [Chunk<'d>], query: &str) -> Vec<&'c Chunk<'d>> {
 fn search(library: Library, query: &str, path: Option<&str>) -> Result<String> {
     let files: Vec<(String, PathBuf)> = match path {
         Some(name) => vec![library.resolve(name)?],
-        None => library.list().into_iter().take(MAX_SEARCHED).filter_map(|(n, _)| Some((n.clone(), library.path(&n)?))).collect(),
+        // Розпізнавати всі фото заради одного запитання задовго: читається лише назване.
+        None => library.list().into_iter().filter(|(n, _)| !crate::photos::is_photo(n)).take(MAX_SEARCHED).filter_map(|(n, _)| Some((n.clone(), library.path(&n)?))).collect(),
     };
     ensure!(!files.is_empty(), "документів немає: додайте файл кнопкою «Файл» або виберіть проєкт");
     let mut failed = Vec::new();
@@ -324,7 +325,7 @@ fn calculation(library: Library, files: &[String], task: &str) -> Option<Value> 
 /// Потрібен явний збіг, бо інакше звичайна розмова опинилась би в пошуку по документах.
 pub fn covers(library: Library, task: &str) -> bool {
     let added = Library { project: None, ..library };
-    let files: Vec<String> = added.list().into_iter().filter(|(_, size)| *size <= 5 << 20).map(|f| f.0).collect();
+    let files: Vec<String> = added.list().into_iter().filter(|(name, size)| *size <= 5 << 20 && !crate::photos::is_photo(name)).map(|f| f.0).collect();
     if files.is_empty() || task.split_whitespace().count() > 25 {
         return false;
     }

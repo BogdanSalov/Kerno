@@ -41,13 +41,14 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- «Поділитися». Фото й відео сервер ще не читає, тож для них Kerno не пропонується. -->
+            <!-- «Поділитися». Відео сервер не читає, тож для нього Kerno не пропонується. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/*" />
                 <data android:mimeType="application/*" />
+                <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
         <service

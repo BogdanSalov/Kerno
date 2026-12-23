@@ -37,6 +37,13 @@ class MessageTest {
     }
 
     @Test
+    fun photosStayWithTheirQuestion() {
+        val message = Message(true, "Що на фото?").apply { photos = listOf("кіт.jpg") }
+        assertEquals(listOf("кіт.jpg"), Message.fromJson(JSONObject(message.toJson().toString())).photos)
+        assertTrue(Message.fromJson(JSONObject("""{"mine":true,"text":"а"}""")).photos.isEmpty())
+    }
+
+    @Test
     fun undoneTaskCannotBeContinuedAfterRestart() {
         val message = Message(false).apply { agentReply(reply("Stopped")) }
         assertEquals("a.py", Message.fromJson(JSONObject(message.toJson().toString())).changed.getString(0))

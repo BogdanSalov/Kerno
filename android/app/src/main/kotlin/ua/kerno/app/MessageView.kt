@@ -57,7 +57,7 @@ class MessageView(
             // Поки Kerno відповідає, місце лишається, щоб текст не стрибав.
             visibility = if (chat.busy) View.INVISIBLE else View.VISIBLE
         }, context.dp(48), context.dp(48))
-        put(context.label(message.text, 16).apply {
+        put(context.label((message.photos.map { "📷 $it" } + message.text).joinToString("\n"), 16).apply {
             setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
             background = context.shape(R.color.user_bubble, 16)
             setTextIsSelectable(true)

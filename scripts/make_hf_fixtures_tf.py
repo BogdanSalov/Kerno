@@ -64,6 +64,20 @@ def make(kind):
     return m.float().eval()
 
 
+def image_case(m):
+    """Зображення всередині тексту: вхід, вектори проєктора й логіти (src/vision.rs)."""
+    torch.manual_seed(1)
+    pixels = torch.rand(1, 3, 32, 32) * 2 - 1
+    ids = [2, 17, 42, 93, 95, 95, 95, 95, 94, 5, 88, 3]
+    with torch.no_grad():
+        features = m.get_image_features(pixels).pooler_output[0]
+        logits = m(input_ids=torch.tensor([ids]), pixel_values=pixels,
+                   token_type_ids=torch.tensor([[int(t == 95) for t in ids]])).logits[0]
+    return {"tokens": ids, "pixels": [round(float(v), 6) for v in pixels[0].permute(1, 2, 0).flatten()],
+            "features": [[round(float(v), 6) for v in r] for r in features],
+            "logits": [[round(float(v), 6) for v in r] for r in logits]}
+
+
 def main(out):
     for kind in ["qwen2", "qwen3", "gemma", "gemma2", "gemma3", "gemma3mm", "mistral", "llama3"]:
         m = make(kind)
@@ -76,6 +90,8 @@ def main(out):
             logits = m(input_ids=ids).logits[0]
         (d / "expected.json").write_text(json.dumps(
             {"tokens": TOKENS, "logits": [[round(float(v), 6) for v in r] for r in logits]}))
+        if kind == "gemma3mm":
+            (d / "image.json").write_text(json.dumps(image_case(m)))
         print(kind, "ok", sorted(p.name for p in d.iterdir()))
 
 

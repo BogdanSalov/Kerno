@@ -175,6 +175,10 @@ fn weights_size(dir: &Path) -> u64 {
 /// Розпізнає одну теку як модель (None — це не модель).
 pub fn inspect(dir: &Path) -> Option<ModelEntry> {
     let name = dir.file_name()?.to_string_lossy().to_string();
+    if crate::vision::is_projector(dir) {
+        // Доповнення до моделі, а не окрема модель.
+        return None;
+    }
     if crate::gguf::is_path(dir) && dir.is_file() {
         return Some(ModelEntry {
             name,

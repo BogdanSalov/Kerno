@@ -62,9 +62,47 @@ impl Default for Settings {
     }
 }
 
+/// Повідомлення користувача: текст і фото, про які він питає (їхні імена на сервері).
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(from = "SavedAsk")]
+struct Ask {
+    text: String,
+    photos: Vec<String>,
+}
+
+/// У чатах, збережених до появи фото, замість повідомлення лежить самий текст.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedAsk {
+    Text(String),
+    Full { text: String, photos: Vec<String> },
+}
+
+impl From<SavedAsk> for Ask {
+    fn from(saved: SavedAsk) -> Self {
+        match saved {
+            SavedAsk::Text(text) => text.into(),
+            SavedAsk::Full { text, photos } => Ask { text, photos },
+        }
+    }
+}
+
+impl From<String> for Ask {
+    fn from(text: String) -> Self {
+        Ask { text, photos: Vec::new() }
+    }
+}
+
+impl Ask {
+    /// Як повідомлення показано в чаті.
+    fn shown(&self) -> String {
+        self.photos.iter().map(|name| format!("📷 {name}\n")).chain([self.text.clone()]).collect()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum Msg {
-    User(String),
+    User(Ask),
     Sys(String),
     Bot(Box<Bot>),
 }
@@ -169,9 +207,11 @@ struct Chat {
     /// Коли в чат писали востаннє (секунди Unix).
     updated: u64,
     /// Повідомлення, що чекають, доки завершиться поточна відповідь.
-    queue: Vec<String>,
+    queue: Vec<Ask>,
     /// Чернетка в полі вводу.
     input: String,
+    /// Фото, додані до наступного повідомлення.
+    photos: Vec<String>,
     /// Повідомлення, яке зараз виправляють у полі вводу.
     #[serde(skip)]
     editing: Option<Editing>,
@@ -196,6 +236,7 @@ impl Default for Chat {
             updated: 0,
             queue: Vec::new(),
             input: String::new(),
+            photos: Vec::new(),
             editing: None,
             busy: false,
             ws_status: None,
@@ -207,6 +248,8 @@ struct Editing {
     idx: usize,
     /// Що було в полі вводу до цього.
     draft: String,
+    /// Фото, додані до чернетки.
+    photos: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -271,7 +314,7 @@ impl Chat {
         let mut texts = Vec::new();
         for message in self.log.drain(idx..) {
             match message {
-                Msg::User(text) => texts.push(text),
+                Msg::User(ask) => texts.push(ask.text),
                 Msg::Bot(b) => {
                     // Помилкового запиту в історії сервера немає, а попередню заміну він міг ще й не отримати.
                     let asked = texts.pop().filter(|_| !b.error);
@@ -285,7 +328,7 @@ impl Chat {
     }
 
     fn last_user_text(&self) -> Option<&str> {
-        self.log.iter().rev().find_map(|m| if let Msg::User(t) = m { Some(t.as_str()) } else { None })
+        self.log.iter().rev().find_map(|m| if let Msg::User(ask) = m { Some(ask.text.as_str()) } else { None })
     }
 }
 
@@ -604,43 +647,53 @@ impl App {
 
     /// Надсилає повідомлення у відкритий чат. Якщо він ще відповідає, ставить у чергу.
     fn send(&mut self, ctx: &egui::Context, text: String) {
-        let text = text.trim().to_string();
+        let chat = self.cur();
+        let mut text = text.trim().to_string();
+        if text.is_empty() && !chat.photos.is_empty() {
+            text = "Що на фото?".into();
+        }
         if text.is_empty() {
             return;
         }
-        let chat = self.cur();
+        let ask = Ask { text, photos: std::mem::take(&mut chat.photos) };
         if chat.busy {
-            chat.queue.push(text);
+            chat.queue.push(ask);
             return;
         }
+        self.ask(ctx, ask);
+    }
+
+    fn ask(&mut self, ctx: &egui::Context, ask: Ask) {
+        let chat = self.cur();
         let id = chat.id.clone();
         let replaces = match chat.editing.take() {
             Some(editing) => {
                 chat.input = editing.draft;
+                chat.photos = editing.photos;
                 chat.cut(editing.idx)
             }
             None => Vec::new(),
         };
-        self.dispatch(ctx, &id, text, replaces);
+        self.dispatch(ctx, &id, ask, replaces);
     }
 
     /// Просить іншу відповідь на останнє запитання.
     fn answer_again(&mut self, ctx: &egui::Context, idx: usize) {
         let chat = self.cur();
-        let Some(Msg::User(text)) = idx.checked_sub(1).and_then(|i| chat.log.get(i)) else { return };
+        let Some(Msg::User(ask)) = idx.checked_sub(1).and_then(|i| chat.log.get(i)) else { return };
         if chat.busy {
             return;
         }
-        let (id, text) = (chat.id.clone(), text.clone());
+        let (id, ask) = (chat.id.clone(), ask.clone());
         chat.editing = None;
         let replaces = chat.cut(idx - 1);
-        let Some((idx, body)) = self.push(&id, text, replaces) else { return };
+        let Some((idx, body)) = self.push(&id, ask, replaces) else { return };
         self.routed(ctx, id, idx, body, Ok(Route::Chat));
     }
 
     /// Показує повідомлення й питає сервер, чи вистачить звичайної відповіді, чи потрібен агент.
-    fn dispatch(&mut self, ctx: &egui::Context, chat_id: &str, text: String, replaces: Vec<String>) {
-        let Some((idx, body)) = self.push(chat_id, text, replaces) else { return };
+    fn dispatch(&mut self, ctx: &egui::Context, chat_id: &str, ask: Ask, replaces: Vec<String>) {
+        let Some((idx, body)) = self.push(chat_id, ask, replaces) else { return };
         let (c, id) = (self.client.clone(), chat_id.to_owned());
         api::spawn(&self.tx, ctx, move || {
             let res = c.route(&body);
@@ -649,17 +702,17 @@ impl App {
     }
 
     /// Додає в чат повідомлення й місце для відповіді; повертає індекс відповіді та тіло запиту.
-    fn push(&mut self, chat_id: &str, text: String, mut replaces: Vec<String>) -> Option<(usize, Value)> {
+    fn push(&mut self, chat_id: &str, ask: Ask, mut replaces: Vec<String>) -> Option<(usize, Value)> {
         let web_search = self.search_web && self.web_available();
         let chat = self.chat_by_id(chat_id)?;
         if !chat.titled && chat.is_empty() {
-            chat.title = title_from(&text);
+            chat.title = title_from(&ask.text);
         }
         // Попередня заміна могла не дійти до сервера.
         if let Some(Msg::Bot(b)) = chat.log.last_mut() {
             replaces.splice(0..0, std::mem::take(&mut b.replaces));
         }
-        chat.log.push(Msg::User(text.clone()));
+        chat.log.push(Msg::User(ask.clone()));
         chat.log.push(Msg::Bot(Box::new(Bot { pending: true, started: Some(now()), cancel: Some(Arc::default()), replaces: replaces.clone(), ..Default::default() })));
         let idx = chat.log.len() - 1;
         chat.busy = true;
@@ -667,7 +720,7 @@ impl App {
         let (id, ws, max_ctx) = (chat.id.clone(), chat.workspace.clone(), chat.max_ctx);
         self.move_to_top(chat_id);
         let body = serde_json::json!({
-            "user_id":self.chat_key(&id), "message":text, "workspace":ws, "model":self.msg_model, "max_ctx":max_ctx, "web_search":web_search, "replaces":replaces
+            "user_id":self.chat_key(&id), "message":ask.text, "photos":ask.photos, "workspace":ws, "model":self.msg_model, "max_ctx":max_ctx, "web_search":web_search, "replaces":replaces
         });
         Some((idx, body))
     }
@@ -722,7 +775,7 @@ impl App {
         // Після помилки або запиту дозволу черга чекає на користувача.
         let next = (success && !chat.queue.is_empty()).then(|| chat.queue.remove(0));
         match next {
-            Some(text) => self.dispatch(ctx, chat_id, text, Vec::new()),
+            Some(ask) => self.dispatch(ctx, chat_id, ask, Vec::new()),
             None if !focused => {
                 self.attention = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("● Kerno — є відповідь".into()));
@@ -759,10 +812,10 @@ impl App {
         if chat.busy {
             return;
         }
-        let Some(Msg::User(text)) = idx.checked_sub(1).and_then(|i| chat.log.get(i)) else { return };
-        let (id, text) = (chat.id.clone(), text.clone());
+        let Some(Msg::User(ask)) = idx.checked_sub(1).and_then(|i| chat.log.get(i)) else { return };
+        let (id, ask) = (chat.id.clone(), ask.clone());
         let replaces = if idx + 1 == chat.log.len() { chat.cut(idx - 1) } else { Vec::new() };
-        self.dispatch(ctx, &id, text, replaces);
+        self.dispatch(ctx, &id, ask, replaces);
     }
 
     fn confirm_action(&mut self, ctx: &egui::Context, idx: usize, run_id: String, approve: bool) {
@@ -1027,7 +1080,7 @@ impl App {
                     self.refresh_projects(ctx);
                     // Те, що просили зробити з репозиторієм, виконується вже в новому проєкті.
                     if let (Some(task), Some(chat)) = (task, self.chat_by_id(&chat)) {
-                        chat.queue.insert(0, task);
+                        chat.queue.insert(0, task.into());
                     }
                     serde_json::json!({ "reply": v["message"] })
                 });
@@ -1379,7 +1432,7 @@ mod tests {
     #[test]
     fn cut_lists_what_the_server_remembers() {
         let bot = |b: Bot| Msg::Bot(Box::new(b));
-        let user = |t: &str| Msg::User(t.into());
+        let user = |t: &str| Msg::User(t.to_owned().into());
         let mut chat = Chat {
             log: vec![
                 user("а"), bot(Bot::default()),
@@ -1392,6 +1445,17 @@ mod tests {
         };
         assert_eq!(chat.cut(2), ["б", "старе", "г"]);
         assert_eq!(chat.log.len(), 2);
+    }
+
+    #[test]
+    fn chats_saved_before_photos_still_open() {
+        let chat: Chat = serde_json::from_str(r#"{"id":"c1","log":[{"User":"привіт"}],"queue":["далі"]}"#).unwrap();
+        assert!(matches!(&chat.log[0], Msg::User(ask) if *ask == "привіт".to_owned().into()));
+        assert_eq!(chat.queue, ["далі".to_owned().into()]);
+        let ask = Ask { text: "Хто це?".into(), photos: vec!["кіт.jpg".into()] };
+        let saved = serde_json::to_string(&Msg::User(ask.clone())).unwrap();
+        assert!(matches!(serde_json::from_str(&saved).unwrap(), Msg::User(back) if back == ask));
+        assert_eq!(ask.shown(), "📷 кіт.jpg\nХто це?");
     }
 
     #[test]

@@ -15,6 +15,13 @@ use crate::{App, Dialog};
 
 /// Стільки приймає сервер. Перевіряємо одразу, щоб не читати й не надсилати даремно.
 const MAX_FILE: u64 = 50 * 1024 * 1024;
+/// Стільки фото сервер приймає в одному повідомленні.
+const MAX_PHOTOS: usize = 4;
+
+fn is_photo(name: &str) -> bool {
+    let ending = Path::new(name).extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    ["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"].contains(&ending.as_str())
+}
 
 #[derive(Default)]
 pub struct Files {
@@ -87,6 +94,15 @@ impl App {
             Event::FileSent { name, res } => {
                 self.files.sending = self.files.sending.saturating_sub(1);
                 match res {
+                    Ok(name) if is_photo(&name) => {
+                        // Чат, із якого додавали, міг уже закритися: фото йде у відкритий.
+                        let photos = &mut self.cur().photos;
+                        if photos.len() < MAX_PHOTOS {
+                            photos.push(name);
+                        } else {
+                            self.notify(format!("Фото «{name}» збережено, але в одному повідомленні може бути до {MAX_PHOTOS} фото."));
+                        }
+                    }
                     Ok(name) => self.notify(format!("Додано файл «{name}». Запитайте про нього, назвавши файл.")),
                     Err(e) => self.alert(format!("Не вдалося додати «{name}»: {e}")),
                 }

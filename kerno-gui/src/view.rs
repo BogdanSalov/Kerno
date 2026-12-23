@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::api::{self, Client, Event, Feedback};
 use crate::text::{diff, duration, fmt_num, human_size, rich_text, Step};
 use crate::theme::{dot, palette, quiet, working};
-use crate::{now, project_name, App, Bot, Chat, ChatState, Conn, Dialog, Drawer, Editing, Msg, Project, SideTab};
+use crate::{now, project_name, App, Ask, Bot, Chat, ChatState, Conn, Dialog, Drawer, Editing, Msg, Project, SideTab};
 
 /// Найбільша ширина розмови: довші рядки важко читати.
 const COLUMN: f32 = 820.0;
@@ -159,7 +159,7 @@ impl App {
         let visible = |chat: &Chat| {
             filter.is_empty()
                 || chat.title.to_lowercase().contains(&filter)
-                || chat.log.iter().any(|m| matches!(m, Msg::User(t) if t.to_lowercase().contains(&filter)))
+                || chat.log.iter().any(|m| matches!(m, Msg::User(ask) if ask.text.to_lowercase().contains(&filter)))
         };
         let mut open = None;
         let mut action = None;
@@ -222,8 +222,8 @@ impl App {
                 let last = chat.log.len().saturating_sub(1);
                 for (idx, m) in chat.log.iter_mut().enumerate() {
                     match m {
-                        Msg::User(t) => {
-                            if user_message(ui, t, !busy) {
+                        Msg::User(ask) => {
+                            if user_message(ui, &ask.shown(), !busy) {
                                 action = Some((idx, Action::Edit));
                             }
                         }
@@ -265,6 +265,7 @@ impl App {
         let p = palette(ui);
         self.queue(ui);
         self.editing(ui);
+        self.photos(ui);
         egui::Frame::new().fill(p.side).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(12.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             let id = input_id();
             let focused = ui.memory(|m| m.has_focus(id));
@@ -297,7 +298,7 @@ impl App {
                         }
                     });
                 });
-                let (busy, empty) = (self.cur().busy, self.cur().input.trim().is_empty());
+                let (busy, empty) = (self.cur().busy, self.cur().input.trim().is_empty() && self.cur().photos.is_empty());
                 let stopping = matches!(self.cur().log.last(), Some(Msg::Bot(b)) if b.stopping);
                 if busy && empty {
                     let label = if stopping { "Зупиняю…" } else { "■ Стоп" };
@@ -335,10 +336,14 @@ impl App {
     /// Повертає повідомлення в поле вводу, щоб його виправити.
     fn edit(&mut self, ctx: &egui::Context, idx: usize) {
         let chat = self.cur();
-        let Some(Msg::User(text)) = chat.log.get(idx) else { return };
-        let text = text.clone();
-        let draft = chat.editing.take().map_or_else(|| std::mem::take(&mut chat.input), |e| e.draft);
-        chat.editing = Some(Editing { idx, draft });
+        let Some(Msg::User(Ask { text, photos })) = chat.log.get(idx) else { return };
+        let (text, asked) = (text.clone(), photos.clone());
+        let (draft, photos) = match chat.editing.take() {
+            Some(e) => (e.draft, e.photos),
+            None => (std::mem::take(&mut chat.input), std::mem::take(&mut chat.photos)),
+        };
+        chat.photos = asked;
+        chat.editing = Some(Editing { idx, draft, photos });
         self.fill_input(ctx, text);
     }
 
@@ -346,6 +351,7 @@ impl App {
         let chat = self.cur();
         if let Some(editing) = chat.editing.take() {
             chat.input = editing.draft;
+            chat.photos = editing.photos;
             self.focus_input = true;
         }
     }
@@ -375,6 +381,21 @@ impl App {
         }
     }
 
+    /// Фото, які підуть із наступним повідомленням.
+    fn photos(&mut self, ui: &mut egui::Ui) {
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in self.cur().photos.iter().enumerate() {
+                if ui.button(format!("📷 {name}  ✖")).on_hover_text("Не надсилати це фото").clicked() {
+                    remove = Some(i);
+                }
+            }
+        });
+        if let Some(i) = remove {
+            self.cur().photos.remove(i);
+        }
+    }
+
     /// Повідомлення, що чекають своєї черги.
     fn queue(&mut self, ui: &mut egui::Ui) {
         let chat = self.cur();
@@ -384,7 +405,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let busy = chat.busy;
         let (mut remove, mut send) = (None, None);
-        for (i, text) in chat.queue.iter().enumerate() {
+        for (i, ask) in chat.queue.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(if busy { "У черзі" } else { "Чекає" }).small().weak());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -394,7 +415,7 @@ impl App {
                     if !busy && ui.small_button("Надіслати").clicked() {
                         send = Some(i);
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(text.as_str()).truncate()));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(ask.shown().replace('\n', " ")).truncate()));
                 });
             });
         }
@@ -402,8 +423,8 @@ impl App {
             chat.queue.remove(i);
         }
         if let Some(i) = send {
-            let text = chat.queue.remove(i);
-            self.send(&ctx, text);
+            let ask = chat.queue.remove(i);
+            self.ask(&ctx, ask);
         }
     }
 
@@ -1234,7 +1255,7 @@ fn chat_as_text(chat: &Chat) -> String {
     let mut s = format!("# {}\n\n", chat.title);
     for m in &chat.log {
         match m {
-            Msg::User(t) => s.push_str(&format!("**Ви:** {t}\n\n")),
+            Msg::User(ask) => s.push_str(&format!("**Ви:** {}\n\n", ask.shown())),
             Msg::Bot(b) if !b.pending => s.push_str(&format!("**Kerno:** {}\n\n", b.text)),
             Msg::Sys(t) => s.push_str(&format!("_{t}_\n\n")),
             _ => {}

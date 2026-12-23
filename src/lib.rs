@@ -14,6 +14,7 @@
 //!
 //! Готові моделі:
 //! - [`hf`]: Transformer для Llama, BitNet, Falcon3, Qwen, Gemma; формат GGUF у `gguf`;
+//! - [`vision`]: зір Gemma 3; [`photos`]: фото в чаті; `ocr`: розпізнавання тексту;
 //! - [`hf_spec`]: speculative decoding з draft-моделлю;
 //! - [`hf_lora`]: донавчання LoRA без candle;
 //! - [`models`], [`pool`]: каталог моделей з kerno.toml і моделі, завантажені в пам'ять.
@@ -42,10 +43,12 @@ pub mod memory;
 pub mod model;
 pub mod models;
 pub mod moe;
+mod ocr;
 pub mod pipeline;
 pub mod pool;
 pub mod progress;
 pub mod projects;
+pub mod photos;
 mod prompts;
 pub mod quant;
 mod rank;
@@ -61,4 +64,5 @@ pub mod tensor;
 pub mod tokenizer;
 #[cfg(feature = "train")]
 pub mod train;
+pub mod vision;
 pub mod web;

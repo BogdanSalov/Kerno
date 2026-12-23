@@ -272,22 +272,22 @@ class Hub(private val context: Context) {
     // ---------- Запити ----------
 
     /** Чи вистачить звичайної відповіді, чи потрібен агент, вирішує сервер. */
-    fun send(chat: Chat, text: String, replaces: List<String> = emptyList(), again: Boolean = false) {
+    fun send(chat: Chat, text: String, photos: List<String> = emptyList(), replaces: List<String> = emptyList(), again: Boolean = false) {
         if (chat.busy) return
-        uploads.removeAll { !it.running }
+        uploads.removeAll { !it.running && it.photo == null }
         listener?.uploadsChanged()
         val reply = Message(false)
         // Попередня заміна могла не дійти до сервера.
         reply.replaces = chat.messages.lastOrNull()?.replaces.orEmpty() + replaces
         chat.messages.lastOrNull()?.replaces = emptyList()
-        chat.messages += Message(true, text)
+        chat.messages += Message(true, text).also { it.photos = photos }
         chat.messages += reply
         chat.titleFrom(text)
         chat.draft = ""
         chat.updated = System.currentTimeMillis()
         val body = JSONObject().put("user_id", userId(chat)).put("message", text).put("model", chat.model)
             .put("web_search", chat.web && webAvailable).put("workspace", chat.workspace)
-            .put("replaces", JSONArray(reply.replaces))
+            .put("replaces", JSONArray(reply.replaces)).put("photos", JSONArray(photos))
         val client = current()
         val call = Call()
         reply.live = true
@@ -367,20 +367,20 @@ class Hub(private val context: Context) {
     /** Надіслати останнє повідомлення ще раз, коли воно завершилося помилкою. */
     fun retry(chat: Chat) {
         val question = chat.messages.dropLast(1).lastOrNull()?.takeIf { it.mine && !chat.busy } ?: return
-        send(chat, question.text, chat.cut(chat.messages.size - 2))
+        send(chat, question.text, question.photos, chat.cut(chat.messages.size - 2))
     }
 
     /** Замінює повідомлення виправленим; розмова після нього починається заново. */
     fun edit(chat: Chat, message: Message, text: String) {
         val at = chat.messages.indexOf(message)
         if (at < 0 || chat.busy) return
-        send(chat, text, chat.cut(at))
+        send(chat, text, message.photos + takePhotos(MAX_PHOTOS - message.photos.size), chat.cut(at))
     }
 
     /** Просить іншу відповідь на останнє запитання. */
     fun again(chat: Chat) {
         val question = chat.messages.dropLast(1).lastOrNull()?.takeIf { it.mine && !chat.busy } ?: return
-        send(chat, question.text, chat.cut(chat.messages.size - 2), again = true)
+        send(chat, question.text, question.photos, chat.cut(chat.messages.size - 2), again = true)
     }
 
     /** Знову стежити за запитом, відстеження якого припинили. */
@@ -526,6 +526,19 @@ class Hub(private val context: Context) {
 
     fun sendFiles(uris: List<Uri>) = upload(uris.map { uri -> { picked(resolver, uri) } })
 
+    /** Фото ще надсилається: повідомлення про нього було б завчасним. */
+    val photosOnTheWay get() = uploads.any { it.running && it.image }
+
+    val hasPhotos get() = uploads.any { it.photo != null }
+
+    /** Забирає додані фото в повідомлення. Зайві лишаються для наступного. */
+    fun takePhotos(limit: Int = MAX_PHOTOS): List<String> {
+        val taken = uploads.filter { it.photo != null }.take(limit)
+        uploads -= taken.toSet()
+        listener?.uploadsChanged()
+        return taken.mapNotNull { it.photo }
+    }
+
     /** Приймає те, чим поділилися. Задовгий для повідомлення текст стає файлом. */
     fun receive(what: Shared) {
         sendFiles(what.files)
@@ -562,7 +575,10 @@ class Hub(private val context: Context) {
         }
         if (upload.call.cancelled) return
         val file = open()
-        show { text = "Надсилаю «${file.name}»…" }
+        show {
+            image = isPhoto(file.name)
+            text = "Надсилаю «${file.name}»…"
+        }
         val result = runCatching {
             if ((file.size ?: 0) > Client.MAX_FILE) throw ServerError(Client.TOO_BIG)
             var shown = -1L
@@ -579,7 +595,10 @@ class Hub(private val context: Context) {
         }
         show {
             running = false
-            result.onSuccess { text = "Додано файл «$it». Запитайте про нього, назвавши файл." }.onFailure {
+            result.onSuccess {
+                if (isPhoto(it)) photo = it
+                text = if (photo != null) "📷 $it піде з наступним повідомленням" else "Додано файл «$it». Запитайте про нього, назвавши файл."
+            }.onFailure {
                 error = true
                 val why = if (it is ServerError || it is ConnectionLost || it is Unreachable) it.message else "файл не відкривається"
                 text = "Не вдалося додати «${file.name}»: $why"
@@ -623,6 +642,8 @@ class Hub(private val context: Context) {
 
     companion object {
         const val BUILTIN = "(вбудована)"
+        /** Стільки фото сервер приймає в одному повідомленні. */
+        const val MAX_PHOTOS = 4
         private const val GIVE_UP = 10 * 60_000L
 
         /** Стільки символів сервер приймає в одному повідомленні. */

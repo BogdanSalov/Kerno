@@ -143,7 +143,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
         uploads.removeAllViews()
         for (upload in hub.uploads) uploads.put(activity.row {
             put(context.label(upload.text, 14, if (upload.error) R.color.error else R.color.muted), 0, weight = 1f)
-            put(context.closeButton(if (upload.running) "Не надсилати" else "Сховати") { hub.dismiss(upload) }, WRAP)
+            put(context.closeButton(if (upload.running || upload.photo != null) "Не надсилати" else "Сховати") { hub.dismiss(upload) }, WRAP)
         })
     }
 
@@ -220,8 +220,11 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
             return
         }
         dictation.cancel()
-        val text = input.text.toString().trim()
-        if (text.isEmpty()) return
+        if (hub.photosOnTheWay) {
+            activity.toast("Фото ще надсилається на комп'ютер")
+            return
+        }
+        val text = input.text.toString().trim().ifEmpty { if (hub.hasPhotos) "Що на фото?" else return }
         if (text.length > Hub.MAX_MESSAGE) {
             activity.toast("Сервер приймає до ${Hub.MAX_MESSAGE} символів, а тут ${text.length}")
             return
@@ -231,7 +234,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
         if (edited != null) hub.edit(chat, edited, text)
         else {
             input.setText("")
-            hub.send(chat, text)
+            hub.send(chat, text, hub.takePhotos())
         }
         toEnd()
         activity.askNotifications()

@@ -9,6 +9,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use crate::photos::{self, Photo};
+use crate::vision::Vision;
 use crate::adapters::{AdapterMeta, AdapterStore};
 use crate::agent::saved::SavedRun;
 use crate::agent::tasks::{Task, TaskStore};
@@ -258,6 +260,23 @@ pub struct ChatReply {
     pub role: Option<Role>,
 }
 
+/// Що додає до запиту надіслане з ним фото.
+#[derive(Default)]
+struct PhotoTurn {
+    /// Позначки фото й розпізнаний текст перед запитанням.
+    block: String,
+    notes: Vec<String>,
+}
+
+enum Look {
+    /// Повідомлення не про фото.
+    Nothing,
+    /// Відповіла програма.
+    Answer(Box<ChatReply>),
+    /// Відповідатиме модель із цього слота.
+    Ask(usize, Role, PhotoTurn),
+}
+
 struct UserSession {
     memory: MemoryStore,
     /// Моделі користувача: базові або з влитим LoRA-адаптером.
@@ -276,6 +295,8 @@ struct UserSession {
     /// й пошуку додається лише до поточного запиту, тож префікс попередніх реплік не змінюється,
     /// і його K/V беруться з кешу.
     chat_history: Vec<(String, String)>,
+    /// Фото, позначені в історії діалогу, у порядку появи.
+    photos: Vec<Photo>,
     /// Скільки записів спільної історії вже враховано в стані гібрида.
     hybrid_history_len: usize,
     /// Попросили іншу відповідь на те саме запитання: наступна пишеться з більшою випадковістю.
@@ -644,6 +665,7 @@ impl Engine {
                 spec_on: true,
                 pending: None,
                 chat_history: vec![],
+                photos: vec![],
                 hybrid_history_len: 0,
                 vary: false,
                 hf_kv: HashMap::new(),
@@ -979,12 +1001,33 @@ impl Engine {
         max_ctx: Option<usize>,
         search_web: bool,
     ) -> anyhow::Result<ChatReply> {
+        self.chat_with_photos(user_id, message, &[], model, max_ctx, search_web)
+    }
+
+    /// Репліка з фото: `photos` — імена файлів, доданих через /api/files.
+    pub fn chat_with_photos(
+        &mut self,
+        user_id: &str,
+        message: &str,
+        photos: &[String],
+        model: Option<&str>,
+        max_ctx: Option<usize>,
+        search_web: bool,
+    ) -> anyhow::Result<ChatReply> {
         crate::progress::check()?;
-        if let Some(topic) = crate::about::topic(message) {
+        if let Some(topic) = crate::about::topic(message).filter(|_| photos.is_empty()) {
             return Ok(self.answer_about(user_id, message, model, topic));
         }
-        let slot = self.pick_slot(model, message, None)?;
-        let r = route(message);
+        let (slot, photo) = match self.look(user_id, message, photos, model)? {
+            Look::Answer(reply) => return Ok(*reply),
+            Look::Ask(idx, role, turn) => (Some((idx, role)), turn),
+            Look::Nothing => (self.pick_slot(model, message, None)?, PhotoTurn::default()),
+        };
+        let mut r = route(message);
+        if !photo.block.is_empty() && r.web == WebNeed::Useful {
+            // Відповідь на фото, а не в інтернеті.
+            r.web = WebNeed::No;
+        }
         // Спершу маршрутизація: прапорець пошуку дозволяє шукати, але не змушує.
         let web_result = match r.web {
             WebNeed::No => None,
@@ -994,7 +1037,7 @@ impl Engine {
         };
         crate::progress::check()?;
         if let Some((idx, role)) = slot {
-            return self.chat_hf(idx, role, user_id, message, max_ctx, r, web_result);
+            return self.chat_hf(idx, role, user_id, message, max_ctx, r, web_result, photo);
         }
         let user = sanitize_user(user_id);
         let started = Instant::now();
@@ -1189,7 +1232,12 @@ impl Engine {
         let slot = self.pick_slot(model, message, None).ok().flatten();
         let name = slot.map(|(idx, _)| self.pool.slots[idx].name.clone());
         let reply = crate::about::answer(topic, &self.about_facts(name));
-        self.remember_turn(&sanitize_user(user_id), message, &reply);
+        self.answer_directly(user_id, message, message, reply, started)
+    }
+
+    /// Відповідь програми без моделі; `turn` — що лишається в історії замість повідомлення.
+    fn answer_directly(&mut self, user_id: &str, message: &str, turn: &str, reply: String, started: Instant) -> ChatReply {
+        self.remember_turn(&sanitize_user(user_id), turn, &reply);
         ChatReply {
             turn_id: None,
             adapter: None,
@@ -1207,6 +1255,107 @@ impl Engine {
         }
     }
 
+    /// Чи має модель зі слота зір. Саму модель для цього не завантажує.
+    fn sees(&self, idx: usize) -> bool {
+        match self.pool.loaded(idx) {
+            Some(hf) => hf.model.vision().is_some(),
+            None => {
+                let dir = &self.pool.slots[idx].opts.dir;
+                crate::vision::gemma_width(dir).is_some_and(|width| Vision::find(dir, width).is_some())
+            }
+        }
+    }
+
+    /// Готує фото до запитання: розпізнає текст і вирішує, чи вистачить його, чи потрібна модель із зором.
+    fn look(&mut self, user_id: &str, message: &str, photos: &[String], model: Option<&str>) -> anyhow::Result<Look> {
+        let started = Instant::now();
+        let user = sanitize_user(user_id);
+        let dir = Self::documents_dir(&self.cfg.agent.dir, &user);
+        anyhow::ensure!(photos.len() <= photos::MAX, "в одному повідомленні може бути до {} фото", photos::MAX);
+        let names = if photos.is_empty() {
+            photos::named(&crate::agent::tools::list_sandbox(&dir).into_iter().map(|f| f.0).collect::<Vec<_>>(), message)
+        } else {
+            photos.to_vec()
+        };
+        let need = photos::need(message);
+        let automatic = model.map(str::trim).is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"));
+        // Обрана модель, а в режимі «Авто» і розмовна: код часто пише модель без зору.
+        let seeing = |engine: &Self, picked: Option<(usize, Role)>| {
+            let chat = engine.pool.role_slot(Role::Chat).filter(|_| automatic).map(|i| (i, Role::Chat));
+            picked.into_iter().chain(chat).find(|(i, _)| engine.sees(*i))
+        };
+
+        if names.is_empty() {
+            // Запитання про фото, з якого модель досі мала лише текст: тепер вона подивиться на нього сама.
+            let sess = self.session(&user);
+            sess.photos.retain(|p| sess.chat_history.iter().any(|(_, text)| text.contains(&p.mark())));
+            let about = photos::mentions(message) || need == photos::Need::Look && crate::agent::dispatch::is_follow_up(message);
+            let Some(at) = sess.photos.len().checked_sub(1).filter(|&i| about && need != photos::Need::Text && !sess.photos[i].seen) else {
+                return Ok(Look::Nothing);
+            };
+            let picked = self.pick_slot(model, message, None)?;
+            let Some((idx, role)) = seeing(self, picked) else {
+                let name = picked.map(|(i, _)| self.pool.slots[i].name.clone());
+                let reply = photos::blind(name.as_deref(), None, None);
+                return Ok(Look::Answer(Box::new(self.answer_directly(user_id, message, message, reply, started))));
+            };
+            self.session(&user).photos[at].seen = true;
+            return Ok(Look::Ask(idx, role, PhotoTurn::default()));
+        }
+
+        let mut read = Vec::new();
+        let mut failure = None;
+        for name in &names {
+            crate::progress::check()?;
+            anyhow::ensure!(photos::is_photo(name), "«{name}» — не фото");
+            let path = crate::agent::tools::sandbox_path(&dir, name)?;
+            let bytes = std::fs::read(&path).map_err(|_| anyhow::anyhow!("фото «{name}» немає в Kerno: додайте його ще раз"))?;
+            let image = crate::vision::open(&bytes).map_err(|e| anyhow::anyhow!("«{name}»: {e:#}"))?;
+            let text = match crate::ocr::read(&image) {
+                Ok(text) => text,
+                Err(error) => {
+                    crate::progress::check()?;
+                    tracing::warn!("розпізнавання тексту: {error:#}");
+                    failure = Some(error);
+                    Default::default()
+                }
+            };
+            read.push((Photo { name: name.clone(), path, seen: false }, text));
+        }
+        let enough = read.iter().all(|(_, text)| photos::text_is_enough(need, text));
+        let known: String = read.iter().filter(|(_, t)| photos::is_hint(t)).map(|(_, t)| t.text.as_str()).collect::<Vec<_>>().join("\n");
+        // За текстом помилки на знімку екрана роутер вибере модель для коду.
+        let picked = self.pick_slot(model, &photos::with_message(&known, message), None)?;
+        let eyes = if enough { None } else { seeing(self, picked) };
+        for (photo, _) in &mut read {
+            photo.seen = eyes.is_some();
+        }
+        let block = read.iter().map(|(photo, text)| photos::block(photo, Some(text).filter(|t| photos::is_hint(t)))).collect::<Vec<_>>().join("\n\n");
+        let turn = photos::with_message(&block, message);
+        let sess = self.session(&user);
+        sess.photos.retain(|p| !names.contains(&p.name) && sess.chat_history.iter().any(|(_, text)| text.contains(&p.mark())));
+        sess.photos.extend(read.iter().map(|(photo, _)| photo.clone()));
+
+        let model_name = picked.map(|(i, _)| self.pool.slots[i].name.clone());
+        let reply = if enough && (photos::verbatim(message) || picked.is_none()) {
+            known
+        } else if eyes.is_none() && (!enough && need != photos::Need::Text || known.is_empty() || picked.is_none()) {
+            let one = read.first().map(|(_, text)| text).filter(|_| read.len() == 1);
+            photos::blind(model_name.as_deref(), one, failure.as_ref())
+        } else {
+            let mut notes = Vec::new();
+            if eyes.is_none() {
+                notes.push("Відповідь спирається на текст, розпізнаний на фото: звірте важливі числа. Щоб модель подивилася на саме зображення, напишіть «подивись на фото».".to_owned());
+            }
+            if let Some(error) = failure {
+                notes.push(format!("Дрібний текст на фото модель може прочитати неточно: {error:#}"));
+            }
+            let (idx, role) = eyes.or(picked).expect("модель перевірено вище");
+            return Ok(Look::Ask(idx, role, PhotoTurn { block, notes }));
+        };
+        Ok(Look::Answer(Box::new(self.answer_directly(user_id, message, &turn, reply, started))))
+    }
+
     /// Репліка готової HF-моделі. Пам'ять і результати пошуку йдуть у текст запиту
     /// (у Transformer немає cross-attention на memory tokens), а K/V спільного префікса
     /// діалогу беруться з кешу попередньої репліки.
@@ -1220,6 +1369,7 @@ impl Engine {
         requested_ctx: Option<usize>,
         r: Route,
         web_result: Option<WebResult>,
+        photo: PhotoTurn,
     ) -> anyhow::Result<ChatReply> {
         let user = sanitize_user(user_id);
         let started = Instant::now();
@@ -1262,6 +1412,30 @@ impl Engine {
             let asked = web_result.as_ref().map_or_else(|| message.to_string(), |wr| sources::links_to_numbers(message, wr));
             format!("{context}\nЗапит: {asked}")
         };
+        // Фото стоїть першим, тож наступна репліка візьме його з кешу K/V.
+        let user_turn = photos::with_message(&photo.block, &user_turn);
+        let asked = photos::with_message(&photo.block, message);
+
+        let mut warnings = Vec::new();
+        let mut shown = Vec::new();
+        for seen in sess.photos.iter().rev().filter(|p| p.seen).take(photos::MAX) {
+            let current = photo.block.contains(&seen.mark());
+            let image = std::fs::read(&seen.path).map_err(anyhow::Error::from)
+                .and_then(|bytes| hf.model.image_tokens(&bytes, crate::progress::reading("Дивлюся на фото")));
+            crate::progress::check()?;
+            match image {
+                Ok(image) => shown.push((seen.mark(), image)),
+                Err(error) if current => return Err(error.context(format!("фото «{}»", seen.name))),
+                // Файл прибрали або для цього повідомлення вибрали модель без зору.
+                Err(error) => {
+                    tracing::info!("фото «{}» для моделі недоступне: {error:#}", seen.name);
+                    if photos::mentions(message) {
+                        warnings.push(format!("Модель не бачить фото «{}»: {error:#}", seen.name));
+                    }
+                }
+            }
+        }
+        let encode = |messages: &[(String, String)]| photos::encode(&hf.tok, &hf.tok.render(messages)?, &shown);
 
         let state = sess
             .hf_kv
@@ -1273,7 +1447,6 @@ impl Engine {
         let max_ctx = hf.context_limit(requested_ctx);
         // Не менше половини контексту лишається запиту й історії, навіть якщо контекст малий.
         let max_new = hf.opts.max_new.min(max_ctx / 2).max(1);
-        let mut warnings = Vec::new();
         // Якщо діалог не влазить у контекст, відкидаємо найстаріші пари реплік — одразу із
         // запасом (до ¾ ліміту), щоб префікс не зсувався і кеш не перераховувався щоразу.
         let mut skip = 0;
@@ -1297,7 +1470,7 @@ impl Engine {
             }
             msgs.extend(history[skip..].iter().cloned());
             msgs.push(("user".to_string(), user_turn.clone()));
-            let mut ids = hf.tok.encode(&hf.tok.render(&msgs)?)?;
+            let mut ids = encode(&msgs)?;
             if ids.len() + max_new <= limit || skip >= history.len() {
                 let keep = max_ctx.saturating_sub(max_new).max(1);
                 if ids.len() > keep {
@@ -1381,7 +1554,7 @@ impl Engine {
             warnings.push(cut_warning(out.len()));
         }
         // Обірваний або зупинений код перевіряти немає сенсу.
-        let mut notes = Vec::new();
+        let mut notes = photo.notes;
         if cfg.check_code && spec.finished && !crate::progress::cancelled() {
             // Той самий початок, що й у першого запиту: інакше губляться правила й кеш K/V.
             let mut msgs: Vec<_> = system.iter().map(|sys| ("system".to_string(), sys.clone())).collect();
@@ -1398,7 +1571,7 @@ impl Engine {
             };
             let review = crate::agent::code_check::review(&mut reply, message, |request| {
                 msgs.push(("user".into(), request.to_owned()));
-                let ids = hf.tok.encode(&hf.tok.render(&msgs).ok()?).ok()?;
+                let ids = encode(&msgs).ok()?;
                 if ids.len() + max_new > max_ctx {
                     return None;
                 }
@@ -1429,22 +1602,27 @@ impl Engine {
                 msgs.push(("assistant".into(), text.clone()));
                 (spec.finished && !crate::progress::cancelled()).then_some(text)
             });
-            notes = review.notes;
+            notes.extend(review.notes);
             warnings.extend(review.warnings);
         }
         // В історію йде саме повідомлення: факти пам'яті й результати пошуку потрібні лише
         // для поточної відповіді, а інакше вони накопичувалися б у контексті з кожною реплікою.
         let (state_bytes, context_tokens) = (state.bytes(), state.pos());
-        history.push(("user".into(), message.to_string()));
+        history.push(("user".into(), asked.clone()));
         history.push(("assistant".into(), reply.clone()));
         trim_chat_history(sess);
         self.evict_idle_kv(&user);
         let sess = self.session(&user);
 
         let memory_writes = sess.remember_facts(message, &path)?;
-        let turn_id = log.record(base_user(&user), context_tokens, message, &reply, mem_texts, Some(&name))?;
+        // Адаптер навчається на тексті: відповідь про невидиме йому зображення навчила б його вигадувати.
+        let turn_id = if shown.is_empty() {
+            Some(log.record(base_user(&user), context_tokens, &asked, &reply, mem_texts, Some(&name))?)
+        } else {
+            None
+        };
         Ok(ChatReply {
-            turn_id: Some(turn_id),
+            turn_id,
             adapter: lora.map(|l| l.0),
             reply,
             warnings,
@@ -1515,6 +1693,7 @@ impl Engine {
         // Нова сесія підхопить адаптер, донавчений у фоні чи вночі (kerno-tools hf-lora).
         sess.reset_state();
         sess.chat_history.clear();
+        sess.photos.clear();
         sess.agent_run = None;
         sess.agent_model = None;
         sess.memory.save(&path)?;
@@ -1895,7 +2074,7 @@ impl Engine {
         let saved = self.saved_run_path(&user);
         let sess = self.session(&user);
         for text in replaces.iter().rev() {
-            if sess.chat_history.iter().rev().nth(1).is_some_and(|(role, asked)| role == "user" && asked == text) {
+            if sess.chat_history.iter().rev().nth(1).is_some_and(|(role, asked)| role == "user" && photos::is_turn(asked, text)) {
                 sess.chat_history.truncate(sess.chat_history.len() - 2);
             }
         }

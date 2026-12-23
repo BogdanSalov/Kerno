@@ -8,7 +8,7 @@
 //! - `Qwen2ForCausalLM` (Qwen2.5, Qwen2.5-Coder: зміщення в q/k/v), `Qwen3ForCausalLM` (qk-norm);
 //! - `Gemma2ForCausalLM` (MamayLM v0.1): норми (1 + w), «сендвіч»-норми, softcap логітів уваги
 //!   й виходу, ковзне вікно через шар, ембедінги × √hidden;
-//! - `Gemma3ForCausalLM` і `Gemma3ForConditionalGeneration` (MamayLM v1/v2 на Gemma 3, лише текст):
+//! - `Gemma3ForCausalLM` і `Gemma3ForConditionalGeneration` (MamayLM v1/v2 на Gemma 3; зображення кодує `vision`):
 //!   qk-norm, окремий RoPE для локальних шарів, linear scaling для глобальних.
 //!
 //! Тернарні ваги: як у `transformers` (`integrations/bitnet.py`), {-1, 0, +1} з одним масштабом
@@ -464,26 +464,31 @@ impl HfConfig {
 
 // ---------------------------------------------------------------- safetensors (кілька файлів, mmap)
 
-struct TensorRef {
+pub(crate) struct TensorRef {
     shard: usize,
     dtype: Dtype,
     gguf_quant: Option<crate::quant::GgufQuant>,
-    shape: Vec<usize>,
+    pub(crate) shape: Vec<usize>,
     offset: usize,
     len: usize,
 }
 
-struct Shards {
+pub(crate) struct Shards {
     maps: Vec<Arc<Mmap>>,
     index: HashMap<String, TensorRef>,
 }
 
 impl Shards {
     fn from_gguf(gguf: &crate::gguf::Gguf) -> Self {
-        use crate::gguf::Encoding;
         let gemma = gguf.metadata.get("general.architecture").and_then(Value::as_str) == Some("gemma3");
-        let index = gguf.tensors.iter().filter_map(|(name, t)| {
-            let name = gguf_tensor_name(name, gemma)?;
+        Self::named(gguf, |name| gguf_tensor_name(name, gemma))
+    }
+
+    /// Тензори GGUF під іменами, які дає `name` (None — тензор не потрібен).
+    pub(crate) fn named(gguf: &crate::gguf::Gguf, name: impl Fn(&str) -> Option<String>) -> Self {
+        use crate::gguf::Encoding;
+        let index = gguf.tensors.iter().filter_map(|(raw, t)| {
+            let name = name(raw)?;
             let (dtype, gguf_quant) = match t.encoding {
                 Encoding::F32 => (Dtype::F32, None),
                 Encoding::F16 => (Dtype::F16, None),
@@ -497,7 +502,11 @@ impl Shards {
         Self { maps: vec![Arc::clone(&gguf.map)], index }
     }
 
-    fn open(dir: &Path) -> Result<Self> {
+    pub(crate) fn rename(&mut self, name: impl Fn(&str) -> Option<String>) {
+        self.index = std::mem::take(&mut self.index).into_iter().filter_map(|(old, t)| Some((name(&old)?, t))).collect();
+    }
+
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
@@ -535,13 +544,13 @@ impl Shards {
         Ok(Shards { maps, index })
     }
 
-    fn get(&self, name: &str) -> Result<&TensorRef> {
+    pub(crate) fn get(&self, name: &str) -> Result<&TensorRef> {
         self.index
             .get(name)
             .with_context(|| format!("у чекпойнті немає тензора {name}"))
     }
 
-    fn has(&self, name: &str) -> bool {
+    pub(crate) fn has(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }
 
@@ -554,7 +563,7 @@ impl Shards {
     }
 
     /// Будь-який дійсний тензор як f32 (для норм, масштабів, зміщень).
-    fn f32_vec(&self, name: &str) -> Result<Vec<f32>> {
+    pub(crate) fn f32_vec(&self, name: &str) -> Result<Vec<f32>> {
         let t = self.get(name)?;
         crate::buf::floats(t.dtype, self.bytes(t)).with_context(|| format!("{name}: тип {:?} не підтримується", t.dtype))
     }
@@ -758,6 +767,42 @@ pub struct HfModel {
     pub kv_precision: KvPrecision,
     /// Спільні префікси промптів між чатами.
     pub prefix_cache: PrefixCache,
+    images: std::sync::Mutex<Images>,
+}
+
+/// Найбільше токенів на одне зображення (Gemma 3 використовує саме стільки).
+pub const IMAGE_TOKENS: usize = 256;
+/// Номери, з яких починаються токени зображень: у словнику таких немає. Кожне зображення має
+/// власні номери, тож кеш K/V порівнює контексти зі світлинами так само, як звичайний текст.
+const IMAGE_BASE: u32 = 1 << 31;
+/// Скільки оброблених зображень тримати: кожне займає до 4 МБ, а рахується десятки секунд.
+const IMAGES_KEPT: usize = 8;
+
+/// Зір моделі й зображення, які вона вже бачила.
+#[derive(Default)]
+struct Images {
+    vision: Option<Arc<crate::vision::Vision>>,
+    /// Відбиток файлу → номер зображення.
+    known: HashMap<[u8; 32], u32>,
+    /// Вектори останніх зображень, найсвіжіше в кінці.
+    ready: Vec<(u32, Arc<Vec<Vec<f32>>>)>,
+}
+
+/// Номер зображення, якому належить токен.
+fn image_of(token: u32) -> Option<u32> {
+    token.checked_sub(IMAGE_BASE).map(|t| t / IMAGE_TOKENS as u32)
+}
+
+fn numbers(image: u32, len: usize) -> Vec<u32> {
+    let first = IMAGE_BASE + image * IMAGE_TOKENS as u32;
+    (first..first + len as u32).collect()
+}
+
+/// Ділить токени на пакети: текст по 32, а зображення цілком, бо його токени бачать одне одного.
+fn batches(tokens: &[u32]) -> impl Iterator<Item = &[u32]> {
+    tokens.chunk_by(|&a, &b| image_of(a) == image_of(b)).flat_map(|run| {
+        run.chunks(if image_of(run[0]).is_some() { IMAGE_TOKENS } else { 32 })
+    })
 }
 
 /// Точність, у якій зберігається KV-кеш HF-моделі.
@@ -1282,7 +1327,7 @@ fn gate(name: &str, g: &mut [f32], u: &[f32]) {
 
 /// e^x без викликів libm і розгалужень (відносна похибка до 1e-6): 2^n · e^r, |r| ≤ ln 2 / 2.
 #[inline(always)]
-fn fast_exp(x: f32) -> f32 {
+pub(crate) fn fast_exp(x: f32) -> f32 {
     let x = x.clamp(-87.0, 88.0);
     // Додавання 1.5 · 2^23 округлює до цілого й лишає його в молодших бітах мантиси.
     let shifted = x * std::f32::consts::LOG2_E + 12_582_912.0;
@@ -1673,6 +1718,7 @@ impl HfModel {
             quant,
             kv_precision: KvPrecision::default(),
             prefix_cache: PrefixCache::default(),
+            images: Default::default(),
             cfg,
         })
     }
@@ -1701,6 +1747,65 @@ impl HfModel {
             k: vec![kv.clone(); self.cfg.layers],
             v: vec![kv; self.cfg.layers],
         }
+    }
+
+    fn images(&self) -> std::sync::MutexGuard<'_, Images> {
+        self.images.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Зір моделі, якщо він є. Файл шукається за кожного звернення, доки не знайдеться,
+    /// тож доданий під час роботи сервера підхопиться без перезапуску.
+    pub fn vision(&self) -> Option<Arc<crate::vision::Vision>> {
+        if self.cfg.family != "gemma3" {
+            return None;
+        }
+        let mut images = self.images();
+        if images.vision.is_none() {
+            images.vision = crate::vision::Vision::find(&self.dir, self.cfg.hidden).map(Arc::new);
+        }
+        images.vision.clone()
+    }
+
+    /// Токени зображення з файлу `bytes` для промпту. Повторно те саме зображення не обробляється.
+    pub fn image_tokens(&self, bytes: &[u8], check: impl Fn(usize, usize) -> Result<()>) -> Result<Vec<u32>> {
+        use sha2::Digest;
+        let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        let mut images = self.images();
+        if let Some(at) = images.known.get(&hash).and_then(|id| images.ready.iter().position(|(known, _)| known == id)) {
+            let image = images.ready.remove(at);
+            let tokens = numbers(image.0, image.1.len());
+            images.ready.push(image);
+            return Ok(tokens);
+        }
+        drop(images);
+        let vision = self.vision().context("ця модель не бачить зображень")?;
+        let rows = vision.encode(&vision.pixels(&crate::vision::open(bytes)?), check)?;
+        Ok(self.keep_image(hash, rows))
+    }
+
+    pub(crate) fn keep_image(&self, hash: [u8; 32], rows: Vec<Vec<f32>>) -> Vec<u32> {
+        let mut images = self.images();
+        let next = images.known.len() as u32;
+        let id = *images.known.entry(hash).or_insert(next);
+        let tokens = numbers(id, rows.len());
+        images.ready.push((id, Arc::new(rows)));
+        if images.ready.len() > IMAGES_KEPT {
+            images.ready.remove(0);
+        }
+        tokens
+    }
+
+    /// Вектори токенів: зображення — вже готові, решта — з таблиці ембедінгів.
+    fn embed_tokens(&self, tokens: &[u32]) -> Vec<Vec<f32>> {
+        let Some(id) = tokens.first().copied().and_then(image_of) else {
+            return tokens.iter().map(|&t| self.embed_row(t)).collect();
+        };
+        let rows = self.images().ready.iter().find(|(known, _)| *known == id).map(|(_, rows)| Arc::clone(rows));
+        tokens.iter().map(|t| match &rows {
+            Some(rows) => rows[((t - IMAGE_BASE) as usize) % IMAGE_TOKENS].clone(),
+            // Draft-модель зображення не бачить: для неї це порожнє місце.
+            None => self.embed_row(0),
+        }).collect()
     }
 
     pub(crate) fn embed_row(&self, t: u32) -> Vec<f32> {
@@ -1807,14 +1912,14 @@ impl HfModel {
             }
         }
         st.truncate(lcp);
-        let tail = &ids[lcp..];
-        let final_start = ((tail.len() - 1) / 32) * 32;
-        for (i, chunk) in tail[..final_start].chunks(32).enumerate() {
-            check(lcp + i * 32, ids.len())?;
+        let mut chunks: Vec<&[u32]> = batches(&ids[lcp..]).collect();
+        let last = chunks.pop().expect("останній токен подається завжди");
+        for chunk in chunks {
+            check(st.pos(), ids.len())?;
             self.forward_chunk(st, chunk, lora, 0);
         }
-        check(lcp + final_start, ids.len())?;
-        let logits = self.forward_chunk(st, &tail[final_start..], lora, 1).pop().unwrap();
+        check(st.pos(), ids.len())?;
+        let logits = self.forward_chunk(st, last, lora, 1).pop().unwrap();
         check(ids.len(), ids.len())?;
         if lora.is_none() && fresh {
             self.prefix_cache.learn(st, ids);
@@ -1829,15 +1934,17 @@ impl HfModel {
 
     /// Як [`HfModel::feed`], але з LoRA-адаптером користувача (не вливається у ваги).
     pub fn feed_lora(&self, st: &mut HfState, tokens: &[u32], lora: Option<&HfLora>) -> Vec<f32> {
-        let Some((_, prefix)) = tokens.split_last() else { return Vec::new() };
-        // Keep the previous batch boundaries, but project only the final hidden state.
-        let final_start = (prefix.len() / 32) * 32;
-        self.advance(st, &tokens[..final_start], lora);
-        self.forward_chunk(st, &tokens[final_start..], lora, 1).pop().unwrap()
+        // Логіти потрібні лише після останнього токена.
+        let mut chunks: Vec<&[u32]> = batches(tokens).collect();
+        let Some(last) = chunks.pop() else { return Vec::new() };
+        for chunk in chunks {
+            self.forward_chunk(st, chunk, lora, 0);
+        }
+        self.forward_chunk(st, last, lora, 1).pop().unwrap()
     }
 
     pub(crate) fn advance(&self, st: &mut HfState, tokens: &[u32], lora: Option<&HfLora>) {
-        for chunk in tokens.chunks(32) {
+        for chunk in batches(tokens) {
             self.forward_chunk(st, chunk, lora, 0);
         }
     }
@@ -1868,7 +1975,8 @@ impl HfModel {
         let group = nh / nkv;
         let start = st.pos();
         let t_n = tokens.len();
-        let mut xs: Vec<Vec<f32>> = tokens.iter().map(|&t| self.embed_row(t)).collect();
+        let mut xs = self.embed_tokens(tokens);
+        let picture = image_of(tokens[0]).is_some();
         let scale = c.query_scale;
         let rotate = if self.interleaved_rope { rope_interleaved } else { rope_cached };
         let angles = rope_table(start, t_n, &self.inv_freq);
@@ -1918,8 +2026,10 @@ impl HfModel {
             let spans: Vec<(usize, usize, usize)> = (0..t_n * nkv)
                 .flat_map(|idx| {
                     let t = idx / nkv;
-                    let n = start + t + 1; // каузальна маска
-                    let j0 = window.map_or(0, |w| n.saturating_sub(w));
+                    let seen = start + t + 1;
+                    let j0 = window.map_or(0, |w| seen.saturating_sub(w));
+                    // Маска каузальна, але токени одного зображення бачать його цілком.
+                    let n = if picture { start + t_n } else { seen };
                     (j0..n)
                         .step_by(ATT_BLOCK)
                         .map(move |b| (idx, b, (b + ATT_BLOCK).min(n)))

@@ -33,6 +33,8 @@ class Message(val mine: Boolean, var text: String = "") {
     var millis = 0L
     /** Токенів за секунду; 0 — модель ще не писала або сервер старіший і не повідомляє. */
     var speed = 0.0
+    /** Фото, про які це повідомлення: їхні імена на сервері. */
+    var photos = listOf<String>()
     /** Повідомлення, які замінює цей запит, доки сервер не підтвердив, що забув їх. */
     var replaces = listOf<String>()
 
@@ -128,8 +130,11 @@ class Message(val mine: Boolean, var text: String = "") {
         .put("status", status).put("steps", steps).put("pending", pending).put("resumable", resumable)
         .put("rating", rating).put("model", model).put("web", web).put("tokens", tokens).put("millis", millis).put("speed", speed)
         .put("changed", changed).put("undone", undone).put("replaces", JSONArray(replaces))
+        .put("photos", JSONArray(photos))
 
     companion object {
+        private fun strings(list: JSONArray?) = list?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty()
+
         fun fromJson(j: JSONObject) = Message(j.optBoolean("mine"), j.optString("text")).apply {
             agent = j.optBoolean("agent")
             live = j.optBoolean("live")
@@ -152,7 +157,8 @@ class Message(val mine: Boolean, var text: String = "") {
             speed = j.optDouble("speed", 0.0)
             changed = j.optJSONArray("changed") ?: JSONArray()
             undone = j.optBoolean("undone")
-            replaces = j.optJSONArray("replaces")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty()
+            replaces = strings(j.optJSONArray("replaces"))
+            photos = strings(j.optJSONArray("photos"))
         }
     }
 }

@@ -43,6 +43,14 @@
   .fb button { padding:2px 8px; font-size:13px; }
   .fb button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
   .fb input { flex:1; min-width:160px; padding:3px 6px; border:1px solid var(--border); border-radius:6px; background:var(--card); }
+  .photos { display:flex; gap:8px; flex-wrap:wrap; }
+  .photos:empty { display:none; }
+  #photos { padding:12px 18px 0; }
+  .photos figure { margin:0; position:relative; }
+  .photos img { display:block; height:72px; max-width:160px; object-fit:cover; border-radius:8px; border:1px solid var(--border); }
+  .photos button { position:absolute; top:4px; right:4px; padding:0 6px; }
+  .msg.user .photos { margin-bottom:8px; }
+  .msg.user .photos img { height:auto; max-height:240px; max-width:100%; }
   .note { margin-top:8px; font-size:13px; opacity:.8; }
   .cut { margin-top:8px; padding:6px 10px; border:1px solid #d9a400; border-radius:8px; font-size:13px; }
   .speed { margin-top:6px; font-size:12.5px; color:var(--muted); font-variant-numeric:tabular-nums; }
@@ -115,8 +123,9 @@
   <div id="log">
     <div class="msg sys">Ваги вбудованої демомоделі не навчені, тому її текст випадковий. Зате видно, як працює весь конвеєр: роутер, пам'ять, speculative decoding, early exit і MoE. Розкажіть про себе («Мене звати…», «Я живу в…»), завершіть сесію і спитайте «Як мене звати?».</div>
   </div>
+  <div id="photos" class="photos"></div>
   <form id="f">
-    <button type="button" id="attach" title="Додати файл, щоб запитати про нього">📎 Файл</button>
+    <button type="button" id="attach" title="Додати фото чи файл, щоб запитати про нього">📎 Файл</button>
     <input type="file" id="filePicker" multiple hidden>
     <textarea id="text" placeholder="Запитання або завдання… (Enter — надіслати, Shift+Enter — новий рядок)"></textarea>
     <button class="primary" id="send">Надіслати</button>
@@ -790,6 +799,29 @@ async function loadDocs() {
     ul.append(li);
   }
 }
+// Фото, додані до наступного повідомлення: назва на сервері й адреса мініатюри.
+const MAX_PHOTOS = 4;
+let photos = [];
+const isPhoto = (name) => /\.(jpe?g|png|webp|gif|bmp|tiff?)$/i.test(name);
+function photoStrip(list, remove) {
+  return list.map(p => {
+    const figure = el("figure", "");
+    const img = el("img", "");
+    img.src = p.url;
+    img.alt = img.title = p.name;
+    figure.append(img);
+    if (remove) {
+      const button = el("button", "", "✕");
+      button.type = "button";
+      button.title = "Не надсилати це фото";
+      button.setAttribute("aria-label", "Не надсилати " + p.name);
+      button.onclick = () => { photos = photos.filter(other => other !== p); URL.revokeObjectURL(p.url); showPhotos(); };
+      figure.append(button);
+    }
+    return figure;
+  });
+}
+function showPhotos() { $("photos").replaceChildren(...photoStrip(photos, true)); }
 async function upload(files) {
   $("attach").disabled = true;
   for (const file of files) {
@@ -797,7 +829,16 @@ async function upload(files) {
     try {
       const r = await api(`/api/files?user_id=${encodeURIComponent(user())}&name=${encodeURIComponent(file.name)}`,
         { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file });
-      note.textContent = `Додано файл «${r.name}». Запитайте про нього, назвавши файл.`;
+      if (!isPhoto(r.name)) {
+        note.textContent = `Додано файл «${r.name}». Запитайте про нього, назвавши файл.`;
+      } else if (photos.length < MAX_PHOTOS) {
+        note.remove();
+        photos.push({ name: r.name, url: URL.createObjectURL(file) });
+        showPhotos();
+        $("text").focus();
+      } else {
+        note.textContent = `Фото «${r.name}» збережено, але в одному повідомленні може бути до ${MAX_PHOTOS} фото. Щоб запитати про нього потім, назвіть файл.`;
+      }
     } catch (err) {
       note.textContent = `Не вдалося додати «${file.name}»: ${err.message}`;
     }
@@ -809,6 +850,13 @@ $("attach").onclick = () => $("filePicker").click();
 $("filePicker").onchange = () => { upload([...$("filePicker").files]); $("filePicker").value = ""; };
 document.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
 document.addEventListener("drop", (e) => { if (e.dataTransfer.files.length) { e.preventDefault(); upload([...e.dataTransfer.files]); } });
+// Знімок екрана можна вставити з буфера обміну.
+$("text").addEventListener("paste", (e) => {
+  const images = [...e.clipboardData.files].filter(f => f.type.startsWith("image/"));
+  if (!images.length || e.clipboardData.types.includes("text/plain")) return;
+  e.preventDefault();
+  upload(images);
+});
 
 // ---------- Проєкти: користувач бачить лише назви, теки розміщує сервер ----------
 const projectKey = () => "kerno-project:" + user();
@@ -891,17 +939,27 @@ const MAX_MESSAGE = 4000;
 $("f").addEventListener("submit", async (e) => {
   e.preventDefault();
   if ($("send").disabled) return;
-  const text = $("text").value.trim();
-  if (text) await sendMessage(text);
+  // Фото, що ще надсилається, не повинно лишитися без свого запитання.
+  if ($("attach").disabled) return;
+  const text = $("text").value.trim() || (photos.length ? "Що на фото?" : "");
+  if (text) await sendMessage(text, photos);
 });
-async function sendMessage(text) {
+async function sendMessage(text, sent = []) {
   const length = [...text].length;
   if (length > MAX_MESSAGE) {
     add("sys", `Повідомлення задовге: ${length} символів, а сервер приймає до ${MAX_MESSAGE}. Скоротіть його або надішліть частинами.`);
     return;
   }
   if ($("text").value.trim() === text) $("text").value = "";
-  add("user", text);
+  const mine = add("user", text);
+  if (sent.length) {
+    const strip = el("div", "photos");
+    strip.append(...photoStrip(sent));
+    mine.prepend(strip);
+    photos = [];
+    showPhotos();
+  }
+  const names = sent.map(p => p.name);
   $("send").disabled = true;
   const model = $("messageModel").value;
   const pending = add("bot", "…");
@@ -910,7 +968,7 @@ async function sendMessage(text) {
   let next = null;
   try {
     // Звичайна відповідь чи робота з інструментами, вирішує сервер.
-    const route = await api("/api/dispatch", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, model, workspace: workspace() }) });
+    const route = await api("/api/dispatch", { method: "POST", body: JSON.stringify({ user_id: user(), message: text, photos: names, model, workspace: workspace() }) });
     if (route.repo) {
       const p = await openProject("/api/projects", { name: route.repo.url }, message => { pending.textContent = message; });
       localStorage.setItem(key, p.workspace);
@@ -924,7 +982,7 @@ async function sendMessage(text) {
       renderAgent(pending, await runAgent("/api/agent", {user_id: user(), message: text, model, web_search, helper: route.helper, workspace: workspace()}, pending));
       return;
     }
-    renderChat(pending, await runJob("/api/chat", {user_id: user(), message: text, model, web_search}, liveChat(pending, user())));
+    renderChat(pending, await runJob("/api/chat", {user_id: user(), message: text, photos: names, model, web_search}, liveChat(pending, user())));
   } catch (err) {
     pending.textContent = errorText(err);
   } finally {
