@@ -37,13 +37,6 @@
 //!   GET    /api/workspace?user_id= проєкт коду чату (user_id = "user~chat" — окремий чат)
 //!   POST   /api/workspace          {"user_id", "path": "назва проєкту" | "/abs/dir" | null} — задати проєкт для чату
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-
-use axum::extract::{Query, State};
-use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
-
 mod access;
 mod admin;
 mod awake;
@@ -52,6 +45,13 @@ mod files;
 mod github;
 mod jobs;
 mod remote;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Query, State};
+use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -678,7 +678,7 @@ async fn adapters(
     Query(q): Query<UserReq>,
 ) -> Result<impl IntoResponse, AppError> {
     Ok(Json(
-        blocking(st.engine, move |e| Ok(e.adapters_info_for(&q.user_id, q.model.as_deref()))).await?,
+        blocking(st.engine, move |e| Ok(e.adapters_info(&q.user_id, q.model.as_deref()))).await?,
     ))
 }
 
@@ -696,7 +696,7 @@ async fn rollback(
     Json(r): Json<RollbackReq>,
 ) -> Result<impl IntoResponse, AppError> {
     let active = blocking(st.engine, move |e| {
-        e.rollback_adapter_for(&r.user_id, r.version, r.model.as_deref())
+        e.rollback_adapter(&r.user_id, r.version, r.model.as_deref())
     })
     .await?;
     Ok(Json(serde_json::json!({ "active": active })))

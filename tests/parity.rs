@@ -113,7 +113,7 @@ fn check(cfg: Config, server_quant: Option<kerno::quant::Precision>) -> anyhow::
         let mut stats = server.new_stats();
         let mut max_diff = 0f32;
         for (t, &tok) in toks.iter().enumerate() {
-            let out = server.step(&mut st, tok, false, &mut stats).logits;
+            let out = server.step(&mut st, tok, false, &mut stats);
             for (a, b) in out.iter().zip(&logits[t]) {
                 max_diff = max_diff.max((a - b).abs());
             }

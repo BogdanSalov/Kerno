@@ -227,8 +227,7 @@ fn bytes_for(cfg: &Config, bulk: Precision) -> (usize, usize, usize) {
     let skel = Model::skeleton(cfg.clone());
     let mut total = 0;
     let mut bytes = cfg.vocab * cfg.d_model * 4; // ембедінги лишаються f32
-    for (name, kind) in skel.linear_names() {
-        let l = skel.linear(&name).unwrap();
+    for (kind, l) in skel.linears() {
         let n = l.params();
         total += n;
         bytes += match layer_precision(kind, bulk) {
@@ -398,22 +397,11 @@ fn main() -> Result<()> {
         Cmd::HfLoraList { model, user, adapters_dir } => {
             let store = hf_store(adapters_dir, &model);
             let user = kerno::pipeline::sanitize_user(&user);
-            let active = store.state(&user).active;
-            for m in store.list(&user) {
-                println!(
-                    "{} v{:<3} {} прикладів {:>3}  {}",
-                    if Some(m.version) == active { "*" } else { " " },
-                    m.version,
-                    if m.accepted { "прийнято " } else { "відхилено" },
-                    m.filter.used,
-                    m.reason
-                );
-            }
-            println!("активна: {}", active.map_or("базова модель".into(), |v| format!("v{v}")));
+            println!("{}", store.summary(&user));
         }
         Cmd::HfLoraRollback { model, user, adapters_dir, to } => {
             let v = hf_store(adapters_dir, &model).rollback(&kerno::pipeline::sanitize_user(&user), to)?;
-            println!("активна: {}", v.map_or("базова модель".into(), |v| format!("v{v}")));
+            println!("{}", kerno::adapters::active_line(v));
         }
     }
     Ok(())

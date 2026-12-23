@@ -502,6 +502,16 @@ pub fn quantize_act_i8(x: &[f32]) -> (Vec<i8>, f32) {
     )
 }
 
+fn transpose(cols: Vec<Vec<f32>>, t: usize, out_dim: usize) -> Vec<Vec<f32>> {
+    let mut res = vec![vec![0f32; out_dim]; t];
+    for (r, col) in cols.iter().enumerate() {
+        for (i, v) in col.iter().enumerate() {
+            res[i][r] = *v;
+        }
+    }
+    res
+}
+
 impl Linear {
     pub fn new(in_dim: usize, out_dim: usize, rng: &mut Rng) -> Self {
         if PLACEHOLDER.with(|p| p.get()) {
@@ -527,17 +537,17 @@ impl Linear {
         let ok = match &weights {
             Weights::Gguf { data, format } => {
                 let (block, bytes) = format.layout();
-                in_dim % block == 0 && n / block * bytes == data.len()
+                in_dim.is_multiple_of(block) && n / block * bytes == data.len()
             }
             Weights::F64(w) => w.len() == n,
             Weights::F32(w) => w.len() == n,
             Weights::Bf16(w) | Weights::F16(w) => w.len() == n,
             Weights::Int8 { q, scale } => q.len() == n && scale.len() == out_dim,
             Weights::Int4 { q, scale } => {
-                q.len() == groups * 16 && scale.len() == groups && in_dim % GROUP == 0
+                q.len() == groups * 16 && scale.len() == groups && in_dim.is_multiple_of(GROUP)
             }
             Weights::Ternary { q, scale } => {
-                in_dim % TERNARY_BLOCK == 0 && q.len() == n / 4 && scale.len() == out_dim
+                in_dim.is_multiple_of(TERNARY_BLOCK) && q.len() == n / 4 && scale.len() == out_dim
             }
         };
         anyhow::ensure!(ok, "розміри ваг не відповідають шару {out_dim}×{in_dim}");
@@ -719,7 +729,7 @@ impl Linear {
         get: impl Fn(usize, usize) -> i8 + Sync,
     ) -> anyhow::Result<Linear> {
         anyhow::ensure!(
-            in_dim % TERNARY_BLOCK == 0,
+            in_dim.is_multiple_of(TERNARY_BLOCK),
             "in_dim {in_dim} не кратний {TERNARY_BLOCK}"
         );
         anyhow::ensure!(
@@ -928,14 +938,28 @@ impl Linear {
         if p == self.precision() && !matches!(self.weights, Weights::Gguf { .. }) {
             return self.clone();
         }
-        if p == Precision::Ternary && self.in_dim % TERNARY_BLOCK != 0 {
+        if p == Precision::Ternary && !self.in_dim.is_multiple_of(TERNARY_BLOCK) {
             return self.quantized(Precision::Int8);
         }
-        if p == Precision::Int4 && self.in_dim % GROUP != 0 {
+        if p == Precision::Int4 && !self.in_dim.is_multiple_of(GROUP) {
             // int4 вимагає рядків, кратних групі; інакше лишаємо int8.
             return self.quantized(Precision::Int8);
         }
         let w = self.weights_f32();
+        let n = self.in_dim;
+        let row = |r: usize| &w[r * n..(r + 1) * n];
+        if matches!(p, Precision::Int8 | Precision::Int4) {
+            return Self::quantize_rows(n, self.out_dim, p, |r, buf| buf.copy_from_slice(row(r))).expect("розміри шару перевірено");
+        }
+        if p == Precision::Ternary {
+            // BitNet b1.58: масштаб = середнє |w| рядка, w_q = round(clamp(w / масштаб, -1, 1)).
+            let scale: Vec<f32> = (0..self.out_dim)
+                .into_par_iter()
+                .map(|r| (row(r).iter().map(|v| v.abs()).sum::<f32>() / n as f32).max(1e-8))
+                .collect();
+            return Self::ternary_from_fn(n, self.out_dim, scale.clone(), |r, c| (w[r * n + c] / scale[r]).round().clamp(-1.0, 1.0) as i8)
+                .expect("розміри шару перевірено");
+        }
         let weights = match p {
             Precision::F64 => Weights::F64(self.weights_f64().into()),
             Precision::F32 => Weights::F32(w.into()),
@@ -951,69 +975,7 @@ impl Linear {
                     .collect::<Vec<_>>()
                     .into(),
             ),
-            Precision::Int8 => {
-                let mut q = Vec::with_capacity(w.len());
-                let mut scale = Vec::with_capacity(self.out_dim);
-                for row in w.chunks(self.in_dim) {
-                    let max = row.iter().fold(0f32, |m, v| m.max(v.abs()));
-                    let s = if max == 0.0 { 1.0 } else { max / 127.0 };
-                    scale.push(s);
-                    q.extend(
-                        row.iter()
-                            .map(|v| (v / s).round().clamp(-127.0, 127.0) as i8),
-                    );
-                }
-                Weights::Int8 {
-                    q: q.into(),
-                    scale: scale.into(),
-                }
-            }
-            Precision::Int4 => {
-                let groups = w.len().div_ceil(GROUP);
-                let mut scale = Vec::with_capacity(groups);
-                let mut q = vec![0x88u8; groups * 16];
-                for (g, vals) in w.chunks(GROUP).enumerate() {
-                    let s = best_int4_scale(vals);
-                    scale.push(s);
-                    for (k, v) in vals.iter().enumerate() {
-                        let nib = ((v / s).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
-                        let b = &mut q[g * 16 + k % 16];
-                        *b = if k < 16 {
-                            (*b & 0xF0) | nib
-                        } else {
-                            (*b & 0x0F) | (nib << 4)
-                        };
-                    }
-                }
-                Weights::Int4 {
-                    q: q.into(),
-                    scale: scale.into(),
-                }
-            }
-            Precision::Ternary => {
-                // BitNet b1.58: масштаб = середнє |w| рядка, w_q = round(clamp(w / масштаб, -1, 1)).
-                let n = self.in_dim;
-                let mut q = vec![0u8; w.len() / 4];
-                let mut scale = Vec::with_capacity(self.out_dim);
-                for (r, row) in w.chunks(n).enumerate() {
-                    let s = (row.iter().map(|v| v.abs()).sum::<f32>() / n as f32).max(1e-8);
-                    scale.push(s);
-                    for (c, v) in row.iter().enumerate() {
-                        let t = (v / s).round().clamp(-1.0, 1.0) as i32;
-                        let code: u8 = match t {
-                            1 => 1,
-                            -1 => 2,
-                            _ => 0,
-                        };
-                        let (blk, k) = (c / TERNARY_BLOCK, c % TERNARY_BLOCK);
-                        q[r * n / 4 + blk * 16 + k % 16] |= code << (2 * (k / 16));
-                    }
-                }
-                Weights::Ternary {
-                    q: q.into(),
-                    scale: scale.into(),
-                }
-            }
+            Precision::Int8 | Precision::Int4 | Precision::Ternary => unreachable!("цілі ваги оброблено вище"),
         };
         Linear {
             in_dim: self.in_dim,
@@ -1050,17 +1012,17 @@ pub fn quantize_act_q8(x: &[f32]) -> ActQ8 {
 }
 
 /// Скалярний int4 × int8 (для CPU без AVX2 і для перевірки).
-fn dot_q4_q8_scalar(q: &[u8], scale: &[f32], a: &ActQ8, g0: usize) -> f32 {
+fn dot_q4_q8_scalar(q: &[u8], scale: &[f32], a: &ActQ8) -> f32 {
     let mut total = 0f32;
     for (g, s) in scale.iter().enumerate() {
         let bytes = &q[g * 16..g * 16 + 16];
-        let xs = &a.q[(g0 + g) * GROUP..(g0 + g + 1) * GROUP];
+        let xs = &a.q[g * GROUP..(g + 1) * GROUP];
         let mut acc = 0i32;
         for j in 0..16 {
             acc += ((bytes[j] & 0x0F) as i32 - 8) * xs[j] as i32
                 + ((bytes[j] >> 4) as i32 - 8) * xs[j + 16] as i32;
         }
-        total += s * a.d[g0 + g] * acc as f32;
+        total += s * a.d[g] * acc as f32;
     }
     total
 }
@@ -1247,7 +1209,7 @@ unsafe fn dot_i8_q8_r4(w: [&[i8]; 4], a: &ActQ8) -> [f32; 4] {
         let x = unsafe { _mm256_loadu_si256(a.q.as_ptr().add(g * 32) as *const __m256i) };
         let xd = _mm256_set1_ps(a.d[g]);
         for r in 0..4 {
-            _mm_prefetch::<_MM_HINT_T0>(w[r].as_ptr().wrapping_add(g * 32 + 512) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(w[r].as_ptr().wrapping_add(g * 32 + 512));
             let wv = unsafe { _mm256_loadu_si256(w[r].as_ptr().add(g * 32) as *const __m256i) };
             let p = _mm256_madd_epi16(
                 _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(x, wv)),
@@ -1276,7 +1238,7 @@ impl Linear {
     /// Чи підтримує шар множення на int8-активації ([`Linear::forward_batch_q8`]).
     pub fn supports_q8(&self) -> bool {
         match self.weights {
-            Weights::Int4 { .. } | Weights::Int8 { .. } => self.in_dim % GROUP == 0,
+            Weights::Int4 { .. } | Weights::Int8 { .. } => self.in_dim.is_multiple_of(GROUP),
             // Без AVX2 блоки GGUF розпаковуються у f32 (`forward_batch`).
             Weights::Gguf { .. } => has_fma(),
             _ => false,
@@ -1384,9 +1346,9 @@ impl Linear {
                             unsafe { dot_q4_q8_avx2(qr, sr, &a.q, &a.d) }
                         }
                         #[cfg(not(target_arch = "x86_64"))]
-                        dot_q4_q8_scalar(qr, sr, a, 0)
+                        dot_q4_q8_scalar(qr, sr, a)
                     } else {
-                        dot_q4_q8_scalar(qr, sr, a, 0)
+                        dot_q4_q8_scalar(qr, sr, a)
                     };
                 }
             }
@@ -1518,7 +1480,7 @@ impl Linear {
                 let s = scale[r];
                 out.iter_mut().zip(&q[base..]).for_each(|(o, v)| *o = *v as f32 * s);
             }
-            Weights::Int4 { q, scale } if c0 % GROUP == 0 && out.len() % GROUP == 0 => {
+            Weights::Int4 { q, scale } if c0.is_multiple_of(GROUP) && out.len().is_multiple_of(GROUP) => {
                 let g0 = base / GROUP;
                 for (gi, o) in out.chunks_exact_mut(GROUP).enumerate() {
                     let g = g0 + gi;
@@ -1593,7 +1555,7 @@ impl Linear {
         p: Precision,
         row: impl Fn(usize, &mut [f32]) + Sync,
     ) -> anyhow::Result<Linear> {
-        anyhow::ensure!(in_dim % GROUP == 0, "in_dim {in_dim} не кратний {GROUP}");
+        anyhow::ensure!(p != Precision::Int4 || in_dim.is_multiple_of(GROUP), "in_dim {in_dim} не кратний {GROUP}");
         let weights = match p {
             Precision::Int8 => {
                 let mut q: Vec<i8> = crate::cpu::zeroed_vec(in_dim * out_dim);
@@ -1686,7 +1648,7 @@ mod tests {
         for p in [Precision::Int8, Precision::Int4] {
             let l = Linear::from_weights(cols, rows, w.clone()).quantized(p);
             assert!(l.supports_q8());
-            let one = l.forward_batch_q8(&[x.clone()]).pop().unwrap();
+            let one = l.forward_batch_q8(std::slice::from_ref(&x)).pop().unwrap();
             let two = l.forward_batch_q8(&[x.clone(), x.clone()]);
             let d = one
                 .iter()
@@ -1835,14 +1797,4 @@ mod tests {
             }
         }
     }
-}
-
-fn transpose(cols: Vec<Vec<f32>>, t: usize, out_dim: usize) -> Vec<Vec<f32>> {
-    let mut res = vec![vec![0f32; out_dim]; t];
-    for (r, col) in cols.iter().enumerate() {
-        for (i, v) in col.iter().enumerate() {
-            res[i][r] = *v;
-        }
-    }
-    res
 }

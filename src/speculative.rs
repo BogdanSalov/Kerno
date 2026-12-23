@@ -52,7 +52,7 @@ pub fn greedy_generate(
 ) -> Vec<u32> {
     let mut out = Vec::new();
     while out.len() < max_new {
-        let t = argmax(&model.step(st, last, allow_exit, stats).logits) as u32;
+        let t = argmax(&model.step(st, last, allow_exit, stats)) as u32;
         out.push(t);
         crate::progress::tokens(&out);
         last = t;
@@ -85,7 +85,7 @@ pub fn speculative_generate(
         let mut proposals = Vec::with_capacity(k);
         let mut cur = last;
         for _ in 0..k {
-            let t = argmax(&draft.step(ds, cur, false, dstats).logits) as u32;
+            let t = argmax(&draft.step(ds, cur, false, dstats)) as u32;
             snaps.push(ds.clone()); // snaps[j] = стан після last, d1..d_j
             proposals.push(t);
             cur = t;
@@ -97,7 +97,7 @@ pub fn speculative_generate(
         let mut cur = last;
         let mut correction = None;
         for &p in &proposals {
-            let t = argmax(&target.step(ts, cur, allow_exit, tstats).logits) as u32;
+            let t = argmax(&target.step(ts, cur, allow_exit, tstats)) as u32;
             if t == p {
                 accepted += 1;
                 cur = p;
@@ -114,7 +114,7 @@ pub fn speculative_generate(
             Some(t) => Some(t),
             // Усі прийняті: великий прохід дає ще один «бонусний» токен.
             None if all_ok && proposals[k - 1] != eos => {
-                Some(argmax(&target.step(ts, cur, allow_exit, tstats).logits) as u32)
+                Some(argmax(&target.step(ts, cur, allow_exit, tstats)) as u32)
             }
             None => None,
         };

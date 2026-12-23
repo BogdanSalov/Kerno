@@ -163,7 +163,7 @@ struct Panel {
 pub(crate) unsafe fn k_rows(format: GgufQuant, rows: &[u8], row_bytes: usize, acts: &[ActQ256], out: &mut [f32]) {
     let t_n = acts.len();
     let blocks = row_bytes / format.layout().1;
-    assert!(rows.len() == row_bytes * (out.len() / t_n) && row_bytes % format.layout().1 == 0);
+    assert!(rows.len() == row_bytes * (out.len() / t_n) && row_bytes.is_multiple_of(format.layout().1));
     assert!(acts.iter().all(|a| a.d.len() == blocks));
     // SAFETY: можливості процесора гарантує викликач, розміри перевірено вище.
     unsafe {
@@ -423,7 +423,7 @@ impl GgufQuant {
     pub(crate) unsafe fn dot_q8<const T: usize>(self, row: &[u8], acts: [&ActQ8; T]) -> [f32; T] {
         use std::arch::x86_64::*;
         let (size, bytes) = self.layout();
-        debug_assert!(row.len() % bytes == 0 && acts.iter().all(|a| a.q.len() == row.len() / bytes * size));
+        debug_assert!(row.len().is_multiple_of(bytes) && acts.iter().all(|a| a.q.len() == row.len() / bytes * size));
         debug_assert!(!self.is_k());
         let ones = _mm256_set1_epi16(1);
         let m4 = _mm256_set1_epi8(15);

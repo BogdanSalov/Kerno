@@ -73,7 +73,7 @@ fn prefix_cache_reuses_system_prompt() {
     let system: Vec<u32> = (0..40).map(|i| (i * 7 % 90 + 3) as u32).collect();
     let chat = |tail: u32| -> Vec<u32> {
         let mut v = system.clone();
-        v.extend((1..11).map(|i| (i * tail % 90 + 3) as u32));
+        v.extend((1..11).map(|i| i * tail % 90 + 3));
         v
     };
     for p in [KvPrecision::F32, KvPrecision::Int8] {

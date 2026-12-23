@@ -47,15 +47,13 @@ fn main() -> anyhow::Result<()> {
         let t0 = Instant::now();
         let mut logits = Vec::new();
         for i in 0..n {
-            logits = m
-                .step(&mut st, (i * 31 % 256) as u32, false, &mut stats)
-                .logits;
+            logits = m.step(&mut st, (i * 31 % 256) as u32, false, &mut stats);
         }
         let prefill = n as f64 / t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
         for _ in 0..n {
             let t = argmax(&logits) as u32;
-            logits = m.step(&mut st, t, false, &mut stats).logits;
+            logits = m.step(&mut st, t, false, &mut stats);
         }
         let gen = n as f64 / t0.elapsed().as_secs_f64();
         println!("{:<6} {:>14.0} {:>16.0}", format!("{p:?}"), prefill, gen);

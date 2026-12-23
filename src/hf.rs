@@ -556,22 +556,7 @@ impl Shards {
     /// Будь-який дійсний тензор як f32 (для норм, масштабів, зміщень).
     fn f32_vec(&self, name: &str) -> Result<Vec<f32>> {
         let t = self.get(name)?;
-        let b = self.bytes(t);
-        Ok(match t.dtype {
-            Dtype::F32 => b
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-            Dtype::BF16 => b
-                .chunks_exact(2)
-                .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
-                .collect(),
-            Dtype::F16 => b
-                .chunks_exact(2)
-                .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
-                .collect(),
-            d => bail!("{name}: тип {d:?} не підтримується"),
-        })
+        crate::buf::floats(t.dtype, self.bytes(t)).with_context(|| format!("{name}: тип {:?} не підтримується", t.dtype))
     }
 
     /// Дійсна матриця [out, in] без копіювання (bf16/f16/f32 з mmap).
@@ -593,37 +578,18 @@ impl Shards {
         };
         Linear::from_raw(in_dim, out_dim, w)
     }
-}
 
-
-impl Shards {
     /// Рядок r дійсної матриці [rows, n] у `out` (bf16/f16/f32).
     fn read_row(&self, t: &TensorRef, r: usize, n: usize, out: &mut [f32]) {
-        let b = self.bytes(t);
-        match t.dtype {
-            Dtype::BF16 => {
-                for (o, c) in out.iter_mut().zip(b[r * n * 2..(r + 1) * n * 2].chunks_exact(2)) {
-                    *o = half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
-                }
-            }
-            Dtype::F16 => {
-                for (o, c) in out.iter_mut().zip(b[r * n * 2..(r + 1) * n * 2].chunks_exact(2)) {
-                    *o = half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
-                }
-            }
-            _ => {
-                for (o, c) in out.iter_mut().zip(b[r * n * 4..(r + 1) * n * 4].chunks_exact(4)) {
-                    *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                }
-            }
-        }
+        let row = n * t.dtype.bitsize() / 8;
+        crate::buf::read_floats(t.dtype, &self.bytes(t)[r * row..(r + 1) * row], out);
     }
 
     /// Дійсна матриця: як у файлі або квантизована до int8/int4 пострічково.
     fn float_or_quant(&self, name: &str, in_dim: usize, out_dim: usize, quant: Option<Precision>) -> Result<Linear> {
         let t = self.get(name)?;
         match quant {
-            Some(p) if in_dim % crate::quant::GROUP == 0 && matches!(t.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) => {
+            Some(p) if in_dim.is_multiple_of(crate::quant::GROUP) && matches!(t.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) => {
                 ensure!(
                     t.shape.iter().product::<usize>() == in_dim * out_dim,
                     "{name}: форма {:?}, очікувалось [{out_dim}, {in_dim}]",
@@ -835,7 +801,7 @@ impl KvStore {
             KvPrecision::F16 => KvBuf::F16(vec![]),
             KvPrecision::Int8 => KvBuf::Int8 { q: vec![], s: vec![] },
         };
-        let blk = if head_dim % KV_BLOCK == 0 { KV_BLOCK } else { head_dim };
+        let blk = if head_dim.is_multiple_of(KV_BLOCK) { KV_BLOCK } else { head_dim };
         KvStore { buf, row, blk }
     }
 

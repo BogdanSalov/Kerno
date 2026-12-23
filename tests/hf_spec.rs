@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use kerno::hf::{HfModel, Sampling, ScaleMode};
-use kerno::hf_spec::{generate, Draft, GenParams, Target};
+use kerno::hf_spec::{generate, Draft, Enough, GenParams, Target};
 use kerno::tensor::Rng;
 
 fn load(kind: &str) -> HfModel {
@@ -127,7 +127,7 @@ fn finished_tells_a_stop_token_from_a_limit() {
     let m = load("hf-llama");
     let sampling = Sampling { temperature: 0.0, repetition_penalty: 1.0, ..Default::default() };
     let prompt: Vec<u32> = (0..20).map(|i| (i * 7 % 90 + 3) as u32).collect();
-    let gen_until = |stop: &[u32], enough: Option<&dyn Fn(&[u32]) -> bool>, with_draft: bool| {
+    let gen_until = |stop: &[u32], enough: Option<Enough>, with_draft: bool| {
         let (mut st, mut ds) = (m.new_state(), m.new_state());
         let (logits, _) = m.prefill(&mut st, &prompt, None);
         generate(

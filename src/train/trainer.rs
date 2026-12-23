@@ -314,7 +314,7 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
         state.step += 1;
         tokens_since += h.batch * h.seq_len;
 
-        if state.step % h.log_every == 0 {
+        if state.step.is_multiple_of(h.log_every) {
             let el = timer.elapsed().as_secs_f64();
             eprintln!(
                 "[{stage}] крок {:>6}/{} | loss {:.4} | ce {:.4}{} | lr {:.2e} | |g| {:.2} | {:.0} ток/с",
@@ -335,7 +335,7 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
         }
 
         let last = state.step == h.steps;
-        if !eval_set.is_empty() && (state.step % h.eval_every == 0 || last) {
+        if !eval_set.is_empty() && (state.step.is_multiple_of(h.eval_every) || last) {
             let mut total = 0f32;
             for b in &eval_set {
                 let o = model.forward(&b.input, b.memory.as_ref())?;
@@ -352,7 +352,7 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
                 copy_tokenizer(&tokenizer, &out.join("best"))?;
             }
         }
-        if state.step % h.save_every == 0 || last {
+        if state.step.is_multiple_of(h.save_every) || last {
             save(&varmap, &cfg, &out, &state)?;
             eprintln!("[{stage}] чекпойнт збережено: {}", out.display());
         }

@@ -96,7 +96,7 @@ impl Caller {
         let mut ip = peer;
         if forwarded && !public && peer.is_loopback() {
             // Останню адресу дописує сам проксі, а попередні міг вигадати клієнт.
-            let last = headers.get_all("x-forwarded-for").iter().last().and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next());
+            let last = headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next());
             ip = last.and_then(|v| v.trim().parse::<IpAddr>().ok()).map_or(peer, |ip| ip.to_canonical());
         }
         if let IpAddr::V6(v6) = ip {

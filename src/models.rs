@@ -98,9 +98,7 @@ impl Settings {
     pub fn chat_model(&self) -> Option<&str> {
         self.models.chat.as_deref().or(self.default_model.as_deref())
     }
-}
 
-impl Settings {
     /// Читає файл; відносні шляхи рахуються від теки, де він лежить.
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| format!("не вдалося прочитати {}", path.display()))?;
@@ -223,7 +221,7 @@ pub fn scan(models_dir: Option<&Path>) -> Vec<ModelEntry> {
 /// Конфіг рушія для вибраної моделі. LoRA-адаптери кожної моделі лежать окремо: `<adapters_root>/<name>`.
 pub fn engine_config(base: &EngineConfig, hf_template: &HfOptions, m: &ModelEntry, adapters_root: &Path) -> EngineConfig {
     let mut c = base.clone();
-    c.adapters_dir = adapters_root.join(sanitize(&m.name));
+    c.adapters_dir = adapters_root.join(crate::pipeline::sanitize_user(&m.name));
     match m.kind {
         Kind::Builtin => {
             c.checkpoint = None;
@@ -274,10 +272,6 @@ pub fn hf_dir(models_dir: Option<&Path>, name: &str) -> Result<PathBuf> {
         m.kind
     );
     Ok(m.dir.clone().expect("тека моделі"))
-}
-
-fn sanitize(name: &str) -> String {
-    crate::pipeline::sanitize_user(name)
 }
 
 #[cfg(test)]

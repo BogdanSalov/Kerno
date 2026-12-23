@@ -28,3 +28,6 @@ rustc-ice-*.txt
 # Проєкти користувачів (workspace_root)
 /projects/
 models/
+
+# Кеш Python
+__pycache__/

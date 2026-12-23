@@ -90,7 +90,8 @@ fn names(files: &[(String, u64)], limit: usize) -> String {
 }
 
 type CacheKey = (PathBuf, SystemTime, u64);
-static CACHE: LazyLock<Mutex<Vec<(CacheKey, Arc<Document>)>>> = LazyLock::new(Mutex::default);
+type Cache = Vec<(CacheKey, Arc<Document>)>;
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
 /// Розібраний документ. Повторні запити до того самого файлу беруть його з пам'яті.
 fn open(path: &Path) -> Result<Arc<Document>> {

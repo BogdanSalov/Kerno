@@ -281,12 +281,12 @@ fn roles_routing_and_hf_lora_end_to_end() {
     e.reload_user_models("u");
     let d = e.chat("u", "Hi there").unwrap();
     assert_eq!(d.adapter, Some(1));
-    assert_eq!(e.adapters_info("u").active, Some(1));
+    assert_eq!(e.adapters_info("u", None).active, Some(1));
     // Модель для коду має свої адаптери: тут їх немає.
-    assert_eq!(e.adapters_info_for("u", Some("code-m")).active, None);
+    assert_eq!(e.adapters_info("u", Some("code-m")).active, None);
     // Повторне навчання без нових реплік пропускається.
     assert!(matches!(train_hf_adapter(&bundle.model, &bundle.tok, &job).unwrap(), LoraOutcome::Skipped { .. }));
-    assert_eq!(e.rollback_adapter("u", Some(0)).unwrap(), None);
+    assert_eq!(e.rollback_adapter("u", Some(0), None).unwrap(), None);
     assert_eq!(e.chat("u", "Hi there").unwrap().adapter, None);
 
     // Агент: без робочої теки коду завдання йде за роутером; модель для коду — за явним вибором.

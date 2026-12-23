@@ -159,7 +159,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
+    use crate::test_http::{read_request, reply};
 
     #[test]
     fn a_file_is_sent_as_is_with_its_name() {
@@ -167,25 +167,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = BufReader::new(&mut stream);
-            let mut first = String::new();
-            request.read_line(&mut first).unwrap();
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                request.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            request.read_exact(&mut body).unwrap();
-            let reply = r#"{"name":"a b (2).bin"}"#;
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
-            (first, body)
+            let request = read_request(&mut stream);
+            reply(&mut stream, r#"{"name":"a b (2).bin"}"#);
+            request
         });
         let dir = std::env::temp_dir().join(format!("kerno-gui-files-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

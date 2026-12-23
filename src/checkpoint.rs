@@ -61,26 +61,7 @@ impl Reader<'_> {
             .st
             .tensor(name)
             .with_context(|| format!("у чекпойнті немає тензора {name}"))?;
-        let data = t.data();
-        let v: Vec<f32> = match t.dtype() {
-            Dtype::F32 => data
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect(),
-            Dtype::F16 => data
-                .chunks_exact(2)
-                .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
-                .collect(),
-            Dtype::BF16 => data
-                .chunks_exact(2)
-                .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32())
-                .collect(),
-            Dtype::F64 => data
-                .chunks_exact(8)
-                .map(|b| f64::from_le_bytes(b.try_into().unwrap()) as f32)
-                .collect(),
-            d => bail!("{name}: непідтримуваний тип {d:?}"),
-        };
+        let v = crate::buf::floats(t.dtype(), t.data()).with_context(|| format!("{name}: непідтримуваний тип {:?}", t.dtype()))?;
         if v.len() != numel {
             bail!(
                 "{name}: очікувалось {numel} значень, у файлі {} (shape {:?})",
@@ -159,17 +140,15 @@ pub fn load_model_with(dir: &Path, bulk: Option<Precision>) -> Result<Model> {
         "embed.weight: неправильний розмір"
     );
     m.final_norm = r.vec("final_norm", d)?;
-    for (name, kind) in m.linear_names() {
-        let l = m.linear_mut(&name).expect("ім'я з linear_names");
-        let (in_dim, out_dim) = (l.in_dim, l.out_dim);
-        let mut loaded = r.linear(&name, in_dim, out_dim)?;
+    for ((name, kind), (_, l)) in m.linear_names().into_iter().zip(m.linears_mut()) {
+        let mut loaded = r.linear(&name, l.in_dim, l.out_dim)?;
         if let Some(b) = bulk {
             let target = layer_precision(kind, b);
             if loaded.precision() != target {
                 loaded = loaded.quantized(target);
             }
         }
-        *m.linear_mut(&name).unwrap() = loaded;
+        *l = loaded;
     }
     for (i, b) in m.blocks.iter_mut().enumerate() {
         let p = format!("blocks.{i}");
@@ -269,8 +248,7 @@ pub fn save_model(m: &Model, dir: &Path) -> Result<()> {
             ));
         }
     }
-    for (name, _) in m.linear_names() {
-        let l = m.linear(&name).unwrap();
+    for ((name, _), (_, l)) in m.linear_names().into_iter().zip(m.linears()) {
         let (o, i) = (l.out_dim, l.in_dim);
         match &l.weights {
             Weights::Gguf { .. } => anyhow::bail!("GGUF weights cannot be saved as a Kerno checkpoint"),
@@ -369,8 +347,8 @@ mod tests {
             let (mut s1, mut s2) = (q.new_state(), l.new_state());
             let mut st = q.new_stats();
             for t in [1u32, 5, 9, 200] {
-                let a = q.step(&mut s1, t, false, &mut st).logits;
-                let b = l.step(&mut s2, t, false, &mut st).logits;
+                let a = q.step(&mut s1, t, false, &mut st);
+                let b = l.step(&mut s2, t, false, &mut st);
                 assert_eq!(argmax(&a), argmax(&b));
                 assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5), "{p:?}");
             }
