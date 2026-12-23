@@ -115,8 +115,10 @@ impl Drop for WebClient {
     }
 }
 
-fn is_private(ip: IpAddr) -> bool {
-    match ip {
+/// Адреса, недоступна з інтернету: локальна мережа, цей комп'ютер або NAT провайдера (100.64.0.0/10).
+/// IPv4, записаний як IPv6 (`::ffff:10.0.0.1`), розпізнається теж.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
         IpAddr::V4(v) => {
             v.is_private()
                 || v.is_loopback()
@@ -125,12 +127,7 @@ fn is_private(ip: IpAddr) -> bool {
                 || v.is_broadcast()
                 || v.octets()[0] == 100 && (v.octets()[1] & 0xC0) == 64
         }
-        IpAddr::V6(v) => {
-            v.is_loopback()
-                || v.is_unspecified()
-                || (v.segments()[0] & 0xfe00) == 0xfc00
-                || (v.segments()[0] & 0xffc0) == 0xfe80
-        }
+        IpAddr::V6(v) => v.is_loopback() || v.is_unspecified() || v.is_unique_local() || v.is_unicast_link_local(),
     }
 }
 
@@ -309,9 +306,8 @@ impl WebClient {
             bail!("непідтримуваний тип вмісту {ctype}");
         }
         let mut body = String::new();
-        resp.take(MAX_PAGE_BYTES)
-            .read_to_string(&mut body)
-            .or_else(|_| Ok::<usize, std::io::Error>(0))?;
+        // Обірване завантаження не помилка: вистачить тексту, який уже прийшов.
+        let _ = resp.take(MAX_PAGE_BYTES).read_to_string(&mut body);
         Ok(
             if ctype.contains("html") || body.trim_start().starts_with('<') {
                 html_to_text(&body)
@@ -378,6 +374,16 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    #[test]
+    fn local_addresses_are_private_in_any_notation() {
+        for ip in ["127.0.0.1", "10.0.0.1", "100.64.3.4", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1"] {
+            assert!(is_private(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["203.0.113.5", "100.128.0.1", "::ffff:203.0.113.5", "2001:db8::1"] {
+            assert!(!is_private(ip.parse().unwrap()), "{ip}");
+        }
+    }
 
     /// Крихітний HTTP-сервер: /search → JSON як у SearXNG, /page → HTML.
     fn mock_server() -> String {
