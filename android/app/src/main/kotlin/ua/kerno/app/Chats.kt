@@ -33,6 +33,10 @@ class Message(val mine: Boolean, var text: String = "") {
     var millis = 0L
     /** Токенів за секунду; 0 — модель ще не писала або сервер старіший і не повідомляє. */
     var speed = 0.0
+    /** Фото, про які це повідомлення: їхні імена на сервері. */
+    var photos = listOf<String>()
+    /** Повідомлення, які замінює цей запит, доки сервер не підтвердив, що забув їх. */
+    var replaces = listOf<String>()
 
     /** Що відбувається просто зараз; не зберігається. */
     var stage = ""
@@ -40,6 +44,8 @@ class Message(val mine: Boolean, var text: String = "") {
     /** Подія `text`, `stage` або `thought`. Швидкість є лише в тих, що надходять, поки модель пише. */
     fun live(event: JSONObject) {
         if (event.optString("kind") == "text") {
+            // Модель уже відповідає, отже, сервер забув замінене.
+            replaces = emptyList()
             text = event.optString("text")
             if (!agent) stage = ""
         } else stage = event.optString("text")
@@ -56,6 +62,7 @@ class Message(val mine: Boolean, var text: String = "") {
     ).joinToString(" · ")
 
     fun step(step: JSONObject) {
+        replaces = emptyList()
         for (i in 0 until steps.length()) {
             if (steps.getJSONObject(i).optInt("n") == step.optInt("n")) {
                 steps.put(i, step)
@@ -107,6 +114,7 @@ class Message(val mine: Boolean, var text: String = "") {
         (0 until (list?.length() ?: 0)).joinToString("\n") { list!!.getString(it) }.ifEmpty { null }
 
     private fun common(r: JSONObject) {
+        replaces = emptyList()
         turnId = r.text("turn_id")
         model = r.text("model")
         web = r.optJSONObject("web")?.optJSONArray("hits")
@@ -121,9 +129,12 @@ class Message(val mine: Boolean, var text: String = "") {
         .put("error", error).put("request_id", requestId).put("run_id", runId).put("turn_id", turnId)
         .put("status", status).put("steps", steps).put("pending", pending).put("resumable", resumable)
         .put("rating", rating).put("model", model).put("web", web).put("tokens", tokens).put("millis", millis).put("speed", speed)
-        .put("changed", changed).put("undone", undone)
+        .put("changed", changed).put("undone", undone).put("replaces", JSONArray(replaces))
+        .put("photos", JSONArray(photos))
 
     companion object {
+        private fun strings(list: JSONArray?) = list?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty()
+
         fun fromJson(j: JSONObject) = Message(j.optBoolean("mine"), j.optString("text")).apply {
             agent = j.optBoolean("agent")
             live = j.optBoolean("live")
@@ -146,6 +157,8 @@ class Message(val mine: Boolean, var text: String = "") {
             speed = j.optDouble("speed", 0.0)
             changed = j.optJSONArray("changed") ?: JSONArray()
             undone = j.optBoolean("undone")
+            replaces = strings(j.optJSONArray("replaces"))
+            photos = strings(j.optJSONArray("photos"))
         }
     }
 }
@@ -163,6 +176,24 @@ class Chat(val id: String, val server: String) {
     val messages = mutableListOf<Message>()
 
     val busy get() = messages.lastOrNull()?.live == true
+
+    /** Прибирає репліки від `from` до кінця й повертає тексти, які має забути сервер, найдавніший першим. */
+    fun cut(from: Int): List<String> {
+        val removed = messages.subList(from, messages.size)
+        val texts = mutableListOf<String>()
+        for (message in removed) {
+            if (message.mine) {
+                texts += message.text
+                continue
+            }
+            // Помилкового запиту в історії сервера немає, а попередню заміну він міг ще й не отримати.
+            val asked = texts.removeLastOrNull().takeIf { message.error == null || message.detached }
+            texts += message.replaces
+            asked?.let { texts += it }
+        }
+        removed.clear()
+        return texts
+    }
 
     fun titleFrom(text: String) {
         if (title != NEW) return

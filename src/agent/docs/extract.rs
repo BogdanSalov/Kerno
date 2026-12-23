@@ -53,6 +53,11 @@ pub fn load(path: &Path) -> Result<Document> {
         "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => sheets(path)?,
         "csv" | "tsv" => csv(&decode(&std::fs::read(path)?))?,
         "html" | "htm" => plain(&crate::web::html_to_text(&decode(&std::fs::read(path)?)).1),
+        name if crate::photos::is_photo(&format!("a.{name}")) => {
+            let text = crate::ocr::read(&crate::vision::open(&std::fs::read(path)?)?)?.text;
+            ensure!(!text.is_empty(), "на фото немає тексту");
+            Document { parts: vec![Part { place: "текст на фото".into(), text }], ..Default::default() }
+        }
         "txt" | "md" => plain(&decode(&std::fs::read(path)?)),
         _ => {
             let bytes = std::fs::read(path)?;
@@ -62,13 +67,17 @@ pub fn load(path: &Path) -> Result<Document> {
     };
     ensure!(
         document.parts.iter().any(|p| !p.text.trim().is_empty()),
-        "у файлі немає тексту. Якщо це скан, його спершу треба розпізнати (OCR)"
+        "у файлі немає тексту. Якщо це скан, сфотографуйте сторінку або збережіть її як зображення: текст на фото Kerno розпізнає"
     );
     Ok(document)
 }
 
 /// Чи зможе Kerno прочитати файл із такою назвою і вмістом. Пошкоджений документ знайдеться лише під час читання.
 pub fn check(name: &str, bytes: &[u8]) -> Result<()> {
+    ensure!(!crate::photos::is_heic(name), "фото у форматі HEIC Kerno не читає: збережіть його як JPEG");
+    if crate::photos::is_photo(name) {
+        return crate::vision::open(bytes).map(|_| ());
+    }
     if EXTENSIONS.contains(&extension(Path::new(name)).as_str()) { Ok(()) } else { check_text(bytes) }
 }
 

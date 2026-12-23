@@ -21,6 +21,19 @@ class ShareTest {
     }
 
     @Test
+    fun photosGetNamesAndFormatsTheServerReads() {
+        assertEquals("IMG_1.jpg", photoName("IMG_1.heic", "image/heic"))
+        assertTrue(needsJpeg("IMG_1.heic", "image/heic") && needsJpeg("IMG_1.HEIC", "application/octet-stream") && needsJpeg("17", "image/avif"))
+        // Галерея сама перетворила знімок, але назву лишила стару.
+        assertEquals("IMG_1.jpg", photoName("IMG_1.heic", "image/jpeg"))
+        assertFalse(needsJpeg("IMG_1.heic", "image/jpeg"))
+        assertEquals("1000012.png", photoName("1000012", "image/png"))
+        assertEquals("фото.JPEG", photoName("фото.JPEG", "image/jpeg"))
+        assertEquals("звіт.pdf", photoName("звіт.pdf", "application/pdf"))
+        assertFalse(needsJpeg("схема.svg", "image/svg+xml") || needsJpeg("a.jpg", "image/*"))
+    }
+
+    @Test
     fun spokenWordsFitAroundTheCursor() {
         assertEquals("Поясни код" to "", joinSpoken("", "поясни код", ""))
         assertEquals("Поясни код і тест" to "", joinSpoken("Поясни код", "і тест", ""))

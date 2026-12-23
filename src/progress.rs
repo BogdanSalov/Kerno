@@ -147,6 +147,40 @@ pub(crate) fn stage(text: impl FnOnce() -> String) {
     tick(|_| Some(json!({"kind":"stage", "text":text()})));
 }
 
+/// Стежить за читанням запиту: скільки вже прочитано й скільки ще чекати. Рахує лише те, чого немає в кеші,
+/// тому швидкість береться від першого виклику.
+pub(crate) fn reading(what: &'static str) -> impl Fn(usize, usize) -> anyhow::Result<()> {
+    let start = std::cell::OnceCell::new();
+    move |done, total| {
+        check()?;
+        let &(from, at) = start.get_or_init(|| (done, Instant::now()));
+        if done < total {
+            stage(|| {
+                let (read, left) = (done - from, total - done);
+                if read == 0 {
+                    return format!("{what}…");
+                }
+                let percent = read * 100 / (read + left);
+                match about(at.elapsed().mul_f64(left as f64 / read as f64)) {
+                    Some(wait) => format!("{what} · {percent}% · ще приблизно {wait}"),
+                    None => format!("{what} · {percent}%"),
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Час, округлений так, щоб оцінка не стрибала щомиті. None — чекати вже майже нічого.
+fn about(time: Duration) -> Option<String> {
+    match time.as_secs_f64().ceil() as u64 {
+        0..=1 => None,
+        s @ 2..=9 => Some(format!("{s} с")),
+        s @ 10..=55 => Some(format!("{} с", s.div_ceil(5) * 5)),
+        s => Some(format!("{} хв", (s + 30) / 60)),
+    }
+}
+
 /// Модель пише вміст файлу.
 pub(crate) fn file(tokens: usize) {
     tick(|p| Some(p.written("stage", "Агент пише вміст файлу".into(), tokens)));
@@ -183,6 +217,26 @@ pub(crate) fn thought(raw: &[u8], tokens: usize) {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    #[test]
+    fn reading_estimates_the_rest_from_what_is_not_cached() {
+        let events = Rc::new(RefCell::new(vec![]));
+        let seen = Rc::clone(&events);
+        with_stream(move |event| seen.borrow_mut().push(event["text"].as_str().unwrap().to_owned()), || false, || {
+            let read = reading("Читаю запит");
+            read(1000, 1400).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            read(1010, 1400).unwrap();
+            read(1400, 1400).unwrap();
+        });
+        let events = events.borrow();
+        assert_eq!((events.len(), events[0].as_str()), (2, "Читаю запит…"));
+        // 10 токенів щонайменше за 0,1 с, лишилося 390.
+        assert!(events[1].starts_with("Читаю запит · 2% · ще приблизно "), "{}", events[1]);
+        assert!(with_stream(|_| {}, || true, || reading("")(0, 1)).is_err());
+        let text = |s| about(Duration::from_secs(s)).unwrap_or_default();
+        assert_eq!([1, 4, 12, 55, 56, 89, 95].map(text), ["", "4 с", "15 с", "55 с", "1 хв", "1 хв", "2 хв"]);
+    }
 
     #[test]
     fn speed_counts_only_tokens_written_after_reading_the_prompt() {

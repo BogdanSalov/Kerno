@@ -106,9 +106,15 @@ object Demo {
         "А так виглядає довша відповідь:\n\n# Як підключити комп'ютер\n1. Увімкніть на телефоні точку доступу.\n2. Підключіть до неї комп'ютер.\n3. Запустіть `kerno --lan`.\n4. У меню списку чатів виберіть «Підключити комп'ютер».",
     )
 
+    private const val PHOTO = "Це демо, тож фото лишилося на телефоні. Справжній Kerno прочитає на ньому текст, а якщо цього замало, " +
+        "на саме зображення подивиться модель із зором на вашому комп'ютері."
+
     private fun chat(body: JSONObject, pause: (Long) -> Unit) = sequence {
-        val text = answers[(asked.merge(body.optString("user_id"), 1, Int::plus)!! - 1) % answers.size]
-        pause(700)
+        val text = if ((body.optJSONArray("photos")?.length() ?: 0) > 0) PHOTO else answers[(asked.merge(body.optString("user_id"), 1, Int::plus)!! - 1) % answers.size]
+        for (progress in listOf("…", " · 35%", " · 70%")) {
+            yield(stage("Читаю запит$progress"))
+            pause(300)
+        }
         var end = 0
         while (end < text.length) {
             end = text.indexOf(' ', end + 1).takeIf { it > 0 } ?: text.length
@@ -139,7 +145,8 @@ object Demo {
             "/api/hello" -> obj("app" to "kerno", "name" to NAME, "auth" to false)
             "/api/info" -> obj("web_available" to true, "agent" to obj("available" to true))
             // Прохання щось зробити показує роботу агента, решта — звичайну відповідь.
-            "/api/dispatch" -> listOf("виправ", "зроби", "додай", "тест", "знайди").any { it in body.optString("message").lowercase() }
+            "/api/dispatch" -> listOf("виправ", "зроби", "додай", "тест", "знайди")
+                .any { it in body.optString("message").lowercase() && (body.optJSONArray("photos")?.length() ?: 0) == 0 }
                 .let { work -> obj("agent" to work, "helper" to if (work) "test_diagnosis" else null) }
             "/api/models" -> obj("models" to JSONArray())
             "/api/projects" -> body.text("name")?.trim()?.removeSuffix("/")?.substringAfterLast('/')?.let { name ->

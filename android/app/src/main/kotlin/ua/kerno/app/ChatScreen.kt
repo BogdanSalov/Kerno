@@ -7,6 +7,7 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
@@ -40,6 +41,16 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
     private var spokenAt = "" to ""
     private var dictating = false
     private var liveView: MessageView? = null
+
+    /** Повідомлення, яке виправляють, і чернетка, що була в полі вводу до цього. */
+    private var editing: Pair<Message, String>? = null
+    private val editNote = activity.label("", 14, R.color.warn)
+    private val editBar = activity.row {
+        setPadding(context.dp(16), 0, context.dp(8), 0)
+        visibility = View.GONE
+        put(editNote, 0, weight = 1f)
+        put(context.closeButton("Не виправляти") { stopEditing() }, WRAP)
+    }
     private var shownMessages = PAGE
 
     override val back = { activity.show(ChatsScreen(activity)) }
@@ -62,6 +73,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
             addView(chips)
         })
         put(listening)
+        put(editBar)
         put(context.row {
             gravity = Gravity.BOTTOM
             setPadding(context.dp(4), context.dp(4), context.dp(12), context.dp(10))
@@ -90,7 +102,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
 
     override fun hidden() {
         dictation.cancel()
-        chat.draft = input.text.toString()
+        chat.draft = editing?.second ?: input.text.toString()
     }
 
     /** Додає до чернетки текст з іншого додатка. */
@@ -131,7 +143,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
         uploads.removeAllViews()
         for (upload in hub.uploads) uploads.put(activity.row {
             put(context.label(upload.text, 14, if (upload.error) R.color.error else R.color.muted), 0, weight = 1f)
-            put(context.closeButton(if (upload.running) "Не надсилати" else "Сховати") { hub.dismiss(upload) }, WRAP)
+            put(context.closeButton(if (upload.running || upload.photo != null) "Не надсилати" else "Сховати") { hub.dismiss(upload) }, WRAP)
         })
     }
 
@@ -144,6 +156,30 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
         val follow = atEnd()
         live.progress()
         if (follow) toEnd()
+    }
+
+    private fun edit(message: Message) {
+        if (chat.busy) return
+        dictation.cancel()
+        editing = message to (editing?.second ?: input.text.toString())
+        val after = chat.messages.drop(chat.messages.indexOf(message) + 1)
+        editNote.text = (if (after.any { it.mine }) "Виправляєте повідомлення: відповідь і вся розмова після нього зникнуть."
+        else "Виправляєте повідомлення: відповідь на нього зміниться.") + if (after.any { it.changed.length() > 0 }) " Зміни у файлах лишаться." else ""
+        editBar.visibility = View.VISIBLE
+        input.setText(message.text)
+        input.setSelection(input.length())
+        input.requestFocus()
+        activity.getSystemService(InputMethodManager::class.java).showSoftInput(input, 0)
+    }
+
+    /** Повертає в поле вводу чернетку. */
+    private fun stopEditing() {
+        val (_, draft) = editing ?: return
+        dictation.cancel()
+        editing = null
+        editBar.visibility = View.GONE
+        input.setText(draft)
+        input.setSelection(input.length())
     }
 
     private fun atEnd() = log.height - scroll.height - scroll.scrollY < activity.dp(80)
@@ -163,7 +199,7 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
             setPadding(context.dp(8), context.dp(24), context.dp(8), 0)
         })
         for (message in chat.messages.drop(hidden)) {
-            val v = MessageView(activity, chat, message, message === chat.messages.last())
+            val v = MessageView(activity, chat, message, message === chat.messages.last(), ::edit)
             if (message.live) liveView = v
             log.put(v.view, top = 12)
         }
@@ -184,14 +220,22 @@ class ChatScreen(activity: MainActivity, val chat: Chat) : Screen(activity), Dic
             return
         }
         dictation.cancel()
-        val text = input.text.toString().trim()
-        if (text.isEmpty()) return
+        if (hub.photosOnTheWay) {
+            activity.toast("Фото ще надсилається на комп'ютер")
+            return
+        }
+        val text = input.text.toString().trim().ifEmpty { if (hub.hasPhotos) "Що на фото?" else return }
         if (text.length > Hub.MAX_MESSAGE) {
             activity.toast("Сервер приймає до ${Hub.MAX_MESSAGE} символів, а тут ${text.length}")
             return
         }
-        input.setText("")
-        hub.send(chat, text)
+        val edited = editing?.first
+        stopEditing()
+        if (edited != null) hub.edit(chat, edited, text)
+        else {
+            input.setText("")
+            hub.send(chat, text, hub.takePhotos())
+        }
         toEnd()
         activity.askNotifications()
     }

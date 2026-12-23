@@ -11,6 +11,7 @@
     <color name="warn">#9A6200</color>
     <color name="warn_bg">#FFF5DC</color>
     <color name="error">#B3261E</color>
+    <color name="keyword">#8534C7</color>
     <color name="ok">#1C7A45</color>
     <bool name="light">true</bool>
 </resources>

@@ -36,7 +36,7 @@ class AddressTest {
     @Test
     fun splitsCodeBlocks() {
         assertEquals(
-            listOf(Block("Ось:", false), Block("fn main() {\n}", true), Block("Готово.", false)),
+            listOf(Block("Ось:", false), Block("fn main() {\n}", true, "rust"), Block("Готово.", false)),
             blocks("Ось:\n```rust\nfn main() {\n}\n```\n\nГотово."),
         )
     }

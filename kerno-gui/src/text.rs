@@ -4,6 +4,7 @@ use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, RichText};
 
+use crate::highlight::{highlight, Kind};
 use crate::theme::{palette, quiet};
 
 /// Текст відповіді: заголовки, списки, **жирний**, `код` і блоки ``` з кнопкою «Копіювати».
@@ -41,7 +42,7 @@ pub fn rich_text(ui: &mut egui::Ui, text: &str, idx: usize) {
                         if lang == "diff" {
                             ui.add(egui::Label::new(diff(ui, &part)).extend().selectable(true));
                         } else {
-                            ui.add(egui::Label::new(RichText::new(part.as_str()).monospace()).extend().selectable(true));
+                            ui.add(egui::Label::new(code(ui, &part, &lang)).extend().selectable(true));
                         }
                     });
             });
@@ -119,6 +120,25 @@ fn inline(line: &str) -> Vec<(Inline, &str)> {
         out.push((Inline::Text, &line[start..]));
     }
     out
+}
+
+/// Код із кольорами за мовою.
+fn code(ui: &egui::Ui, text: &str, lang: &str) -> LayoutJob {
+    let p = palette(ui);
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    for (kind, part) in highlight(text, lang) {
+        let color = match kind {
+            Kind::Plain => p.text,
+            Kind::Keyword => p.keyword,
+            Kind::Str => p.ok,
+            Kind::Comment => p.muted,
+            Kind::Number => p.warn,
+            Kind::Name => p.accent,
+        };
+        job.append(part, 0.0, TextFormat::simple(font.clone(), color));
+    }
+    job
 }
 
 /// Diff: додані рядки зелені, вилучені червоні.

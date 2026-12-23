@@ -31,6 +31,10 @@ kerno-android.apk  додаток для телефону (якщо під ча�
 Модель вибирається у вікні чату, а щоб вона вантажилась одразу, впишіть у `kerno.toml`:
 `default_model = "bitnet-b1.58-2B-4T"`.
 
+Щоб модель на основі Gemma 3 (MamayLM, Lapa) бачила фото, покладіть у `models/` файл зору: Kerno сам покаже команду
+для завантаження, коли його бракуватиме. Текст на фото розпізнає Tesseract: `sudo dnf install tesseract tesseract-langpack-ukr`
+(Fedora) або `sudo apt install tesseract-ocr tesseract-ocr-ukr` (Debian/Ubuntu).
+
 ## 2. Запуск
 
 ```bash

@@ -132,3 +132,26 @@ fn new_chat_does_not_get_a_task_from_a_deleted_one() {
     let reply = e.chat("bogdan~new", "Де лежить код сортування?").unwrap();
     assert_eq!(reply.recalled.len(), 1);
 }
+
+/// Без моделі із зором Kerno каже, чого бракує, а не вигадує, що на фото.
+#[test]
+fn a_photo_is_never_described_blindly() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().join("agent/bob/docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    image::RgbImage::from_pixel(64, 48, image::Rgb([200, 30, 30])).save(docs.join("кіт.png")).unwrap();
+    let mut e = engine(dir.path());
+    let photos = ["кіт.png".to_owned()];
+
+    let seen = e.chat_with_photos("bob~a", "Опиши це", &photos, None, None, false).unwrap();
+    assert!(seen.reply.contains("не бачу") && seen.reply.contains("mmproj"), "{}", seen.reply);
+    // Фото можна назвати й без `photos`, а запитання про нього лишається в розмові.
+    let named = e.chat("bob~b", "Хто на фото кіт.png?").unwrap();
+    assert!(named.reply.contains("не бачу"), "{}", named.reply);
+    let again = e.chat("bob~a", "Подивись на фото ще раз").unwrap();
+    assert!(again.reply.contains("не бачу"), "{}", again.reply);
+
+    assert!(e.chat_with_photos("bob~a", "Опиши", &["../кіт.png".to_owned()], None, None, false).is_err());
+    assert!(e.chat_with_photos("bob~a", "Опиши", &["немає.png".to_owned()], None, None, false).unwrap_err().to_string().contains("немає в Kerno"));
+    assert!(e.chat_with_photos("bob~a", "Опиши", &vec!["кіт.png".to_owned(); 5], None, None, false).is_err());
+}

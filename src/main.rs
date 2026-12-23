@@ -446,6 +446,13 @@ struct ChatReq {
     /// Ключ, за яким клієнт знайде завдання агента або відповідь чату після обриву зв'язку.
     #[serde(default)]
     request_id: Option<String>,
+    /// Попередні повідомлення користувача, найдавніше першим, які це замінює: він виправив
+    /// перше з них або попросив іншу відповідь. Розмова повертається до моменту перед ними.
+    #[serde(default)]
+    replaces: Vec<String>,
+    /// Імена фото, доданих через /api/files, про які це повідомлення.
+    #[serde(default)]
+    photos: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -536,11 +543,15 @@ async fn chat(
     // Без ключа знайти її не можна, і закрите з'єднання означає «Стоп».
     if req.request_id.is_some() {
         let job = jobs.start(jobs::Kind::Chat, e, &req.user_id.clone(), msg.clone(), req.request_id.clone(), move |e| {
-            e.chat_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, req.web_search)
+            e.rewind(&req.user_id, &req.replaces, &msg);
+            e.chat_with_photos(&req.user_id, &msg, &req.photos, req.model.as_deref(), req.max_ctx, req.web_search)
         })?;
         return Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?);
     }
-    reply_with_progress(&headers, e, move |e| e.chat_with_web(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, req.web_search)).await
+    reply_with_progress(&headers, e, move |e| {
+        e.rewind(&req.user_id, &req.replaces, &msg);
+        e.chat_with_photos(&req.user_id, &msg, &req.photos, req.model.as_deref(), req.max_ctx, req.web_search)
+    }).await
 }
 
 async fn end_session(
@@ -775,8 +786,13 @@ async fn choose_helper(
             }));
         }
     }
-    let previous = st.last_helper.lock().ok().and_then(|m| m.get(user_id).copied().flatten());
     let uploads = Engine::documents_dir(&st.models.base.agent.dir, user_id);
+    let files: Vec<String> = kerno::agent::tools::list_sandbox(&uploads).into_iter().map(|f| f.0).collect();
+    // На запитання про назване фото відповідає чат: він уміє і прочитати текст, і подивитися.
+    if !kerno::photos::named(&files, message).is_empty() {
+        return Ok(None);
+    }
+    let previous = st.last_helper.lock().ok().and_then(|m| m.get(user_id).copied().flatten());
     let message = message.to_owned();
     Ok(tokio::task::spawn_blocking(move || {
         let library = docs::Library { uploads: &uploads, project: code.as_ref() };
@@ -799,6 +815,8 @@ struct DispatchReq {
     workspace: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    photos: Vec<String>,
 }
 
 async fn dispatch(
@@ -810,7 +828,11 @@ async fn dispatch(
     if let Some((repo, task)) = kerno::repos::Repo::from_message(&r.message) {
         return Ok(Json(serde_json::json!({ "agent": false, "helper": null, "repo": { "url": repo.url(), "task": task } })));
     }
-    let helper = choose_helper(&st, &r.user_id, &r.message, r.workspace.as_deref(), r.model.as_deref(), origin.is_local()).await?;
+    let helper = if r.photos.is_empty() {
+        choose_helper(&st, &r.user_id, &r.message, r.workspace.as_deref(), r.model.as_deref(), origin.is_local()).await?
+    } else {
+        None
+    };
     if let Ok(mut last) = st.last_helper.lock() {
         if last.len() > 1000 {
             last.clear();
@@ -864,6 +886,7 @@ async fn agent(
         if let Some(ws) = ws {
             e.set_workspace(&req.user_id, ws);
         }
+        e.rewind(&req.user_id, &req.replaces, &msg);
         e.agent_dispatched(&req.user_id, &msg, req.model.as_deref(), req.max_ctx, attachment.as_deref(), profile, req.web_search, dispatched)
     })?;
     Ok(jobs::Jobs::respond(job, wants_stream(&headers)).await?)

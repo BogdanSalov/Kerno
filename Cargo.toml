@@ -83,6 +83,9 @@ csv = "1.4.0"
 encoding_rs = "0.8.44"
 calamine = { version = "0.40", features = ["chrono"] }
 pdf-extract = "0.12"
+# Фото: читання форматів і множення матриць кодувальника зображень
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+gemm = "0.19"
 # Перевірка синтаксису коду, який пише модель
 tree-sitter = "0.27"
 tree-sitter-c = "0.24"
