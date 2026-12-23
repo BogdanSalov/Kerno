@@ -593,6 +593,15 @@ impl AgentRun {
             self.tell(plan::instruction(&self.plan, self.plan_done));
             return None;
         }
+        // Після невдалої правки мала модель часом запевняє, що у файлі вже все гаразд.
+        const NOT_APPLIED: &str = "Your last edit failed, so the file is unchanged.";
+        let edit = self.steps.iter().rev().find(|s| matches!(s.tool.as_deref(), Some("code_edit" | "code_edit_batch" | "write_file")));
+        if edit.is_some_and(|s| !s.ok && s.observation.as_deref().is_some_and(|o| o.starts_with("Error: фрагмент old")))
+            && !self.messages.iter().any(|(_, text)| text.contains(NOT_APPLIED))
+        {
+            self.tell(format!("{NOT_APPLIED} Repeat the edit with \"old\" copied exactly from the file. If the edit is not needed, answer again and say what was not changed."));
+            return None;
+        }
         if limits.verify && !self.tests_fail() {
             match code.map(|code| (code, verify::scope(code, &self.unchecked))) {
                 Some((code, verify::Scope::Checks(checks))) => {
@@ -1496,13 +1505,13 @@ fn sample_block(
     let opened = text_blocks::opened(out);
     let has_text = text_blocks::has_text(out);
     let may_end = opened && remaining == 1 && has_text;
+    // Новий файл не починається з рамки ```: у неї модель кладе одразу всі файли пакета.
+    let no_fence = !has_text && text_blocks::creating(out, remaining);
     for (id, logit) in logits.iter_mut().enumerate() {
         let allowed = match vocab.get(id).map(Vec::as_slice) {
             None => false,
             Some([]) => may_end,
-            // Текст файлу не починається з рамки ```: у неї модель кладе одразу всі файли пакета.
-            Some(bytes) if opened => has_text || !bytes.trim_ascii_start().starts_with(b"```"),
-            Some(bytes) => bytes[0] == b'\n' && !bytes.trim_ascii_start().starts_with(b"```"),
+            Some(bytes) => (opened || bytes[0] == b'\n') && !(no_fence && bytes.trim_ascii_start().starts_with(b"`")),
         };
         if !allowed {
             *logit = f32::NEG_INFINITY;
@@ -2634,6 +2643,21 @@ mod tests {
         assert_eq!(pick("\n", vec![4.0, 1.0, 2.0, 5.0]), 2);
         // Усередині тексту рамка можлива: наприклад, у README.
         assert_eq!(pick("\n# Demo\n", vec![4.0, 1.0, 2.0, 0.0]), 0);
+        // Фрагмент наявного файлу може починатися з будь-чого.
+        let edit = br#"{"tool":"code_edit","args":{"path":"a.md","old":{"text":true},"new":{"text":true}}}"#;
+        assert!(!text_blocks::creating(edit, 2) && !text_blocks::creating(edit, 1));
+    }
+
+    #[test]
+    fn answer_after_a_failed_edit_is_questioned_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = MemoryStore::new(64);
+        let mut run = AgentRun::new("f".into(), "s".into(), "t");
+        run.steps.push(AgentStep::local("code_edit", Value::Null, "Error: фрагмент old не знайдено в a.py".into(), None, false, 0));
+        let answer = r#"{"thought":"x","answer":"вже гаразд"}"#;
+        let status = run.drive(&mut Script(vec![answer, answer]), &mut env(dir.path(), &mut memory), &Limits::default());
+        assert_eq!((status, run.steps.len()), (AgentStatus::Answered, 3));
+        assert!(run.messages.iter().any(|(role, text)| role == "user" && text.contains("the file is unchanged")));
     }
 
     #[test]

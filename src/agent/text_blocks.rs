@@ -90,6 +90,19 @@ pub(super) fn opened(out: &[u8]) -> bool {
     body(out).contains(&b'\n')
 }
 
+/// Зараз пишеться текст нового файлу, а не фрагмент наявного. `remaining` — скільки блоків ще не закрито.
+pub(super) fn creating(out: &[u8], remaining: usize) -> bool {
+    let mut stream = serde_json::Deserializer::from_slice(out).into_iter::<Value>();
+    let Some(Ok(header)) = stream.next() else { return false };
+    let slots = slots(&header);
+    let Some(field) = slots.len().checked_sub(remaining).and_then(|i| slots.get(i)) else { return false };
+    match field.rsplit_once('/') {
+        Some((_, "content")) => true,
+        Some((edit, "new")) => header.pointer(edit).is_some_and(|e| e["old"].as_str().unwrap_or("").is_empty() && !e["old"].is_object()),
+        _ => false,
+    }
+}
+
 /// У блоці, який зараз пишеться, є щось, крім пробілів.
 pub(super) fn has_text(out: &[u8]) -> bool {
     let body = body(out);
