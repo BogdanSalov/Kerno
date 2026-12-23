@@ -209,6 +209,9 @@ pub struct AgentRun {
     /// Відповідь після вдалого [`AgentRun::prepared`].
     #[serde(default)]
     closing: Option<String>,
+    /// Після першого результату повторити запитання: дані в ньому англійською, а відповідь потрібна мовою людини.
+    #[serde(default)]
+    remind: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -471,6 +474,7 @@ impl AgentRun {
             failed_checks: 0,
             prepared: None,
             closing: None,
+            remind: false,
         }
     }
 
@@ -760,6 +764,10 @@ impl AgentRun {
             "user".into(),
             format!("Observation ({tool}):\n{}", clip(&obs, MAX_OBSERVATION)),
         ));
+        if self.remind && self.steps.last().is_some_and(|s| s.ok) {
+            self.remind = false;
+            self.repeat_question();
+        }
     }
 
     fn record_report(&mut self, tool: &str, report: code::CommandResult) {
@@ -839,6 +847,7 @@ impl AgentRun {
         let (obs, ok) = match outcome {
             Some(Ok(ToolOutcome::Done(s))) => (s, true),
             Some(Ok(ToolOutcome::Found(hits))) => (self.register(hits), true),
+            Some(Ok(ToolOutcome::Papers(found))) => (self.register_papers(found, &env.papers), true),
             Some(Ok(ToolOutcome::Report(report))) => {
                 self.record_report(&tool, report);
                 self.track_tests(env.code, &tool, &args);
@@ -1081,6 +1090,9 @@ impl AgentRun {
                 Err(anyhow::anyhow!(
                     "Project workspace is active. Use code_tree, code_read or code_edit with paths relative to the workspace."
                 ))
+            } else if let Some(hint) = env.foreign_query(&tool, &args).filter(|hint| !self.steps.last().is_some_and(|s| s.observation.as_deref().is_some_and(|o| o.contains(hint)))) {
+                // Лише раз: про українські праці справді шукають українською.
+                Err(anyhow::anyhow!(hint))
             } else if let Some(prior) = resolved {
                 // Recheck identical creates with confirmation disabled. A changed or removed
                 // file must not turn a replay of an already completed step into a new write.
@@ -1103,11 +1115,12 @@ impl AgentRun {
             self.steps.push(step);
             let res = res.map(|outcome| match outcome {
                 ToolOutcome::Found(hits) => ToolOutcome::Done(self.register(hits)),
+                ToolOutcome::Papers(found) => ToolOutcome::Done(self.register_papers(found, &env.papers)),
                 ToolOutcome::Done(text) if tool == "fetch" => ToolOutcome::Done(self.register_page(&args, text)),
                 other => other,
             });
             match res {
-                Ok(ToolOutcome::Found(_)) => unreachable!("перетворено на текст вище"),
+                Ok(ToolOutcome::Found(_) | ToolOutcome::Papers(_)) => unreachable!("перетворено на текст вище"),
                 Ok(ToolOutcome::Done(obs)) => {
                     self.steps.last_mut().unwrap().ok = true;
                     let already_observed = create && self.steps.iter().rev().skip(1).any(|step| {
@@ -1171,10 +1184,17 @@ impl AgentRun {
         step.n = self.steps.len() + 1;
         self.steps.push(step);
         self.observe(tool, observation);
+        self.repeat_question();
+    }
+
+    fn repeat_question(&mut self) {
         // Мала модель краще відповідає, коли запитання й мова стоять після даних, а не до них.
         let cyrillic = self.task.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c));
         let russian = self.task.contains(['ы', 'э', 'ё', 'ъ', 'Ы', 'Э', 'Ё', 'Ъ']);
-        let ask = if cyrillic && !russian {
+        let papers = self.steps.iter().any(|s| s.ok && s.observation.as_deref().is_some_and(|o| o.contains("[с. ") || o.contains(", с. ")));
+        let ask = if cyrillic && !russian && papers {
+            "Дай відповідь українською мовою, лише за наведеними вище даними. Поле \"answer\" пиши українською і після кожного твердження став сторінку в дужках, як у даних, наприклад [с. 1]. Інструмент викликай, тільки якщо даних бракує.\nЗапитання:"
+        } else if cyrillic && !russian {
             "Дай відповідь українською мовою, лише за наведеними вище даними. Поле \"answer\" пиши українською. Інструмент викликай, тільки якщо даних бракує.\nЗапитання:"
         } else {
             "Answer in the language of the request, using only the data above. Call a tool only if something is missing.\nRequest:"
@@ -1190,6 +1210,36 @@ impl AgentRun {
             let text = format!("{}\n{}", clip(&hit.title, 100), clip(&hit.snippet, 300));
             format!("[{}] {text}", crate::sources::add(&mut web.hits, hit))
         }).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// Те саме для наукових статей. Перелік із номерами лишається в чаті й для наступних повідомлень.
+    fn register_papers(&mut self, found: crate::papers::Found, saved: &Path) -> String {
+        let first = !self.steps.iter().rev().skip(1).any(|s| s.ok && s.tool.as_deref() == Some("paper_search"));
+        let web = self.web.get_or_insert_default();
+        if web.query.is_empty() {
+            web.query.clone_from(&found.query);
+        }
+        // Одна база часто відмовляє через ліміт запитів, решти вистачає. Про брак двох варто знати.
+        if found.errors.len() > 1 {
+            web.errors.extend(found.errors);
+        }
+        let mut papers = found.papers;
+        for paper in &mut papers {
+            paper.number = crate::sources::add(&mut web.hits, paper.hit());
+        }
+        let mut known = if first { Vec::new() } else { crate::papers::load(saved) };
+        known.retain(|old| papers.iter().all(|new| new.number != old.number));
+        known.extend(papers.iter().cloned());
+        if let Err(error) = crate::papers::save(saved, &known) {
+            tracing::warn!("не вдалося зберегти перелік статей: {error:#}");
+        }
+        crate::papers::listing(&found.query, &papers)
+    }
+
+    /// Крок, початок якого пише сервер: модель дописує лише англійські ключові слова запиту.
+    pub(crate) fn begin(&mut self, tool: &str, args: &str) {
+        self.remind = true;
+        self.partial = Some(format!("{STEP_PREFIX}The papers are in English, so I translate the question into short English keywords\", \"tool\": \"{tool}\", \"args\": {{{args}\"query\": \""));
     }
 
     /// Прочитана сторінка теж стає джерелом із номером.
@@ -1236,11 +1286,49 @@ impl AgentRun {
         unseen
     }
 
+    /// Сторінки, з яких складено конспект чи порівняння: «Lee 2021 Naps.pdf, с. 1, 2».
+    fn read_pages(&self) -> Vec<String> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for step in self.steps.iter().filter(|s| s.ok && matches!(s.tool.as_deref(), Some("doc_compare" | "doc_summary" | "paper_read"))) {
+            let mut file = None;
+            for line in step.observation.as_deref().unwrap_or_default().lines() {
+                if let Some(page) = line.strip_prefix("[с. ").and_then(|l| l.split_once(']')).map(|(page, _)| page) {
+                    let Some(file) = &file else { continue };
+                    let at = out.iter().position(|(f, _)| f == file).unwrap_or_else(|| { out.push((String::clone(file), Vec::new())); out.len() - 1 });
+                    if !out[at].1.iter().any(|p| p == page) {
+                        out[at].1.push(page.to_owned());
+                    }
+                } else if let Some(end) = line.to_lowercase().find(".pdf").filter(|_| !line.starts_with('[')) {
+                    file = line.get(..end + 4).map(str::to_owned);
+                }
+            }
+        }
+        out.into_iter().map(|(file, mut pages)| {
+            pages.sort_by_key(|p| p.parse::<u32>().unwrap_or(0));
+            format!("{file}, с. {}", pages.join(", "))
+        }).collect()
+    }
+
+    /// Сторінки з відповіді, яких модель не читала.
+    fn unseen_pages(&self, answer: &str) -> Vec<String> {
+        static PAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"с\. ?(\d{1,4})\b").expect("вираз перевірено тестами"));
+        let pages = |text: &str| PAGE.captures_iter(text).map(|m| m[1].to_owned()).collect::<Vec<_>>();
+        let read: Vec<String> = self.steps.iter().filter(|s| s.ok && s.tool.as_deref().is_some_and(reads_documents))
+            .flat_map(|s| pages(s.observation.as_deref().unwrap_or_default())).collect();
+        let mut unseen: Vec<String> = Vec::new();
+        for page in pages(answer) {
+            if !read.is_empty() && !read.contains(&page) && !unseen.contains(&page) {
+                unseen.push(page);
+            }
+        }
+        unseen
+    }
+
     /// Звідки взято відповідь і чи справжні в ній посилання.
     fn sources_note(&self, answer: &str) -> String {
         let mut note = String::new();
         let mut places: Vec<&str> = Vec::new();
-        for step in self.steps.iter().filter(|s| s.ok && s.tool.as_deref().is_some_and(|t| docs::TOOLS.contains(&t))) {
+        for step in self.steps.iter().filter(|s| s.ok && s.tool.as_deref().is_some_and(reads_documents)) {
             for place in docs::places(step.observation.as_deref().unwrap_or_default()) {
                 if !places.contains(&place) {
                     places.push(place);
@@ -1256,6 +1344,15 @@ impl AgentRun {
             note.push_str(&format!("\n\nУ документі ({place}): «{text}»"));
         } else if !places.is_empty() && !places.iter().any(|p| answer.contains(p)) {
             note.push_str(&format!("\n\nПереглянуто: {}.", places[..places.len().min(4)].join("; ")));
+        } else if places.is_empty() {
+            let read = self.read_pages();
+            if !read.is_empty() {
+                note.push_str(&format!("\n\nЗа даними: {}.", read.join("; ")));
+            }
+        }
+        let pages = self.unseen_pages(answer);
+        if !pages.is_empty() {
+            note.push_str(&format!("\n\n⚠ Цих сторінок не було серед прочитаних, перевірте їх: {}", pages.iter().map(|p| format!("с. {p}")).collect::<Vec<_>>().join(", ")));
         }
         // Число порахував сервер; якщо модель переказала його з помилкою, людина побачить справжнє.
         let computed = self.steps.iter().rev().find(|s| s.ok && s.tool.as_deref() == Some("table_query")).and_then(|s| s.observation.as_deref());
@@ -1306,6 +1403,10 @@ impl AgentRun {
             description: d.clone(),
         })
     }
+}
+
+fn reads_documents(tool: &str) -> bool {
+    docs::TOOLS.contains(&tool) || tool == "paper_read"
 }
 
 /// Кінець обірваного кроку — ті самі кілька рядків по колу.
@@ -1715,6 +1816,7 @@ mod tests {
             sandbox: dir.join("files"),
             documents: dir.join("docs"),
             tasks_path: dir.join("tasks.json"),
+            papers: dir.join("papers.json"),
             now: Local::now(),
             code: None,
             journal: None,

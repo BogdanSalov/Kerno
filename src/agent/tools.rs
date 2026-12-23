@@ -23,6 +23,8 @@ pub const MAX_OBSERVATION: usize = 2000;
 const MAX_FILE_BYTES: usize = 256 * 1024;
 const MAX_SANDBOX_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_FILES: usize = 200;
+/// Тека зі статтями у проєкті чату.
+const PAPERS_DIR: &str = "статті";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ToolSpec {
@@ -67,6 +69,22 @@ const SPECS: &[ToolSpec] = &[
         name: "fetch",
         args: r#"{"url": "source number or https://...", "query": "what to look for (optional)"}"#,
         description: "download a web page and return its text (the most relevant parts if query is given)",
+        dangerous: false,
+        web: true,
+        code: false,
+    },
+    ToolSpec {
+        name: "paper_search",
+        args: r#"{"query": "3-6 English keywords", "from_year": 2020}"#,
+        description: "find scientific papers in arXiv, Semantic Scholar, PubMed and OpenAlex, returns numbered papers with key sentences of the abstract; from_year is optional",
+        dangerous: false,
+        web: true,
+        code: false,
+    },
+    ToolSpec {
+        name: "paper_read",
+        args: r#"{"paper": "paper number, DOI or arXiv id", "query": "what to look for, in the language of the paper (optional)"}"#,
+        description: "download the open PDF of a paper into the user's documents and return its notes or matching passages with pages",
         dangerous: false,
         web: true,
         code: false,
@@ -173,6 +191,18 @@ const SPECS: &[ToolSpec] = &[
         name: "doc_read",
         args: r#"{"path": "contract.pdf", "part": 1}"#,
         description: "read a document in order, part by part",
+        dangerous: false, web: false, code: false,
+    },
+    ToolSpec {
+        name: "doc_compare",
+        args: r#"{"paths": ["a.pdf", "b.pdf"], "query": "(optional)"}"#,
+        description: "goal, method, results and limits of 2-4 papers side by side, with pages",
+        dangerous: false, web: false, code: false,
+    },
+    ToolSpec {
+        name: "doc_table",
+        args: r#"{"path": "paper.pdf", "table": 2}"#,
+        description: "extract a table from a PDF by its number; without the number lists the tables",
         dangerous: false, web: false, code: false,
     },
     ToolSpec {
@@ -290,6 +320,8 @@ pub enum ToolOutcome {
     Done(String),
     /// Знайдені сторінки. Агент нумерує їх і не показує моделі адрес.
     Found(Vec<SearchHit>),
+    /// Знайдені наукові статті, ще без номерів.
+    Papers(crate::papers::Found),
     Report(super::code::CommandResult),
     /// Дія небезпечна: потрібне підтвердження користувача (опис дії).
     NeedsConfirm(String),
@@ -305,11 +337,26 @@ pub struct ToolEnv<'a> {
     /// Документи, які додав користувач. Агент їх лише читає.
     pub documents: PathBuf,
     pub tasks_path: PathBuf,
+    /// Перелік статей з останнього пошуку в цьому чаті.
+    pub papers: PathBuf,
     pub now: DateTime<Local>,
     /// Проєкт коду (None — інструменти коду вимкнені).
     pub code: Option<&'a CodeConfig>,
     /// Куди записувати зміни файлів для відкату (None — власна дія користувача).
     pub journal: Option<Journal>,
+}
+
+impl ToolEnv<'_> {
+    /// Український запит до англійських статей нічого не знайде: краще одразу сказати про це моделі.
+    pub(crate) fn foreign_query(&self, tool: &str, args: &Value) -> Option<&'static str> {
+        const HINT: &str = "the papers are in English. Repeat the call with \"query\" translated into 2-5 English keywords";
+        let query = args["query"].as_str()?;
+        if !query.chars().any(|c| ('\u{400}'..='\u{52f}').contains(&c)) {
+            return None;
+        }
+        let library = super::docs::Library { uploads: &self.documents, project: self.code };
+        (tool == "paper_search" || tool == "doc_search" && super::docs::needs_translation(library, args["path"].as_str(), query)).then_some(HINT)
+    }
 }
 
 /// Результат пошуку для людини, з адресами.
@@ -431,6 +478,20 @@ pub fn day_line(due: chrono::NaiveDateTime) -> String {
     if due.format("%H:%M").to_string() == "23:59" { day } else { format!("{day}, {}", due.format("%H:%M")) }
 }
 
+/// Завантажує статтю в бібліотеку: у теку `статті` вибраного проєкту або до файлів користувача.
+/// Повертає назву документа.
+pub(crate) fn add_paper(env: &ToolEnv, reference: &crate::papers::Reference, known: &[crate::papers::Paper]) -> Result<String> {
+    let web = env.web.context("доступ до інтернету вимкнено (запустіть сервер з --web)")?;
+    let paper = crate::papers::lookup(web, reference, known)?;
+    let dir = match env.code {
+        Some(project) => project.path(PAPERS_DIR, false)?,
+        None => env.documents.clone(),
+    };
+    let path = crate::papers::download(web, &paper, &dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).context("некоректна назва файлу")?;
+    Ok(if env.code.is_some() { format!("{PAPERS_DIR}/{name}") } else { name.to_owned() })
+}
+
 /// Виконує інструмент. `confirmed` — користувач уже дозволив небезпечну дію.
 pub(super) fn command_for_tool(
     code: &super::code::CodeConfig,
@@ -485,6 +546,30 @@ pub fn run_tool(
                 None => text,
             };
             done(format!("{title}\n{}", clip(&text, MAX_OBSERVATION - 100)))
+        }
+        "paper_search" => {
+            let w = env.web.context("доступ до інтернету вимкнено (запустіть сервер з --web)")?;
+            let from = args["from_year"].as_i64().or_else(|| args["from_year"].as_str()?.trim().parse().ok()).and_then(|y| i32::try_from(y).ok());
+            Ok(ToolOutcome::Papers(crate::papers::search(w, s_arg(args, "query")?, from)?))
+        }
+        "paper_read" => {
+            let wanted = match &args["paper"] {
+                Value::Number(n) => n.to_string(),
+                _ => s_arg(args, "paper")?.trim_matches(['[', ']', '#']).to_owned(),
+            };
+            let known = crate::papers::load(&env.papers);
+            let reference = match wanted.parse() {
+                Ok(number) => crate::papers::Reference::Number(number),
+                Err(_) => crate::papers::references(&wanted, &[]).pop().or_else(|| crate::papers::references(&format!("arxiv:{wanted}"), &[]).pop())
+                    .context("\"paper\" має бути номером знайденої статті, DOI або номером arXiv")?,
+            };
+            let name = add_paper(env, &reference, &known)?;
+            let library = super::docs::Library { uploads: &env.documents, project: env.code };
+            let text = match args["query"].as_str().filter(|q| !q.trim().is_empty()) {
+                Some(query) => super::docs::run(library, "doc_search", &serde_json::json!({"path": name, "query": query}))?,
+                None => super::docs::run(library, "doc_summary", &serde_json::json!({"path": name}))?,
+            };
+            done(clip(&text, MAX_OBSERVATION))
         }
         "memory_find" => {
             let found = env.memory.retrieve(s_arg(args, "query")?, 5);
@@ -866,6 +951,7 @@ mod tests {
             sandbox: dir.join("files"),
             documents: dir.join("docs"),
             tasks_path: dir.join("tasks.json"),
+            papers: dir.join("papers.json"),
             now: Local::now(),
             code: None,
             journal: None,

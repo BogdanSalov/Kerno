@@ -17,6 +17,8 @@ pub enum AgentProfile {
     Performance,
     /// Web research with sources.
     Research,
+    /// Scientific papers: search and reading.
+    Papers,
     /// Questions about the user's files and calculations in tables.
     Documents,
     /// To-do list, reminders and planning.
@@ -36,6 +38,7 @@ impl AgentProfile {
             Self::Dependencies => "Залежності",
             Self::Performance => "Продуктивність",
             Self::Research => "Пошук джерел",
+            Self::Papers => "Наукові статті",
             Self::Documents => "Документи",
             Self::Organizer => "Задачі",
         }
@@ -43,18 +46,19 @@ impl AgentProfile {
 
     /// Whether the helper works on the project's code rather than on general tasks.
     pub fn is_code(self) -> bool {
-        !matches!(self, Self::General | Self::Research | Self::Documents | Self::Organizer)
+        !matches!(self, Self::General | Self::Research | Self::Papers | Self::Documents | Self::Organizer)
     }
 
     pub(crate) fn allows(self, tool: &str) -> bool {
         use AgentProfile::*;
         match self {
             Research => return matches!(tool, "web_search" | "fetch" | "calc" | "now"),
+            Papers => return matches!(tool, "paper_search" | "paper_read" | "doc_search" | "calc"),
             Documents => return tool == "calc" || super::docs::TOOLS.contains(&tool),
             Organizer => return matches!(tool, "task_add" | "task_list" | "task_done" | "task_delete" | "calc" | "now"),
             _ => {}
         }
-        if matches!(tool, "code_tree" | "code_search" | "code_symbol" | "code_read" | "web_search" | "fetch") {
+        if matches!(tool, "code_tree" | "code_search" | "code_symbol" | "code_read" | "web_search" | "fetch" | "paper_search" | "paper_read") {
             return true;
         }
         match self {
@@ -65,7 +69,7 @@ impl AgentProfile {
             Documentation => matches!(tool, "review_diff" | "code_edit" | "code_edit_batch" | "run_test"),
             Dependencies => matches!(tool, "dependency_info" | "review_diff" | "code_edit" | "code_edit_batch" | "run_test"),
             Performance => matches!(tool, "benchmark_compare" | "benchmark_run"),
-            Research | Documents | Organizer => false,
+            Research | Papers | Documents | Organizer => false,
         }
     }
 
@@ -80,7 +84,8 @@ impl AgentProfile {
             Self::Dependencies => "Use dependency_info to distinguish manifest requirements, locked versions and reverse dependencies. Inspect changelogs only if supplied. Explain affected code and tests. Any manifest or lockfile edits require confirmation. Keep lockfile and manifest consistent; explain unresolved resolution and validation instead of inventing versions.",
             Self::Performance => "Compare baseline and candidate with benchmark_compare for saved bench_agent JSON reports or benchmark_run for a supplied local binary and model. Use the same case, model, context and quantization. Each run needs confirmation. Report elapsed time, generated tokens, tokens/s, peak server RSS, and correctness. Do not infer a speedup from failed or incomparable cases.",
             Self::Research => "Answer from web sources. Search results may already be given below; if they are not enough, call web_search again with other short keywords or fetch a promising source by its number. State only what the sources say and put the source number after each claim, like [1]. Never write URLs or a list of sources: the program shows them. Say so when sources disagree or when nothing reliable was found.",
-            Self::Documents => "Answer from the user's documents. Relevant excerpts may already be given below; if they are not enough, use doc_search with other words or doc_read. After each claim give its place exactly as shown in brackets, for example [contract.pdf, с. 3]. Never add up or compare numbers from a table yourself: use table_query. If the documents do not contain the answer, say so.",
+            Self::Papers => "Answer from scientific papers. paper_search needs short English keywords, whatever the language of the request. State only what the abstracts or the papers say and put the paper number after each claim, like [1]. Keep numbers, sample sizes and units exact. Say when a paper is a preprint, when papers disagree and when none answers the question. Never name a paper, author or DOI that is not in the results. Never write URLs or a list of sources: the program shows them. Call paper_read only if the user needs details that the abstracts lack.",
+            Self::Documents => "Answer from the user's documents. Relevant excerpts may already be given below; if they are not enough, use doc_search with other words or doc_read. After each claim give its place exactly as shown in brackets, for example [contract.pdf, с. 3]. If the documents are in another language than the question, search with keywords in their language. Compare papers with doc_compare. Never add up or compare numbers from a table yourself: use table_query. If the documents do not contain the answer, say so.",
             Self::Organizer => "Manage the user's to-do list. Turn the request into short concrete tasks with a deadline when one is given or clearly follows from the request. Check task_list before you change or complete a task, and never invent deadlines. Finish with the list of what was added or changed.",
         }
     }

@@ -777,6 +777,7 @@ async fn choose_helper(
     }
     let previous = st.last_helper.lock().ok().and_then(|m| m.get(user_id).copied().flatten());
     let uploads = Engine::documents_dir(&st.models.base.agent.dir, user_id);
+    let papers = Engine::papers_path(&st.models.base.agent.dir, user_id);
     let message = message.to_owned();
     Ok(tokio::task::spawn_blocking(move || {
         let library = docs::Library { uploads: &uploads, project: code.as_ref() };
@@ -786,6 +787,7 @@ async fn choose_helper(
             workspace: has_workspace,
             documents: library.list().into_iter().map(|f| f.0).collect(),
             previous,
+            papers: kerno::papers::load(&papers),
         }).or_else(|| (available && docs::covers(library, &message)).then_some(AgentProfile::Documents))
     }).await?)
 }
@@ -1300,6 +1302,7 @@ async fn serve(args: Args, boot: Arc<admin::Boot>) -> anyhow::Result<bool> {
         allow_private: args.web_allow_private,
         language: web_language.clone(),
         engines: args.web_engines.clone(),
+        papers: settings.papers.clone(),
     });
     // SearXNG піднімається у фоні й зупиняється разом із сервером (handle живе до кінця main).
     let mut searxng = web.as_ref().map(|w| {

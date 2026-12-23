@@ -44,6 +44,8 @@ pub struct Settings {
     pub workspace_roots: Vec<PathBuf>,
     /// Розділ `[web]`: інтернет-пошук і автозапуск SearXNG.
     pub web: WebSettings,
+    /// Розділ `[papers]`: необов'язкові ключі до баз наукових статей.
+    pub papers: crate::papers::PapersConfig,
     /// Розділ `[server]`: доступ з локальної мережі та інтернету.
     pub server: ServerSettings,
 }

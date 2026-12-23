@@ -42,6 +42,7 @@ pub mod memory;
 pub mod model;
 pub mod models;
 pub mod moe;
+pub mod papers;
 pub mod pipeline;
 pub mod pool;
 pub mod progress;

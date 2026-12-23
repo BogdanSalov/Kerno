@@ -155,6 +155,10 @@ pub fn reply(tool: &str, args: &Value, output: String) -> String {
             Some((file, result)) => format!("{result}\n\nПораховано у файлі «{file}»."),
             None => output,
         },
+        "doc_table" => match output.strip_prefix('[').and_then(|o| o.split_once("] ")).filter(|_| output.contains("```")) {
+            Some((place, table)) => format!("{table}\nДжерело: {place}. Звірте числа з оригіналом: таблицю відновлено з розмітки PDF."),
+            None => output,
+        },
         "memory_save" => {
             let facts = crate::memory::facts_to_keep(args["fact"].as_str().unwrap_or_default());
             format!("Запам'ятав: {}.", facts.into_iter().map(|(_, fact)| fact).collect::<Vec<_>>().join("; "))

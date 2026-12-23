@@ -4,6 +4,8 @@
 //! Модель отримує вже відібраний текст, тож великий файл не мусить влазити в її контекст.
 
 mod extract;
+mod layout;
+mod paper;
 mod table;
 
 use std::collections::{HashMap, HashSet};
@@ -26,13 +28,15 @@ const MAX_LISTED: usize = 200;
 /// Скільки файлів переглядає пошук без вказаного шляху.
 const MAX_SEARCHED: usize = 40;
 const CACHED: usize = 8;
+/// Скільки статей порівнювати разом: на більше не вистачило б місця для змісту.
+const MAX_COMPARED: usize = 4;
 /// Запас на заголовок і примітки в межах результату інструмента.
 const BUDGET: usize = MAX_OBSERVATION - 200;
 
 /// Скільки файлів переглядати, коли людина не назвала жодного.
 const MAX_GUESSED: usize = 8;
 
-pub const TOOLS: &[&str] = &["doc_list", "doc_search", "doc_summary", "doc_read", "table_query"];
+pub const TOOLS: &[&str] = &["doc_list", "doc_search", "doc_summary", "doc_read", "doc_compare", "doc_table", "table_query"];
 
 /// Документи чату: додані у вебчаті й ті, що лежать у теці проєкту.
 #[derive(Clone, Copy)]
@@ -68,8 +72,10 @@ impl Library<'_> {
         let files = self.list();
         let wanted = name.to_lowercase();
         let near: Vec<&String> = files.iter().map(|f| &f.0).filter(|f| !wanted.is_empty() && f.to_lowercase().contains(&wanted)).collect();
-        match near[..] {
-            [one] => self.path(one).map(|p| (one.clone(), p)).with_context(|| format!("{one} не знайдено")),
+        // «Lee» є і в «Lee 2021», і в «…Sleep»: початок назви важливіший.
+        let starts: Vec<&String> = near.iter().copied().filter(|f| f.to_lowercase().starts_with(&wanted)).collect();
+        match if starts.len() == 1 { &starts[..] } else { &near[..] } {
+            [one] => self.path(one).map(|p| ((*one).clone(), p)).with_context(|| format!("{one} не знайдено")),
             _ if files.is_empty() => bail!("документів немає: додайте файл кнопкою «Файл» або виберіть проєкт"),
             _ => bail!("документа «{name}» немає. Є: {}", names(&files, 20)),
         }
@@ -186,6 +192,9 @@ fn summary(name: &str, doc: &Document) -> String {
         }
         return out;
     }
+    if paper::is_paper(doc) {
+        return out + &paper::notes(doc);
+    }
     let mut frequency: HashMap<String, usize> = HashMap::new();
     let mut sentences = Vec::new();
     // Колонтитули й шаблонні фрази повторюються, але в огляді досить одного разу.
@@ -273,10 +282,24 @@ pub fn run(library: Library, tool: &str, args: &Value) -> Result<String> {
             let part = args["part"].as_u64().or_else(|| args["part"].as_str()?.trim().parse().ok()).unwrap_or(1);
             read(&name, &*open(&path)?, part as usize)
         }
+        "doc_compare" => {
+            let files: Vec<String> = args["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+            ensure!(files.len() <= MAX_COMPARED, "за раз можна порівняти до {MAX_COMPARED} статей");
+            let docs = files.iter().map(|f| { let (name, path) = library.resolve(f)?; Ok((name, open(&path)?)) }).collect::<Result<Vec<_>>>()?;
+            paper::compare(&docs, text("query"))
+        }
+        "doc_table" => {
+            let (name, path) = library.resolve(need("path")?)?;
+            let number = args["table"].as_u64().map(|n| n.to_string()).or_else(|| text("table").map(str::to_owned));
+            paper::table(&name, &*open(&path)?, number.as_deref())
+        }
         "table_query" => {
             let (name, path) = library.resolve(need("path")?)?;
             let doc = open(&path)?;
             let table = match (text("sheet"), &doc.tables[..]) {
+                (None, []) if doc.embedded.len() == 1 => &doc.embedded[0].table,
+                (Some(number), []) if doc.embedded.iter().any(|t| t.number == number) => &doc.embedded.iter().find(|t| t.number == number).expect("щойно знайдено").table,
+                (_, []) if !doc.embedded.is_empty() => bail!("у \"sheet\" вкажіть номер таблиці. Є: {}", doc.embedded.iter().map(|t| t.number.as_str()).collect::<Vec<_>>().join(", ")),
                 (_, []) => bail!("{name} не є таблицею. Для тексту є doc_search і doc_read"),
                 (None, tables) => &tables[0],
                 (Some(sheet), tables) => tables.iter().find(|t| t.name.to_lowercase() == sheet.to_lowercase())
@@ -297,6 +320,18 @@ pub fn mentioned(files: &[String], text: &str) -> Vec<String> {
         return exact;
     }
     let words: HashSet<String> = stems(text).into_iter().collect();
+    // «Що писав Walker?» — статті в бібліотеці названо «Walker 2019 …».
+    let years: Vec<&str> = lower.split(|c: char| !c.is_ascii_digit()).filter(|n| n.len() == 4).collect();
+    let by_author: Vec<String> = files.iter().filter(|f| {
+        let name = base(f);
+        let mut start = name.split(' ');
+        let (author, year) = (start.next().unwrap_or_default(), start.next().unwrap_or_default());
+        name.ends_with(".pdf") && author.chars().count() > 2 && year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit())
+            && lower.split(|c: char| !(c.is_alphanumeric() || c == '-')).any(|w| w == author) && (years.is_empty() || years.contains(&year))
+    }).cloned().collect();
+    if !by_author.is_empty() {
+        return by_author;
+    }
     files.iter().filter(|f| {
         let name = base(f);
         let title = name.rsplit_once('.').map_or(name.as_str(), |(t, _)| t);
@@ -340,20 +375,82 @@ pub fn covers(library: Library, task: &str) -> bool {
     })
 }
 
+/// Номер таблиці з прохання «витягни таблицю 2»; порожній, якщо просять перелік таблиць.
+fn asked_table(lower: &str) -> Option<String> {
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let at = words.iter().position(|w| w.starts_with("таблиц") || w.starts_with("table"))?;
+    let number = words.get(at + 1).filter(|w| w.len() <= 3 && w.starts_with(|c: char| c.is_ascii_digit()));
+    let shows = ["витягни", "покажи", "дай", "випиши", "extract", "show"].iter().any(|w| words.contains(w));
+    match number {
+        Some(n) => Some((*n).to_owned()),
+        None => shows.then(String::new),
+    }
+}
+
+/// Чи досить показати результат як є: просять саму таблицю, а не пояснення до неї.
+pub fn answers_itself(tool: &str, task: &str) -> bool {
+    let lower = task.to_lowercase();
+    tool == "table_query" || tool == "doc_table" && ["витягни", "покажи", "дай", "випиши", "extract", "show"].iter().any(|w| lower.split(|c: char| !c.is_alphanumeric()).any(|x| x == *w))
+        && !["поясни", "що означа", "порівня", "висновк", "explain"].iter().any(|w| lower.contains(w))
+}
+
+/// Чи написані документи іншою абеткою, ніж запит. Тоді пошук за словами запиту нічого не дасть,
+/// і ключові слова має перекласти модель.
+pub fn needs_translation(library: Library, path: Option<&str>, task: &str) -> bool {
+    let cyrillic = |text: &str| {
+        let letters = text.chars().filter(|c| c.is_alphabetic()).take(4000);
+        let (all, own) = letters.fold((0, 0), |(all, own), c| (all + 1, own + usize::from(('\u{400}'..='\u{52f}').contains(&c))));
+        (all > 0).then(|| own * 2 > all)
+    };
+    let files: Vec<String> = match path {
+        Some(path) => vec![path.to_owned()],
+        None => library.list().into_iter().take(MAX_GUESSED).map(|f| f.0).collect(),
+    };
+    let texts: Vec<bool> = files.iter().filter_map(|f| {
+        let doc = open(&library.resolve(f).ok()?.1).ok()?;
+        cyrillic(&doc.parts.iter().take(5).map(|p| p.text.as_str()).collect::<String>())
+    }).collect();
+    cyrillic(task) == Some(true) && !texts.is_empty() && texts.iter().all(|own| !own)
+}
+
 /// Перший крок, який сервер робить за модель: огляд названого файлу або пошук за запитом.
 pub fn first_step(library: Library, task: &str) -> Option<(&'static str, Value)> {
     let files: Vec<String> = library.list().into_iter().map(|f| f.0).collect();
     let named = mentioned(&files, task);
-    let one = match (&named[..], &files[..]) {
+    step_for(library, &files, named, task)
+}
+
+/// Те саме для статей, які щойно завантажено на прохання людини: інші документи тут не до чого.
+pub fn read_papers(library: Library, papers: &[String], task: &str) -> Option<(&'static str, Value)> {
+    // «Прочитай статтю 2» не каже, що саме шукати, тож потрібен огляд.
+    const READING: &[&str] = &["прочи", "вивчи", "відкр", "одкр", "розка", "розбе", "проан", "завант", "збере", "додай", "статт", "робот", "публо", "будь", "ласка", "read", "open", "paper", "artic", "about", "pdf"];
+    let words = task.split_whitespace().filter(|w| !w.contains('/')).collect::<Vec<_>>().join(" ");
+    let vague = !stems(&words).iter().any(|s| !s.contains(|c: char| c.is_ascii_digit()) && !READING.iter().any(|r| s.starts_with(r) || r.starts_with(s.as_str())));
+    match papers {
+        [one] if vague => Some(("doc_summary", json!({"path": one}))),
+        _ => step_for(library, papers, papers.to_vec(), task),
+    }
+}
+
+fn step_for(library: Library, files: &[String], named: Vec<String>, task: &str) -> Option<(&'static str, Value)> {
+    let one = match (&named[..], files) {
         ([one], _) => Some(one),
         ([], [one]) => Some(one),
         _ => None,
     };
-    if let Some(query) = calculation(library, if named.is_empty() { &files } else { &named }, task) {
+    if let Some(query) = calculation(library, if named.is_empty() { files } else { &named }, task) {
         return Some(("table_query", query));
     }
     let lower = task.to_lowercase();
-    let overview = ["перекаж", "підсум", "стисл", "резюм", "про що", "огляд", "коротк", "головн", "summar", "переклад"].iter().any(|w| lower.contains(w));
+    let is_pdf = |f: &&String| f.to_lowercase().ends_with(".pdf");
+    let papers: Vec<&String> = if named.is_empty() { files.iter().filter(is_pdf).collect() } else { named.iter().filter(is_pdf).collect() };
+    if ["порівня", "спільн", "відмінн", "відрізня", "розбіжн", "compar", "differ"].iter().any(|w| lower.contains(w)) && (2..=MAX_COMPARED).contains(&papers.len()) {
+        return Some(("doc_compare", json!({"paths": papers})));
+    }
+    if let (Some(path), Some(number)) = (one.filter(is_pdf), asked_table(&lower)) {
+        return Some(("doc_table", if number.is_empty() { json!({"path": path}) } else { json!({"path": path, "table": number}) }));
+    }
+    let overview = ["перекаж", "підсум", "стисл", "резюм", "про що", "огляд", "коротк", "головн", "summar", "конспект", "переклад"].iter().any(|w| lower.contains(w));
     match one {
         Some(path) => {
             let table = library.resolve(path).ok().and_then(|(_, p)| open(&p).ok()).is_some_and(|d| !d.tables.is_empty());
@@ -372,20 +469,28 @@ pub fn computed_value(result: &str) -> Option<&str> {
     number(value).map(|_| value)
 }
 
-/// До двох речень найближчого уривка дослівно: за ними людина перевірить переказ моделі.
+/// До двох речень дослівно з уривка, що найкраще відповідає на запитання: за ними людина перевірить переказ моделі.
 pub fn quote(observation: &str, question: &str) -> Option<(String, String)> {
-    let (place, rest) = observation.strip_prefix('[')?.split_once("]\n")?;
-    let passage = rest.split("\n\n[").next().unwrap_or(rest);
     let asked: HashSet<String> = stems(question).into_iter().collect();
-    let mut found: Vec<(usize, usize, &str)> = passage.split_inclusive(['\n', '!', '?']).flat_map(|s| s.split_inclusive(". ")).map(str::trim).enumerate()
-        .filter(|(_, s)| s.split_whitespace().count() >= 4)
-        .map(|(i, s)| (stems(s).into_iter().collect::<HashSet<_>>().intersection(&asked).count(), i, s))
-        .filter(|(score, ..)| *score > 0).collect();
-    found.sort_by_key(|(score, i, _)| (std::cmp::Reverse(*score), *i));
-    found.truncate(2);
-    found.sort_by_key(|(_, i, _)| *i);
-    let text = found.iter().map(|(_, _, s)| *s).collect::<Vec<_>>().join(" ");
-    (!text.is_empty()).then(|| (place.to_owned(), clip(&text, 400)))
+    let lower = question.to_lowercase();
+    let number = ["скільки", "відсот", "how many", "how much", "percent"].iter().any(|w| lower.contains(w));
+    let mut best: Option<(usize, String, String)> = None;
+    for entry in observation.split("\n\n[") {
+        let Some((place, passage)) = entry.trim_start_matches('[').split_once("]\n") else { continue };
+        let mut found: Vec<(usize, usize, &str)> = passage.split_inclusive(['\n', '!', '?']).flat_map(|s| s.split_inclusive(". ")).map(str::trim).enumerate()
+            .filter(|(_, s)| s.split_whitespace().count() >= 4)
+            .map(|(i, s)| (stems(s).into_iter().collect::<HashSet<_>>().intersection(&asked).count() * 2, i, s))
+            .filter(|(score, ..)| *score > 0)
+            // На «скільки» відповідає речення з числом.
+            .map(|(score, i, s)| (score + if number && s.contains(|c: char| c.is_ascii_digit()) { 3 } else { 0 }, i, s)).collect();
+        found.sort_by_key(|(score, i, _)| (std::cmp::Reverse(*score), *i));
+        found.truncate(2);
+        let Some(top) = found.first().map(|f| f.0).filter(|top| best.as_ref().is_none_or(|b| *top > b.0)) else { continue };
+        found.sort_by_key(|(_, i, _)| *i);
+        let text = found.iter().map(|(_, _, s)| *s).collect::<Vec<_>>().join(" ");
+        best = Some((top, place.to_owned(), clip(&text, 400)));
+    }
+    best.map(|(_, place, text)| (place, text))
 }
 
 /// Місця, з яких узято результат інструмента: «договір.pdf, с. 3».
@@ -468,6 +573,8 @@ mod tests {
         let found = "[договір.pdf, с. 3]\n5. Розірвання\nОрендар може розірвати договір, попередивши за 60 днів. Адреса: Київ.\n\n[договір.pdf, с. 1]\nІнше про розірвання договору тут.";
         assert_eq!(quote(found, "За скільки днів попередити про розірвання?"), Some(("договір.pdf, с. 3".into(), "Орендар може розірвати договір, попередивши за 60 днів.".into())));
         assert_eq!(quote(found, "Яка погода?"), None);
+        let paper = "[a.pdf, с. 1]\nWe study whether sleep improves recall.\n\n[a.pdf, с. 4]\nOverall recall improved by 20.5% after sleep.";
+        assert_eq!(quote(paper, "На скільки відсотків краще? recall sleep").unwrap().0, "a.pdf, с. 4");
         assert_eq!(computed_value("Сума «Сума» (де Місто=Київ): 1300 (рядків: 2)"), Some("1300"));
     }
 

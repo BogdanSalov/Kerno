@@ -34,6 +34,8 @@ pub struct Part {
 pub struct Document {
     pub parts: Vec<Part>,
     pub tables: Vec<Table>,
+    /// Таблиці всередині тексту PDF.
+    pub embedded: Vec<super::layout::Embedded>,
     /// Що прочитати не вдалося.
     pub notes: Vec<String>,
 }
@@ -113,13 +115,16 @@ fn pdf(path: &Path) -> Result<Document> {
         crate::progress::check()?;
         let text = catch_unwind(AssertUnwindSafe(|| {
             let mut text = String::new();
-            let mut output = pdf_extract::PlainTextOutput::new(&mut text);
-            pdf_extract::output_doc_page(&doc, &mut output, page).map(|()| text)
+            let mut output = super::layout::Layout::new(&mut text);
+            pdf_extract::output_doc_page(&doc, &mut output, page)?;
+            let tables = output.tables(page);
+            Ok::<_, pdf_extract::OutputError>((text, tables))
         }));
         match text {
-            Ok(Ok(text)) if !text.trim().is_empty() => {
+            Ok(Ok((text, tables))) if !text.trim().is_empty() => {
+                out.embedded.extend(tables);
                 // Рядки PDF — це верстка, а не абзаци: зшиваємо їх, порожній рядок лишається межею.
-                let text = text.split("\n\n").map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+                let text = text.split("\n\n").map(joined)
                     .filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n");
                 out.parts.push(Part { place: format!("с. {page}"), text });
             }
@@ -132,6 +137,21 @@ fn pdf(path: &Path) -> Result<Document> {
         out.notes.push(format!("без тексту або не прочитано сторінки {shown}{more}"));
     }
     Ok(out)
+}
+
+/// Рядки абзацу одним текстом. Слово, перенесене на новий рядок, зростається: «консолі-|дація».
+fn joined(paragraph: &str) -> String {
+    let mut out = String::with_capacity(paragraph.len());
+    for line in paragraph.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let hyphen = out.strip_suffix(['-', '\u{ad}', '\u{2010}']).is_some_and(|w| w.ends_with(char::is_alphabetic));
+        if hyphen && line.starts_with(char::is_lowercase) {
+            out.pop();
+        } else if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(line.split_whitespace().enumerate().flat_map(|(i, w)| [if i > 0 { " " } else { "" }, w]));
+    }
+    out
 }
 
 type Archive = zip::ZipArchive<std::io::BufReader<std::fs::File>>;

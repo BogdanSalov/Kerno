@@ -62,3 +62,9 @@ searxng = "auto"               # auto | venv | docker | off (off — SearXNG з�
 searxng_url = "http://127.0.0.1:8888"
 engines = ["google", "bing", "duckduckgo", "wikipedia"]
 language = "uk"
+
+# Пошук наукових статей (arXiv, Semantic Scholar, PubMed, OpenAlex) працює без ключів, якщо [web] увімкнено.
+# Безкоштовні ключі лише збільшують денний ліміт запитів.
+# [papers]
+# openalex_key = "…"             # https://openalex.org/settings/api
+# semantic_scholar_key = "…"     # https://www.semanticscholar.org/product/api

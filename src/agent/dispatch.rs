@@ -19,6 +19,8 @@ pub struct Situation {
     pub documents: Vec<String>,
     /// Хто виконував попереднє повідомлення, якщо це був агент.
     pub previous: Option<AgentProfile>,
+    /// Статті з останнього пошуку: «прочитай статтю 2».
+    pub papers: Vec<crate::papers::Paper>,
 }
 
 struct Text {
@@ -79,10 +81,16 @@ pub fn choose(task: &str, at: &Situation) -> Option<AgentProfile> {
     if reading(&text, task, at) {
         found.push(AgentProfile::Documents);
     }
-    if at.web && researching(&text) {
+    let scholarly = at.web && scientific(&text, task, at);
+    if scholarly {
+        // Статтю з переліку сервер сам завантажить і прочитає, тож помічник для документів тут зайвий.
+        found.retain(|f| *f != AgentProfile::Documents);
+        found.push(AgentProfile::Papers);
+    }
+    if at.web && !scholarly && researching(&text) {
         found.push(AgentProfile::Research);
     }
-    if at.workspace {
+    if at.workspace && !scholarly {
         found.extend(coding(&text, task));
     }
     if text.words.iter().any(|w| w == "файл" || w == "file") && text.has(&["збережи", "запиши", "створи", "save", "write", "create"]) {
@@ -118,10 +126,34 @@ fn reading(text: &Text, task: &str, at: &Situation) -> bool {
     if kind && !documentation && at.documents.iter().any(|d| office(d)) {
         return true;
     }
+    // «Порівняй мої статті», «зроби конспект статті» — про додані PDF.
+    if text.has(&["статт", "статей", "статях", "конспект", "публікац"]) && !text.starts(&["напиши", "склади", "придумай"]) && !text.has(&["в інтернеті", "у інтернеті", "в мережі"])
+        && at.documents.iter().any(|d| d.to_lowercase().ends_with(".pdf")) {
+        return true;
+    }
     if text.has(&["файл", "файлі", "у файлах"]) && !at.workspace {
         return true;
     }
     docs::mentioned(&at.documents, task).iter().any(|d| office(d))
+}
+
+/// Пошук наукових статей або читання тієї, на яку послалися номером, DOI чи посиланням на PDF.
+fn scientific(text: &Text, task: &str, at: &Situation) -> bool {
+    if !crate::papers::references(task, &at.papers).is_empty() {
+        return !text.starts(&["напиши", "склади"]);
+    }
+    if text.has(&["arxiv", "pubmed", "semantic scholar", "openalex", "google scholar", "scientific papers", "research papers", "find papers", "peer-reviewed"]) {
+        return true;
+    }
+    if text.has(&["новин", "газет", "блог", "на хабр", "вікіпед"]) || text.starts(&["напиши", "склади", "придумай", "переклади", "виправ"]) {
+        return false;
+    }
+    let asks = text.has(&["знайди", "пошукай", "шукай", "підбери", "що каж", "що пишуть", "які", "чи є", "є", "огляд", "порадь", "покажи"]);
+    asks && (text.has(&[
+        "наукові статт", "наукових стат", "наукову статт", "наукові робот", "наукових робіт", "наукові публікац", "наукових публікац", "наукові дослідж", "наукових дослідж",
+        "наукові джерел", "наукових джерел", "наукову літератур", "наукової літератур", "дослідження про", "дослідження щодо", "дослідження на тему", "публікації про",
+        "публікації на тему", "каже наука", "кажуть дослідж", "метааналіз", "мета-аналіз", "клінічні дослідж", "клінічних дослідж",
+    ]) || (!text.has(&["в інтернеті", "у інтернеті", "в мережі"]) && text.has(&["статті про", "статті щодо", "статті на тему", "статті з", "статей про", "статей на тему", "статтю про"])))
 }
 
 fn researching(text: &Text) -> bool {
@@ -240,6 +272,33 @@ mod tests {
         ] {
             assert_eq!(choose(task, &project()), Some(helper), "{task}");
         }
+    }
+
+    #[test]
+    fn scientific_papers_have_their_own_helper() {
+        let paper = |number| crate::papers::Paper { number, title: "Sleep".into(), ..Default::default() };
+        let at = Situation { papers: vec![paper(1), paper(2)], ..home() };
+        for (task, helper) in [
+            ("Знайди наукові статті про вплив сну на пам'ять", Papers),
+            ("Знайди статті про квантові точки за останні 5 років", Papers),
+            ("Що кажуть дослідження про користь кави?", Papers),
+            ("Прочитай статтю 2 і поясни метод", Papers),
+            ("Порівняй статті 1 і 2", Papers),
+            ("Перекажи https://arxiv.org/abs/1706.03762", Papers),
+            ("Стисло перекажи 10.1038/nature14539", Papers),
+            ("Знайди в інтернеті статті про ремонт", Research),
+            ("Порівняй мої статті за методом", Documents),
+        ] {
+            assert_eq!(choose(task, &at), Some(helper), "{task}");
+        }
+        for task in ["Напиши статтю про каву", "Що таке стаття 2 Кримінального кодексу?", "Перекажи новини науки"] {
+            assert_eq!(choose(task, &Situation { documents: vec![], ..at_copy(&at) }), None, "{task}");
+        }
+        assert_eq!(choose("Прочитай статтю 7", &Situation { documents: vec![], ..at_copy(&at) }), None);
+    }
+
+    fn at_copy(at: &Situation) -> Situation {
+        Situation { agent: at.agent, web: at.web, workspace: at.workspace, documents: at.documents.clone(), previous: at.previous, papers: at.papers.clone() }
     }
 
     #[test]
