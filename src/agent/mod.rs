@@ -1494,12 +1494,15 @@ fn sample_block(
     remaining: usize,
 ) -> Option<u32> {
     let opened = text_blocks::opened(out);
-    let may_end = opened && remaining == 1 && text_blocks::has_text(out);
+    let has_text = text_blocks::has_text(out);
+    let may_end = opened && remaining == 1 && has_text;
     for (id, logit) in logits.iter_mut().enumerate() {
         let allowed = match vocab.get(id).map(Vec::as_slice) {
             None => false,
             Some([]) => may_end,
-            Some(bytes) => opened || bytes[0] == b'\n',
+            // Текст файлу не починається з рамки ```: у неї модель кладе одразу всі файли пакета.
+            Some(bytes) if opened => has_text || !bytes.trim_ascii_start().starts_with(b"```"),
+            Some(bytes) => bytes[0] == b'\n' && !bytes.trim_ascii_start().starts_with(b"```"),
         };
         if !allowed {
             *logit = f32::NEG_INFINITY;
@@ -2617,6 +2620,20 @@ mod tests {
         assert!(edited("return text.lower().replace(a, b)", "return b.join(text.split())").contains("No longer there: lower, replace."));
         assert!(!edited("return a - b", "return a + b").contains("No longer"));
         assert!(!edited("", "x = 1").contains("No longer"));
+    }
+
+    #[test]
+    fn file_text_does_not_start_with_a_fence() {
+        let vocab: Vec<Vec<u8>> = [&b"```"[..], b"\n", b"x", b"\n```"].iter().map(|b| b.to_vec()).collect();
+        let header = r#"{"tool":"code_edit","args":{"path":"a.py","old":"","new":{"text":true}}}"#;
+        let pick = |tail: &str, mut logits: Vec<f32>| {
+            let greedy = Sampling { temperature: 0.0, ..Default::default() };
+            sample_block(&mut logits, &vocab, &greedy, &mut Rng::new(1), format!("{header}{tail}").as_bytes(), 1).unwrap()
+        };
+        assert_eq!(pick("", vec![4.0, 1.0, 2.0, 5.0]), 1);
+        assert_eq!(pick("\n", vec![4.0, 1.0, 2.0, 5.0]), 2);
+        // Усередині тексту рамка можлива: наприклад, у README.
+        assert_eq!(pick("\n# Demo\n", vec![4.0, 1.0, 2.0, 0.0]), 0);
     }
 
     #[test]

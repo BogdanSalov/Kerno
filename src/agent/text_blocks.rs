@@ -146,6 +146,8 @@ fn decode(rest: &str, header: Value) -> Result<(Value, Option<Value>)> {
             Some(code) => code,
             None => text,
         };
+        let created = name == "new" && !fragment;
+        let text = if created { text.trim_start_matches('\n') } else { text };
         *args.pointer_mut(&field).unwrap() = Value::String(text.to_owned());
         body = next;
     }
@@ -164,6 +166,7 @@ mod tests {
         };
         assert_eq!(file("a.cpp", "```cpp\nint a;\n```"), "int a;\n");
         assert_eq!(file("a.cpp", "```\nint a;\n```\n"), "int a;\n");
+        assert_eq!(file("a.cpp", "\n\nint a;\n"), "int a;\n");
         for (path, text) in [("a.md", "```cpp\nint a;\n```"), ("a.py", "```py\na\n```\nтекст\n```\nb\n```"), ("a.cpp", "int a;\n")] {
             assert_eq!(file(path, text), text);
         }
