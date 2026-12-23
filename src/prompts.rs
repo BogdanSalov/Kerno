@@ -4,7 +4,7 @@
 //! задає повідомлення користувача. Перш ніж змінювати текст, порівняйте відповіді до й після
 //! (`scripts/bench_chat.py`): дрібне формулювання помітно міняє поведінку малих моделей.
 
-use chrono::NaiveDate;
+use chrono::{DateTime, Local};
 
 const CHAT: &str = "\
 You are a careful, knowledgeable assistant.\n\
@@ -29,9 +29,9 @@ pub(crate) fn language(text: &str) -> Option<&'static str> {
     }
 }
 
-/// Системний промпт чату. Дата змінюється раз на добу, тож кеш діалогу між репліками зберігається.
+/// Системний промпт чату. Він не залежить від запитання, тож кеш діалогу між репліками зберігається.
 /// `messages` — повідомлення людини від найновішого: код чи команда без кирилиці мови розмови не міняє.
-pub(crate) fn chat<'a>(today: NaiveDate, messages: impl IntoIterator<Item = &'a str>) -> String {
+pub(crate) fn chat<'a>(messages: impl IntoIterator<Item = &'a str>) -> String {
     let mut messages = messages.into_iter().peekable();
     // Кілька слів латинкою — це вже запит іншою мовою, а не вставлена команда чи помилка.
     let latin = messages.peek().is_some_and(|m| {
@@ -42,7 +42,21 @@ pub(crate) fn chat<'a>(today: NaiveDate, messages: impl IntoIterator<Item = &'a 
         Some(name) => format!("Reply in {name}, the language of the user's message, including explanations around code."),
         None => "Reply in the language of the user's message.".into(),
     };
-    format!("{CHAT}\n{reply}\nToday is {}.", today.format("%A, %-d %B %Y"))
+    format!("{CHAT}\n{reply}")
+}
+
+/// Сьогоднішня дата, якщо запит від неї залежить. У кожному запиті вона лише збиває: MamayLM починала
+/// з неї розв'язування задачі про вік.
+pub(crate) fn date(message: &str, now: DateTime<Local>) -> Option<String> {
+    const RELATIVE: &[&str] = &[
+        "сьогодн", "завтра", "післязавтра", "вчора", "учора", "дата", "дату", "цього року", "цього тижня", "цього місяця", "який рік", "який зараз рік",
+        "яке число", "який день", "до нового року", "today", "tomorrow", "yesterday", "this year", "what day", "what date",
+    ];
+    let text = message.to_lowercase();
+    // «Сьогодні вівторок. Який день…» — умова задачі, а не запитання про справжній день.
+    let stated = ["понеділок", "вівторок", "середа", "четвер", "п'ятниця", "п’ятниця", "субота", "неділя"].iter()
+        .any(|day| text.contains(&format!("сьогодні {day}")));
+    (!stated && RELATIVE.iter().any(|w| text.contains(w))).then(|| format!("Зараз {}.\n", crate::agent::tools::now_line(now)))
 }
 
 /// Вбудовані правила займають не більше восьмої частини контексту: у малому вони витіснили б сам діалог.
@@ -55,18 +69,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_rules_know_the_date_and_leave_room_for_the_dialog() {
-        let prompt = chat(NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(), ["Привіт"]);
-        assert!(prompt.starts_with("You are") && prompt.ends_with("Today is Tuesday, 22 December 2026."), "{prompt}");
-        assert!(!prompt.contains("  "), "{prompt}");
+    fn chat_rules_leave_room_for_the_dialog() {
+        let prompt = chat(["Привіт"]);
+        assert!(prompt.starts_with("You are") && !prompt.contains("  "), "{prompt}");
         assert!(fits(250, 4096) && !fits(250, 1024));
+    }
+
+    #[test]
+    fn date_is_given_only_when_the_request_needs_it() {
+        let now = Local::now();
+        for asks in ["Який сьогодні день тижня?", "Скільки днів до нового року?", "What day is it today?"] {
+            assert!(date(asks, now).is_some_and(|d| d.contains(&now.format("%Y-%m-%d").to_string())), "{asks}");
+        }
+        for plain in ["Зараз мені 70. Скільки років сестрі?", "Сьогодні вівторок. Який день тижня буде через 100 днів?", "Привіт"] {
+            assert!(date(plain, now).is_none(), "{plain}");
+        }
     }
 
     #[test]
     fn reply_language_follows_the_conversation() {
         let reply = |messages: &[&'static str]| {
-            let prompt = chat(NaiveDate::MIN, messages.iter().copied());
-            prompt.lines().rev().nth(1).unwrap().to_owned()
+            let prompt = chat(messages.iter().copied());
+            prompt.lines().next_back().unwrap().to_owned()
         };
         assert!(reply(&["Поясни цей код"]).contains("Ukrainian"));
         assert!(reply(&["Скажи это по-русски, съешь ещё"]).contains("Russian"));

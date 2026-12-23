@@ -1235,6 +1235,7 @@ impl Engine {
         let recalled = sess.memory.retrieve(message, cfg.recall_k);
         let mut mem_texts: Vec<String> = recalled.iter().map(|f| f.text.clone()).collect();
         let mut context = about.unwrap_or_default();
+        context.push_str(&crate::prompts::date(message, chrono::Local::now()).unwrap_or_default());
         if !recalled.is_empty() {
             context.push_str(crate::prompts::FACTS);
             for f in &recalled {
@@ -1276,7 +1277,6 @@ impl Engine {
             Some(own) => Some(own.clone()).filter(|s| !s.trim().is_empty()),
             None => {
                 let rules = crate::prompts::chat(
-                    chrono::Local::now().date_naive(),
                     std::iter::once(message).chain(history.iter().rev().filter(|(role, _)| role == "user").map(|(_, text)| text.as_str())),
                 );
                 crate::prompts::fits(hf.tok.encode(&rules)?.len(), max_ctx).then_some(rules)
