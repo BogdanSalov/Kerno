@@ -2,6 +2,7 @@
 //!
 //!   cargo dist                    готовий образ у target/dist/ (тека + .tar.gz)
 //!   cargo dist --portable         бінарники для будь-якого x86-64 CPU (без target-cpu=native)
+//!   cargo dist --train            з kerno-train і вікном навчання kerno-trainer
 //!   cargo dist --no-gui --train   без kerno-gui, з kerno-train
 //!   cargo dist --no-android       без Android-додатка
 //!   cargo dist --out ~/kerno      скопіювати образ у свою теку
@@ -30,7 +31,7 @@ cargo xtask <команда>
   --out DIR       куди скласти образ (за замовчуванням target/dist/kerno-<версія>-<ос>-<архітектура>)
   --portable      без оптимізації під цей процесор (працюватиме на будь-якому x86-64)
   --no-gui        без kerno-gui
-  --train         додати kerno-train (feature train, довше збирається)
+  --train         додати kerno-train (feature train, довше збирається) і вікно навчання kerno-trainer
   --no-archive    не пакувати в .tar.gz
   --no-android    без Android-додатка
   --android       зупинитися, якщо Android Studio не знайдено (інакше образ збереться без додатка)
@@ -201,6 +202,9 @@ fn dist(o: &Opts) -> Result<(), String> {
     if o.gui {
         build.args(["-p", "kerno-gui", "--bin", "kerno-gui"]);
     }
+    if o.gui && o.train {
+        build.args(["-p", "kerno-trainer", "--bin", "kerno-trainer"]);
+    }
     if o.portable {
         build.env("RUSTFLAGS", "");
     }
@@ -216,6 +220,10 @@ fn dist(o: &Opts) -> Result<(), String> {
     }
     if o.train {
         bins.push("kerno-train");
+    }
+    // Вікно навчання без kerno-train нічого не вміє, тож іде в образ лише разом із ним.
+    if o.gui && o.train {
+        bins.push("kerno-trainer");
     }
     for b in &bins {
         let file = format!("{b}{}", env::consts::EXE_SUFFIX);

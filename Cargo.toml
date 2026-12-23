@@ -6,7 +6,7 @@ default-run = "kerno"
 description = "Локальний чат і агент: готові моделі з Hugging Face або власна гібридна архітектура (SSM + увага + MoE + зовнішня пам'ять)"
 
 [workspace]
-members = [".", "kerno-gui", "xtask"]
+members = [".", "kerno-gui", "kerno-trainer", "xtask"]
 # Проєкти користувачів, якщо сервер запущено з репозиторію: інакше cargo шукатиме їх серед members.
 exclude = ["projects", "data"]
 

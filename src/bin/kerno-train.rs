@@ -71,6 +71,9 @@ enum Cmd {
     InitConfig {
         #[arg(long, value_enum, default_value_t = Preset::Target)]
         preset: Preset,
+        /// Пресет розміру замість --preset: tiny, small, draft, base, medium, large, xl-8b
+        #[arg(long)]
+        size: Option<String>,
         #[arg(long, default_value = "runs/tokenizer.json")]
         tokenizer: PathBuf,
         #[arg(long, default_value_t = 256)]
@@ -167,6 +170,14 @@ enum Cmd {
         #[arg(long)]
         to: Option<u32>,
     },
+    /// Пресети розміру з кількістю параметрів (JSON) — для kerno-trainer
+    Presets {
+        /// Розмір словника токенізатора
+        #[arg(long, default_value_t = 8000)]
+        vocab: usize,
+        #[arg(long, default_value_t = 256)]
+        mem_dim: usize,
+    },
     /// Згенерувати текст із чекпойнта (через серверну модель) — щоб перевірити навчання
     Sample {
         #[arg(long)]
@@ -237,6 +248,9 @@ struct Common {
     cuda: bool,
     #[arg(long, value_enum, default_value_t = Dt::F32)]
     dtype: Dt,
+    /// Дублювати хід навчання машинними рядками `@progress {json}` у stderr
+    #[arg(long)]
+    progress_json: bool,
 }
 
 fn preset_config(p: Preset, vocab: usize, mem_dim: usize) -> Config {
@@ -265,6 +279,7 @@ impl Common {
             save_every: self.save_every.max(1),
             seed: self.seed,
             resume: self.resume,
+            progress_json: self.progress_json,
         }
     }
 
@@ -409,12 +424,23 @@ fn main() -> Result<()> {
         }
         Cmd::InitConfig {
             preset,
+            size,
             tokenizer,
             mem_dim,
             out,
         } => {
             let tok = Tokenizer::from_file(&tokenizer)?;
-            let cfg = preset_config(preset, tok.vocab_size(), mem_dim);
+            let cfg = match &size {
+                Some(name) => {
+                    Config::preset(name, tok.vocab_size(), mem_dim).with_context(|| {
+                        format!(
+                            "невідомий розмір «{name}», є: {}",
+                            kerno::model::PRESETS.join(", ")
+                        )
+                    })?
+                }
+                None => preset_config(preset, tok.vocab_size(), mem_dim),
+            };
             if let Some(d) = out.parent() {
                 std::fs::create_dir_all(d)?;
             }
@@ -534,6 +560,24 @@ fn main() -> Result<()> {
             let store = kerno::adapters::AdapterStore { root: adapters_dir };
             let v = store.rollback(&kerno::pipeline::sanitize_user(&user), to)?;
             println!("{}", kerno::adapters::active_line(v));
+        }
+        Cmd::Presets { vocab, mem_dim } => {
+            let list: Vec<_> = kerno::model::PRESETS
+                .iter()
+                .filter_map(|n| Config::preset(n, vocab, mem_dim).map(|c| (n, c)))
+                .map(|(preset, cfg)| {
+                    let m = kerno::model::Model::skeleton(cfg.clone());
+                    // У скелеті немає таблиці ембедінгів: додаємо її вручну.
+                    let embed = cfg.vocab * cfg.d_model;
+                    serde_json::json!({
+                        "preset": preset,
+                        "params": m.total_params() + embed,
+                        "active": m.active_params(),
+                        "config": cfg,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&list)?);
         }
         Cmd::Sample {
             checkpoint,
