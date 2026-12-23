@@ -1016,8 +1016,8 @@ fn bot_message(ui: &mut egui::Ui, b: &mut Bot, idx: usize, busy: bool) -> Option
             match picture {
                 Picture::Loading => ui.label(RichText::new("Завантажую графік…").weak()),
                 Picture::Ready(texture) => {
-                    // Графік удвічі щільніший за екран, щоб підписи були чіткі.
-                    let size = texture.size_vec2() / 1.5;
+                    // Графік щільніший за екран, щоб підписи були чіткі.
+                    let size = texture.resolution_vec2() / 1.5;
                     ui.add(egui::Image::new(texture).max_width(ui.available_width().min(size.x)).corner_radius(8.0))
                 }
                 Picture::Failed(error) => ui.label(RichText::new(format!("⚠ Графік не завантажився: {error}")).color(p.warn)),

@@ -2,6 +2,10 @@
 //! ([`super::python`]) і показує надруковане як відповідь. Числа модель не переписує, тож помилитися
 //! в них після обчислення вже ніде, а другого проходу моделі не треба.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use super::python::{Failure, Python};
 use super::save::code_blocks;
 use crate::router::{route_role, Role};
@@ -42,6 +46,9 @@ const NUMBERS: &[&str] = &[
     "два", "дві", "двох", "три", "трьох", "чотири", "чотирьох", "п'ять", "шість", "сім", "вісім", "дев'ять", "десять", "двадцять", "тридцять", "сорок", "сто", "двісті",
     "тисяча", "половина", "половину", "третина", "третину", "чверть", "вдвічі", "удвічі", "втричі", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
 ];
+/// «У 3 реченнях» — вимога до відповіді, а не величина. Через таке число модель рахувала б факт, якого не знає.
+const FORMAT: &[&str] = &["речен", "слів", "слова", "рядк", "абзац", "пункт", "приклад", "варіант", "книж", "фільм", "порад", "sentence", "word", "line", "paragraph", "example", "point"];
+const STATISTICS: &[&str] = &["відхилен", "дисперс", "вибірк", "похибк", "довірч", "deviation", "variance", "sample", "standard error"];
 /// Розмова про поняття, а не приклад.
 const CONCEPT: &[&str] = &["що таке", "що означає", "поясни", "чому ", "навіщо", "розкажи", "коли ", "хто ", "де ", "напиши", "придумай", "переклади", "what is a ", "explain", "why ", "tell me"];
 
@@ -64,9 +71,10 @@ impl Text {
     /// Скільки величин названо. Рік сам по собі — дата, а не величина.
     fn numbers(&self) -> usize {
         let digits = |w: &str| w.chars().any(|c| c.is_ascii_digit());
-        self.words.iter().filter(|w| {
+        self.words.iter().enumerate().filter(|(i, w)| {
+            let format = self.words.get(i + 1).is_some_and(|next| FORMAT.iter().any(|f| next.starts_with(f)));
             let year = w.len() == 4 && w.parse::<u32>().is_ok_and(|n| (1000..2100).contains(&n)) || w.contains('-') && w.len() == 9;
-            digits(w) && !year || NUMBERS.contains(&w.as_str())
+            !format && (digits(w) && !year || NUMBERS.contains(&w.as_str()))
         }).count()
     }
 
@@ -106,7 +114,13 @@ pub(crate) fn needed(message: &str, previous: Option<&str>) -> bool {
 pub(crate) fn instructions(python: &Python, message: &str) -> String {
     let language = crate::prompts::language(message).unwrap_or("the language of the request");
     // Кожен рядок правил — це секунди читання на ноутбуці, тож про графіки мова лише тоді, коли їх просять.
-    let chart = match (Text::new(message).has(CHARTS), python.libraries()) {
+    let text = Text::new(message);
+    let statistics = if text.has(STATISTICS) {
+        "\n- Standard deviation and variance of data are sample ones (ddof=1) unless the request says the data is the whole population. Say in the output which one it is."
+    } else {
+        ""
+    };
+    let chart = match (text.has(CHARTS), python.libraries()) {
         (false, _) => "",
         (true, true) => "\n- Draw the chart with matplotlib and label the axes. Kerno shows the figure itself: no savefig() or show().",
         (true, false) => "\n- Charts are not available: print a table of values instead.",
@@ -115,9 +129,9 @@ pub(crate) fn instructions(python: &Python, message: &str) -> String {
     format!(
         "\n\nDo not calculate in your head. Reply with one short ```python program and nothing else: Kerno runs it and shows what it prints as the answer.\n\
         - No comments. Put units into variable names and convert them in code.\n\
-        - print() in {language}: the formula with the values, then the result with its unit on the last line. Print computed numbers only from variables, rounded.\n\
-        - Plain text, no LaTeX. Available: {libraries}. No input(), files or network.{chart}\n\
-        If nothing needs calculating, answer normally, without code."
+        - print() full phrases in {language}: the formula with the values, then the result with its unit on the last line. Print computed numbers only from variables, rounded.\n\
+        - Plain text, no LaTeX. Available: {libraries}. No input(), files or network.{statistics}{chart}\n\
+        If the request asks for a fact, or gives no data to calculate with, answer normally, without code."
     )
 }
 
@@ -132,6 +146,24 @@ fn program(reply: &str) -> Option<String> {
     code_blocks(reply).into_iter().find(|b| matches!(b.language.as_str(), "" | "python" | "py" | "python3")).map(|b| b.code)
 }
 
+/// «3.8622100754188224» → «3.862210075»: стільки знаків друкує Python, а не вимагає розрахунок.
+/// Довші числа програма вивела навмисно (Decimal, mpmath), тож вони лишаються.
+fn shorten(text: &str) -> String {
+    static LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+\.\d{9,}(?:[eE][+-]?\d+)?").expect("вираз перевірено тестами"));
+    LONG.replace_all(text, |found: &regex::Captures| {
+        let number = &found[0];
+        let digits = number.trim_start_matches(['0', '.']).chars().filter(char::is_ascii_digit).count();
+        match number.parse::<f64>() {
+            Ok(value) if (15..=17).contains(&digits) && !number.contains(['e', 'E']) => {
+                let whole = if value < 1.0 { 0 } else { value.log10() as usize + 1 };
+                let rounded = format!("{value:.*}", 10usize.saturating_sub(whole).max(2));
+                rounded.trim_end_matches('0').trim_end_matches('.').to_owned()
+            }
+            _ => number.to_owned(),
+        }
+    }).into_owned()
+}
+
 /// Виконує програму з відповіді моделі. `ask` передає моделі прохання й повертає її відповідь.
 /// None — модель відповіла без програми, тож відповідь лишається як є.
 pub(crate) fn solve(python: &Python, reply: &str, mut ask: impl FnMut(&str) -> Option<String>) -> Option<Solution> {
@@ -142,7 +174,7 @@ pub(crate) fn solve(python: &Python, reply: &str, mut ask: impl FnMut(&str) -> O
         let error = match python.run(&code) {
             Ok(output) => {
                 return Some(Solution {
-                    reply: format!("{}\n\n{PROGRAM}{}\n```", super::tools::clip(&output.text, MAX_TEXT), code.trim_end()).trim_start().to_owned(),
+                    reply: format!("{}\n\n{PROGRAM}{}\n```", super::tools::clip(&shorten(&output.text), MAX_TEXT), code.trim_end()).trim_start().to_owned(),
                     charts: output.charts,
                     notes: vec!["Числа порахувала програма на Python, а не модель.".into()],
                     warnings: vec![],
@@ -207,9 +239,17 @@ mod tests {
             "Яка висота Говерли?", "Скільки людей загинуло у 1932-1933 роках?", "Який король правив у 1066 році?", "Напиши функцію, яка рахує середнє двох чисел",
             "Напиши вірш про зиму на 8 рядків", "Порадь 3 книжки на вихідні", "Коли почалася Перша світова війна?", "Знайди помилку в реченні",
             "Чому небо синє?", "Мене звати Богдан, мені 25 років", "Розкажи про три закони Ньютона",
+            "Яка сила тяжіння на Марсі порівняно з Землею у 3 реченнях?", "Які 5 книжок про енергію варто прочитати?",
         ] {
             assert!(!needed(message, None), "{message}");
         }
+    }
+
+    #[test]
+    fn only_needless_digits_are_dropped() {
+        assert_eq!(shorten("σ = 3.8622100754188224, M = 9038.098883979254 грн; 0.30000000000000004"), "σ = 3.862210075, M = 9038.098884 грн; 0.3");
+        let kept = "π = 3.14159265358979323846264338327950288; 1.2345678901234567e-19; 12.5; 1/3 = 0.3333333333";
+        assert_eq!(shorten(kept), kept);
     }
 
     #[test]
