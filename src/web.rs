@@ -344,11 +344,15 @@ impl WebClient {
         )
     }
 
-    /// JSON із відкритого API. На відміну від сторінки, обірвана відповідь — помилка.
+    /// JSON із відкритого API, адреса якого записана в коді, тож локальною бути не може.
+    /// На відміну від сторінки, обірвана відповідь — помилка.
     pub(crate) fn json(&self, url: &Url) -> Result<serde_json::Value> {
         crate::progress::check()?;
-        check_url(url, self.cfg.allow_private)?;
-        let resp = self.http().pages.get(url.clone()).timeout(self.request_timeout()?).send()?.error_for_status()?;
+        let resp = self.http().pages.get(url.clone()).timeout(self.request_timeout()?).send()?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            bail!("сайт тимчасово обмежив кількість запитів, спробуйте пізніше");
+        }
+        let resp = resp.error_for_status()?;
         let mut body = Vec::new();
         resp.take(MAX_JSON_BYTES + 1).read_to_end(&mut body)?;
         anyhow::ensure!(body.len() as u64 <= MAX_JSON_BYTES, "відповідь більша за {} МБ", MAX_JSON_BYTES / 1024 / 1024);

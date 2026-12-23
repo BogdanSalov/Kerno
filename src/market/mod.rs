@@ -207,6 +207,9 @@ fn report(asset: &Asset, series: &Series, days: usize, result: &Forecast, past: 
     let date = |d: NaiveDate| d.format("%d.%m.%Y").to_string();
     let unit = if series.currency.is_empty() { String::new() } else { format!(" {}", series.currency) };
     let mut out = format!("{} ({}): {}{unit} на кінець дня {}.", asset.name, asset.origin(), price(last), date(day));
+    if series.price != last && !series.stale {
+        out.push_str(&format!(" Зараз {}{unit}.", price(series.price)));
+    }
     if series.stale {
         out.push_str(" Джерело зараз не відповідає, тож це давніші збережені ціни.");
     }
