@@ -1043,8 +1043,7 @@ mod tests {
 
     #[test]
     fn overfitting_is_noticed() {
-        let mut h = History::default();
-        h.val = vec![(1, 8.0), (2, 7.0), (3, 6.9), (4, 7.0)];
+        let mut h = History { val: vec![(1, 8.0), (2, 7.0), (3, 6.9), (4, 7.0)], ..Default::default() };
         assert!(!overfitting(&h));
         h.val.push((5, 7.2));
         assert!(overfitting(&h));
