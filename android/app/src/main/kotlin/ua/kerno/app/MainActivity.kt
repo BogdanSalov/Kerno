@@ -1,5 +1,6 @@
 package ua.kerno.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
@@ -40,6 +41,9 @@ class MainActivity : Activity(), Hub.Listener {
     private var backCallback: OnBackInvokedCallback? = null
     private var codeDialog = false
 
+    /** Чат зі сповіщення; чекає, поки додаток підключиться. */
+    private var wanted: String? = null
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = runOnUiThread { hub.retryNow() }
     }
@@ -71,17 +75,21 @@ class MainActivity : Activity(), Hub.Listener {
             val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             window.insetsController?.setSystemBarsAppearance(if (resources.getBoolean(R.bool.light)) light else 0, light)
         }
-        val chat = state?.getString("chat")?.let { id -> hub.chats.firstOrNull { it.id == id } }
+        wanted = state?.getString(CHAT) ?: intent.getStringExtra(CHAT)
         when {
             hub.server == null -> show(ConnectScreen(this, auto = true))
-            chat != null -> show(ChatScreen(this, chat))
-            else -> show(ChatsScreen(this))
+            else -> showChats()
         }
         if (state == null) receive(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        intent.getStringExtra(CHAT)?.let {
+            // Натиснуто сповіщення, а додаток уже відкрито.
+            wanted = it
+            if (hub.server != null) showChats()
+        }
         receive(intent)
     }
 
@@ -100,15 +108,22 @@ class MainActivity : Activity(), Hub.Listener {
         return true
     }
 
+    /** Чат, який просили відкрити, або список чатів. */
+    fun showChats() {
+        val chat = hub.serverChats().firstOrNull { it.id == wanted }
+        wanted = null
+        show(if (chat != null) ChatScreen(this, chat) else ChatsScreen(this))
+    }
+
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
-        (screen as? ChatScreen)?.let { out.putString("chat", it.chat.id) }
+        (screen as? ChatScreen)?.let { out.putString(CHAT, it.chat.id) }
     }
 
     override fun onStart() {
         super.onStart()
         hub.listener = this
-        hub.retryNow()
+        hub.visible()
         hub.refresh()
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback)
         screen?.shown()
@@ -118,6 +133,7 @@ class MainActivity : Activity(), Hub.Listener {
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback)
         screen?.hidden()
         if (hub.listener === this) hub.listener = null
+        hub.hidden()
         hub.save()
         super.onStop()
     }
@@ -171,6 +187,12 @@ class MainActivity : Activity(), Hub.Listener {
         hub.sendFiles(several ?: listOfNotNull(data.data))
     }
 
+    /** Питає, доки не відмовлять, і лише коли вже є на що чекати: до першого запитання незрозуміло, навіщо сповіщення. */
+    fun askNotifications() {
+        if (Build.VERSION.SDK_INT < 33 || hub.notices.allowed || hub.notificationsAsked) return
+        withPermission(Manifest.permission.POST_NOTIFICATIONS, no = { hub.notificationsAsked = true }) { hub.visible() }
+    }
+
     private var permitted: (() -> Unit)? = null
     private var refused: (() -> Unit)? = null
 
@@ -222,8 +244,9 @@ class MainActivity : Activity(), Hub.Listener {
         input.requestFocus()
     }
 
-    private companion object {
-        const val PICK_FILES = 1
-        const val ASK_PERMISSION = 2
+    companion object {
+        const val CHAT = "chat"
+        private const val PICK_FILES = 1
+        private const val ASK_PERMISSION = 2
     }
 }

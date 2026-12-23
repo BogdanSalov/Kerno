@@ -38,6 +38,10 @@ class Call {
     @Volatile
     var heard = System.currentTimeMillis()
 
+    /** Коли сервер востаннє озвався; на відміну від [heard], нова спроба підключитися цього не змінює. */
+    @Volatile
+    var alive = System.currentTimeMillis()
+
     fun attach(c: HttpURLConnection) = synchronized(lock) {
         if (cancelled) throw Cancelled()
         connection = c
@@ -214,6 +218,7 @@ class Client(
         while (true) {
             try {
                 val answer = json(text("POST", path, body.put("progress", true), call))
+                call.alive = System.currentTimeMillis()
                 if (!answer.optBoolean("pending")) return answer
                 lost = 0
                 update(answer.optString("message"))
@@ -290,6 +295,7 @@ class Client(
                     while (true) {
                         val line = reader.readLine() ?: break
                         call.heard = System.currentTimeMillis()
+                        call.alive = call.heard
                         if (line.isBlank()) continue
                         val event = JSONObject(line)
                         when (event.optString("kind")) {
