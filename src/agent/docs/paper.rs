@@ -72,6 +72,23 @@ fn abstract_of(doc: &Document) -> Option<(&str, String)> {
     (text.chars().count() > 100).then(|| (part.place.as_str(), text.to_owned()))
 }
 
+/// Початок і кінець анотації: головний результат зазвичай стоїть в останніх реченнях.
+fn ends(text: &str, half: usize) -> String {
+    if text.chars().count() <= half * 2 {
+        return text.to_owned();
+    }
+    let sentences = crate::sources::sentences(text);
+    let fit = |order: &mut dyn Iterator<Item = &String>| {
+        let mut used = 0;
+        order.take_while(|s| { used += s.chars().count(); used <= half }).count()
+    };
+    let (head, tail) = (fit(&mut sentences.iter()).max(1), fit(&mut sentences.iter().rev()));
+    if head + tail >= sentences.len() {
+        return clip(text, half * 2);
+    }
+    format!("{} … {}", sentences[..head].join(" "), sentences[sentences.len() - tail..].join(" "))
+}
+
 /// Найкращі речення кожного виду. `query` додає вагу тому, про що питають.
 fn facets<'d>(all: &'d [Sentence], query: Option<&str>) -> Vec<(&'static str, Vec<&'d Sentence<'d>>)> {
     let words: Vec<Vec<String>> = all.iter().map(|s| stems(&s.text)).collect();
@@ -85,10 +102,13 @@ fn facets<'d>(all: &'d [Sentence], query: Option<&str>) -> Vec<(&'static str, Ve
             let whole = (8..=60).contains(&s.text.split_whitespace().count()) && lower.ends_with(['.', '!', '?', '%', ')']);
             // «У майбутньому варто залучити старших учасників» — про обмеження, а не про метод.
             let limits = *name != "Обмеження" && FACETS[3].1.iter().any(|c| lower.contains(c));
-            if cues == 0 || !whole || limits {
+            let legal = ["permission", "copyright", "creative commons", "license", "all rights reserved"].iter().any(|w| lower.contains(w));
+            if cues == 0 || !whole || limits || legal {
                 return None;
             }
             let digits = lower.contains(|c: char| c.is_ascii_digit());
+            // Речення з кількома посиланнями переказує чужі роботи.
+            let others = if s.text.matches("et al").count() + s.text.matches("; ").count() > 1 { 0.3 } else { 1.0 };
             let place = i as f64 / all.len() as f64;
             let expected = match *name {
                 "Мета" => 1.5 - place,
@@ -96,7 +116,7 @@ fn facets<'d>(all: &'d [Sentence], query: Option<&str>) -> Vec<(&'static str, Ve
                 "Обмеження" => 0.5 + place,
                 _ => 1.0,
             };
-            Some((cues as f64 * expected + asked.as_ref().map_or(0.0, |a| a[i] * 0.7), i))
+            Some((cues as f64 * expected * others + asked.as_ref().map_or(0.0, |a| a[i] * 0.7), i))
         }).collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let picked = scored.into_iter().filter(|(_, i)| taken.insert(*i)).take(2).map(|(_, i)| &all[i]).collect();
@@ -108,7 +128,7 @@ fn facets<'d>(all: &'d [Sentence], query: Option<&str>) -> Vec<(&'static str, Ve
 pub fn notes(doc: &Document) -> String {
     let mut out = String::new();
     if let Some((page, text)) = abstract_of(doc) {
-        let _ = write!(out, "\n[{page}] Анотація: {}", clip(&text, 700));
+        let _ = write!(out, "\n[{page}] Анотація: {}", ends(&text, 350));
     }
     let all = sentences(doc);
     for (name, found) in facets(&all, None) {
@@ -177,7 +197,10 @@ pub fn table(name: &str, doc: &Document, wanted: Option<&str>) -> Result<String>
     match (one, wanted) {
         (Some(t), _) => Ok(format!("{}\n```\n{}\n```", caption(t), clip(&aligned(&t.table), BUDGET - 250))),
         (None, Some(number)) => bail!("таблиці {number} у {name} немає. Є: {}", doc.embedded.iter().map(|t| t.number.as_str()).collect::<Vec<_>>().join(", ")),
-        (None, None) => Ok(clip(&doc.embedded.iter().map(caption).collect::<Vec<_>>().join("\n"), BUDGET)),
+        (None, None) => {
+            let list = doc.embedded.iter().map(|t| format!("с. {}: {}", t.page, clip(&t.caption, 90))).collect::<Vec<_>>().join("\n");
+            Ok(clip(&format!("Таблиці в {name}:\n{list}"), BUDGET))
+        }
     }
 }
 

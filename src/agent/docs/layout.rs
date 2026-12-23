@@ -55,7 +55,7 @@ impl OutputDev for Layout<'_> {
         if at.m12.abs() < 1e-3 && at.m11 > 0.0 {
             let size = (font_size * at.m11 * font_size * at.m22.abs()).sqrt();
             if !char.trim().is_empty() && size > 0.0 {
-                self.glyphs.push(Glyph { x: at.m31, end: at.m31 + width * size, y: at.m32, size, text: char.to_owned() });
+                self.glyphs.push(Glyph { x: at.m31, end: at.m31 + width * size, y: at.m32, size, text: unligatured(char) });
             }
         }
         self.text.output_character(at, width, spacing, font_size, char)
@@ -69,6 +69,11 @@ impl OutputDev for Layout<'_> {
     fn end_line(&mut self) -> Done {
         self.text.end_line()
     }
+}
+
+/// «ﬁ» одним знаком шрифту: інакше «fine» і «ﬁne» були б різними словами.
+pub fn unligatured(text: &str) -> String {
+    [("ﬁ", "fi"), ("ﬂ", "fl"), ("ﬀ", "ff"), ("ﬃ", "ffi"), ("ﬄ", "ffl"), ("ﬅ", "st"), ("ﬆ", "st")].iter().fold(text.to_owned(), |t, (from, to)| if t.contains(from) { t.replace(from, to) } else { t })
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +106,10 @@ fn rows(mut glyphs: Vec<Glyph>) -> Vec<Row> {
         let size = line.iter().map(|g| g.size).fold(0.0, f64::max);
         let mut cells: Vec<Cell> = Vec::new();
         for glyph in &line {
-            match cells.last_mut().filter(|cell| glyph.x - cell.end < size * 0.9) {
+            // Сусідні числа належать різним стовпцям і тоді, коли стовпці стоять тісно.
+            let numeric = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || matches!(c, '-' | '–' | '—'));
+            let limit = |cell: &Cell| if numeric(cell.text.chars().last()) && numeric(glyph.text.chars().next()) { 0.5 } else { 0.9 };
+            match cells.last_mut().filter(|cell| glyph.x - cell.end < size * limit(cell)) {
                 Some(cell) => {
                     if glyph.x - cell.end > size * 0.15 {
                         cell.text.push(' ');
@@ -132,7 +140,7 @@ fn within(row: &Row, from: f64, to: f64) -> Option<Row> {
 
 fn find(rows: Vec<Row>, page: u32) -> Vec<Embedded> {
     static CAPTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?i:table|таблиця|табл\.)\s*([0-9]{1,3}|[IVXLC]{1,6}|[A-ZА-Я]\.?[0-9]{1,2})(?:[.:\s—–|-]|$)").expect("вираз перевірено тестами")
+        Regex::new(r"^(?i:table|таблиця|табл\.)\s*([0-9]{1,3}(?:\.[0-9]{1,3})*|[IVXLC]{1,6}|[A-ZА-Я]\.?[0-9]{1,2})(?:[.:\s—–|-]|$)").expect("вираз перевірено тестами")
     });
     let middle = middle(&rows);
     let mut out: Vec<Embedded> = Vec::new();
@@ -155,7 +163,9 @@ fn find(rows: Vec<Row>, page: u32) -> Vec<Embedded> {
             let (mut up, _) = body(row, &above);
             up.reverse();
             // Підпис буває над таблицею і під нею: таблиця там, де більше рядків зі стовпцями.
-            let under = down.len() >= up.len();
+            let (down, up) = (grid(down), grid(up));
+            let height = |t: &Option<Table>| t.as_ref().map_or(0, |t| t.rows.len());
+            let under = height(&down) >= height(&up);
             let mut caption = cell.text.clone();
             if under {
                 for line in more {
@@ -163,7 +173,7 @@ fn find(rows: Vec<Row>, page: u32) -> Vec<Embedded> {
                     caption.push_str(&line);
                 }
             }
-            let Some(table) = grid(if under { down } else { up }) else { continue };
+            let Some(table) = (if under { down } else { up }) else { continue };
             let number = found[1].to_owned();
             if !out.iter().any(|t| t.number == number) {
                 out.push(Embedded { number, caption, page, table });
@@ -241,6 +251,11 @@ fn grid(rows: Vec<Row>) -> Option<Table> {
         }
         line
     }).collect();
+    // Абзаци у дві колонки поруч із підписом теж стоять рядами, але їхні рядки довгі.
+    let cells: Vec<usize> = filled.iter().flatten().filter(|c| !c.is_empty()).map(|c| c.chars().count()).collect();
+    if merged.len() == 2 && cells.iter().filter(|n| **n > 32).count() * 2 > cells.len() {
+        return None;
+    }
     // Два стовпці без жодного числа — це радше список або текст у дві колонки.
     let numbers = filled.iter().skip(1).flatten().filter(|c| c.contains(|c: char| c.is_ascii_digit())).count();
     if numbers == 0 && (merged.len() < 3 || filled.len() < 3) {
@@ -284,6 +299,18 @@ mod tests {
             row(585.0, &[(50.0, "Таблиця 2. Відтворення слів")]),
         ], 5);
         assert_eq!(found[0].table.rows[1], ["Контроль", "", "11,8"]);
+    }
+
+    #[test]
+    fn a_wide_table_above_two_columns_of_text() {
+        let mut page = vec![
+            row(720.0, &[(50.0, "System"), (200.0, "MNLI"), (300.0, "QQP")]),
+            row(708.0, &[(50.0, "BERT"), (200.0, "86.7"), (300.0, "72.1")]),
+            row(690.0, &[(50.0, "Table 2.1: GLUE test results for all of the systems that were compared in this work.")]),
+        ];
+        page.extend((0..12).map(|i| row(670.0 - 12.0 * f64::from(i), &[(50.0, "we use a batch size of 32 and tune for 3 epochs"), (330.0, "the task is to predict the answer in the text")])));
+        let found = find(page, 6);
+        assert_eq!((found[0].number.as_str(), &found[0].table.rows[0]), ("2.1", &vec!["BERT".to_owned(), "86.7".into(), "72.1".into()]));
     }
 
     #[test]

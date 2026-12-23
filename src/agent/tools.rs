@@ -75,8 +75,8 @@ const SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "paper_search",
-        args: r#"{"query": "3-6 English keywords", "from_year": 2020}"#,
-        description: "find scientific papers in arXiv, Semantic Scholar, PubMed and OpenAlex, returns numbered papers with key sentences of the abstract; from_year is optional",
+        args: r#"{"query": "3-6 English terms, as in titles of papers"}"#,
+        description: "find scientific papers in arXiv, Semantic Scholar, PubMed and OpenAlex, returns numbered papers with key sentences of the abstract; add \"from_year\": YYYY only if the user asks for recent papers",
         dangerous: false,
         web: true,
         code: false,

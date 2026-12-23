@@ -132,6 +132,21 @@ fn best<'c, 'd>(chunks: &'c [Chunk<'d>], query: &str) -> Vec<&'c Chunk<'d>> {
     scored.into_iter().map(|(_, i)| &chunks[i]).collect()
 }
 
+/// Заголовок у кінці уривка переходить до наступного: «5.1 Дані» без самих даних нічого не каже.
+fn with_headings(mut chunks: Vec<String>) -> Vec<String> {
+    for i in 1..chunks.len() {
+        while let Some((rest, last)) = chunks[i - 1].rsplit_once('\n') {
+            if last.chars().count() > 80 || last.ends_with(['.', '!', '?', ':', ';', ',']) || !last.contains(char::is_alphabetic) || rest.trim().is_empty() {
+                break;
+            }
+            let (rest, last) = (rest.to_owned(), last.to_owned());
+            chunks[i].insert_str(0, &format!("{last}\n"));
+            chunks[i - 1] = rest;
+        }
+    }
+    chunks
+}
+
 fn search(library: Library, query: &str, path: Option<&str>) -> Result<String> {
     let files: Vec<(String, PathBuf)> = match path {
         Some(name) => vec![library.resolve(name)?],
@@ -151,7 +166,7 @@ fn search(library: Library, query: &str, path: Option<&str>) -> Result<String> {
     let mut chunks = Vec::new();
     for (name, doc) in &docs {
         for part in &doc.parts {
-            for text in chunk_text(&part.text, 450) {
+            for text in with_headings(chunk_text(&part.text, 450)) {
                 // Назва файлу й розділу теж підказує, про що уривок.
                 let stems = stems(&format!("{name} {} {text}", part.place));
                 chunks.push(Chunk { file: name.as_str(), place: &part.place, text, stems });
@@ -376,21 +391,27 @@ pub fn covers(library: Library, task: &str) -> bool {
 }
 
 /// Номер таблиці з прохання «витягни таблицю 2»; порожній, якщо просять перелік таблиць.
-fn asked_table(lower: &str) -> Option<String> {
+/// «Які таблиці є у статті?»: достатньо переліку.
+fn lists_tables(lower: &str) -> bool {
     let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|w| (w[1].starts_with("таблиц") || w[1] == "tables") && ["які", "скільки", "список", "перелік", "перелічи", "which", "what", "list"].contains(&w[0]))
+}
+
+fn asked_table(lower: &str) -> Option<String> {
+    let words: Vec<&str> = lower.split(|c: char| !(c.is_alphanumeric() || c == '.')).map(|w| w.trim_matches('.')).filter(|w| !w.is_empty()).collect();
     let at = words.iter().position(|w| w.starts_with("таблиц") || w.starts_with("table"))?;
-    let number = words.get(at + 1).filter(|w| w.len() <= 3 && w.starts_with(|c: char| c.is_ascii_digit()));
+    let number = words.get(at + 1).filter(|w| w.len() <= 5 && w.starts_with(|c: char| c.is_ascii_digit()));
     let shows = ["витягни", "покажи", "дай", "випиши", "extract", "show"].iter().any(|w| words.contains(w));
     match number {
         Some(n) => Some((*n).to_owned()),
-        None => shows.then(String::new),
+        None => (shows || lists_tables(lower)).then(String::new),
     }
 }
 
 /// Чи досить показати результат як є: просять саму таблицю, а не пояснення до неї.
 pub fn answers_itself(tool: &str, task: &str) -> bool {
     let lower = task.to_lowercase();
-    tool == "table_query" || tool == "doc_table" && ["витягни", "покажи", "дай", "випиши", "extract", "show"].iter().any(|w| lower.split(|c: char| !c.is_alphanumeric()).any(|x| x == *w))
+    tool == "table_query" || tool == "doc_table" && (lists_tables(&lower) || ["витягни", "покажи", "дай", "випиши", "extract", "show"].iter().any(|w| lower.split(|c: char| !c.is_alphanumeric()).any(|x| x == *w)))
         && !["поясни", "що означа", "порівня", "висновк", "explain"].iter().any(|w| lower.contains(w))
 }
 
@@ -569,6 +590,8 @@ mod tests {
             assert!(!covers(lib(dir.path()), task), "{task}");
         }
         std::fs::remove_file(dir.path().join("оренда.txt")).unwrap();
+        assert!(lists_tables("які таблиці є у статті lee?") && !lists_tables("яка точність у таблиці?"));
+        assert!(answers_itself("doc_table", "Які таблиці є у статті Lee?") && !answers_itself("doc_table", "Поясни, які таблиці є у статті"));
         assert_eq!(first_step(lib(dir.path()), "Що в таблиці?").unwrap().0, "doc_summary");
         let found = "[договір.pdf, с. 3]\n5. Розірвання\nОрендар може розірвати договір, попередивши за 60 днів. Адреса: Київ.\n\n[договір.pdf, с. 1]\nІнше про розірвання договору тут.";
         assert_eq!(quote(found, "За скільки днів попередити про розірвання?"), Some(("договір.pdf, с. 3".into(), "Орендар може розірвати договір, попередивши за 60 днів.".into())));

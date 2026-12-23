@@ -25,7 +25,7 @@ pub const SHOWN: usize = 5;
 /// Скільки статей просити в кожної бази.
 const PER_BASE: usize = 10;
 /// Речення анотації на одну статтю, символів.
-const ABSTRACT: usize = 280;
+const ABSTRACT: usize = 220;
 const MAX_ANSWER: u64 = 8 * 1024 * 1024;
 const PDF_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -412,7 +412,16 @@ impl Client<'_> {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        Ok(String::from_utf8_lossy(&self.web.download(url, header, self.timeout, MAX_ANSWER)?).into_owned())
+        let ask = || self.web.download(url.clone(), header, self.timeout, MAX_ANSWER);
+        let body = ask().or_else(|error| {
+            // Без ключа ліміт рахується за секунду, тож за мить база часто вже відповідає.
+            if !error.to_string().contains(crate::web::BUSY) {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            ask()
+        })?;
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
     fn json(&self, base: &str, query: &[(&str, &str)], header: Option<(&str, &str)>) -> Result<Value> {
@@ -560,7 +569,9 @@ fn key_sentences(query: &str, summary: &str) -> String {
         let lower = sentences[i].to_lowercase();
         let finding = ["we find", "we found", "we show", "results", "conclu", "significant", "outperform", "suggest", "виявл", "показа", "результат", "висновк"].iter().any(|w| lower.contains(w));
         let number = lower.contains(|c: char| c.is_ascii_digit());
-        ((score + 0.3) * if finding { 1.6 } else { 1.0 } * if number { 1.2 } else { 1.0 }, i)
+        // «54, mean age 16.7)…» — обривок попереднього речення.
+        let torn = !sentences[i].starts_with(char::is_uppercase);
+        ((score + 0.3) * if finding { 1.6 } else { 1.0 } * if number { 1.2 } else { 1.0 } * if torn { 0.4 } else { 1.0 }, i)
     }).collect();
     order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let (mut picked, mut used) = (Vec::new(), 0);
@@ -594,7 +605,8 @@ pub fn listing(query: &str, papers: &[Paper]) -> String {
         let cited = p.citations.filter(|c| *c > 0).map(|c| format!(", cited {c}")).unwrap_or_default();
         let open = if p.pdf.is_empty() { "" } else { ", open PDF" };
         let about = if p.summary.is_empty() { "(no abstract)".into() } else { key_sentences(query, &p.summary) };
-        format!("[{}] {}{cited}{open}\n{about}", p.number, crate::agent::tools::clip(&p.heading(), 160))
+        let retracted = if p.retracted { " RETRACTED" } else { "" };
+        format!("[{}] {}. {}{retracted}{cited}{open}\n{about}", p.number, p.cite(), crate::agent::tools::clip(&p.title, 110))
     }).collect::<Vec<_>>().join("\n\n")
 }
 
@@ -666,6 +678,17 @@ pub fn only_download(text: &str) -> bool {
     let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
     has(&["завантаж", "скачай", "збережи", "додай", "download", "save"])
         && !has(&["перекаж", "поясни", "стисл", "конспект", "порівня", "розкаж", "прочитай", "підсум", "про що", "знайди", "?", "summar", "explain", "compare", "read"])
+}
+
+/// Прибирає узагальнення без номера джерела («Усі ці дослідження підтверджують…»): мала модель
+/// часто дописує їх від себе, навіть коли статті про інше.
+pub fn without_sweeping_claims(answer: &str) -> String {
+    static SWEEPING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?im)(^|[.!?\]]\s+)(?:(?:(?:усі|всі) (?:ці|наведені)|ці (?:дослідження|статті|результати)|(?:однак,? |проте,? )?(?:не всі|деякі|інші|більшість) (?:дослідже|стат)\p{L}+|отже|тому|загалом|таким чином|згідно з (?:цими |наведеними )?(?:дослідженнями|статтями)|overall|in conclusion|all (?:of )?these|these (?:studies|papers|results))\b[^.\[\n]*\.(?:[ \t]+|$))+")
+            .expect("вираз перевірено тестами")
+    });
+    let rest = SWEEPING.replace_all(answer, "$1").trim().to_owned();
+    if rest.contains('[') { rest } else { answer.to_owned() }
 }
 
 /// Найраніший рік, якщо його названо: «після 2020», «з 2019 року», «за останні 5 років».
@@ -788,6 +811,13 @@ mod tests {
             ..Default::default()
         };
         (WebClient::new(crate::web::WebConfig { papers, allow_private: true, ..Default::default() }).unwrap(), base)
+    }
+
+    #[test]
+    fn claims_without_a_source_are_dropped() {
+        let text = "Згідно з дослідженнями, сон корисний. [1] Lee та ін. (2021) бачать приріст 20.5%. Отже, за [2] ефекту немає. Однак, не всі дослідження це підтверджують. Тому вплив складний.";
+        assert_eq!(without_sweeping_claims(text), "[1] Lee та ін. (2021) бачать приріст 20.5%. Отже, за [2] ефекту немає.");
+        assert_eq!(without_sweeping_claims("Загалом статей не знайдено."), "Загалом статей не знайдено.");
     }
 
     #[test]

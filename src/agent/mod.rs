@@ -212,6 +212,9 @@ pub struct AgentRun {
     /// Після першого результату повторити запитання: дані в ньому англійською, а відповідь потрібна мовою людини.
     #[serde(default)]
     remind: bool,
+    /// Що дописати до відповіді від себе: наприклад, що повного тексту статті немає.
+    #[serde(default)]
+    pub(crate) postscript: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -475,6 +478,7 @@ impl AgentRun {
             prepared: None,
             closing: None,
             remind: false,
+            postscript: String::new(),
         }
     }
 
@@ -730,7 +734,18 @@ impl AgentRun {
     pub fn report(&self, status: AgentStatus) -> String {
         let mut answer = self.answer(status);
         if status == AgentStatus::Answered {
+            let ran = |tool: &str| self.steps.iter().any(|s| s.ok && s.tool.as_deref() == Some(tool));
+            let abstracts_only = self.profile == AgentProfile::Papers && ran("paper_search") && !ran("paper_read") && !ran("doc_search");
+            if abstracts_only {
+                answer = crate::papers::without_sweeping_claims(&answer);
+            }
             answer.push_str(&self.sources_note(&answer));
+            if abstracts_only && self.postscript.is_empty() && answer.contains('[') {
+                answer.push_str("\n\nВідповідь складено за анотаціями, а не за повними текстами. Щоб завантажити статтю, напишіть, наприклад: «Прочитай статтю 2».");
+            }
+            if !self.postscript.is_empty() {
+                answer.push_str(&format!("\n\n{}", self.postscript));
+            }
         }
         let command = |v: &verify::Verification| if v.command.is_empty() { String::new() } else { format!(" ({})", v.command) };
         match (&self.verification, status) {
@@ -1090,6 +1105,11 @@ impl AgentRun {
                 Err(anyhow::anyhow!(
                     "Project workspace is active. Use code_tree, code_read or code_edit with paths relative to the workspace."
                 ))
+            } else if matches!(tool.as_str(), "doc_search" | "paper_search" | "doc_summary" | "doc_compare") && self.steps.iter().any(|s| s.ok && s.tool.as_deref() == Some(tool.as_str()) && s.args.as_ref() == Some(&args)) {
+                // Мала модель може шукати те саме по колу. Далі їй лишається тільки відповісти.
+                self.partial = Some(format!("{STEP_PREFIX}The data above is all there is\", \"answer\": \""));
+                self.remind = true;
+                Ok(ToolOutcome::Done("The result is the same as above. Answer now; say plainly if the data does not contain the answer.".into()))
             } else if let Some(hint) = env.foreign_query(&tool, &args).filter(|hint| !self.steps.last().is_some_and(|s| s.observation.as_deref().is_some_and(|o| o.contains(hint)))) {
                 // Лише раз: про українські праці справді шукають українською.
                 Err(anyhow::anyhow!(hint))
@@ -1194,6 +1214,8 @@ impl AgentRun {
         let papers = self.steps.iter().any(|s| s.ok && s.observation.as_deref().is_some_and(|o| o.contains("[с. ") || o.contains(", с. ")));
         let ask = if cyrillic && !russian && papers {
             "Дай відповідь українською мовою, лише за наведеними вище даними. Поле \"answer\" пиши українською і після кожного твердження став сторінку в дужках, як у даних, наприклад [с. 1]. Інструмент викликай, тільки якщо даних бракує.\nЗапитання:"
+        } else if cyrillic && !russian && self.steps.iter().any(|s| s.ok && s.tool.as_deref() == Some("paper_search")) {
+            "Дай відповідь українською мовою, лише за наведеними вище статтями. Поле \"answer\" пиши українською: для кожної статті, що стосується запитання, одне-два речення з її висновком і номером, наприклад [1]. Числа не змінюй. Нічого від себе не додавай.\nЗапитання:"
         } else if cyrillic && !russian {
             "Дай відповідь українською мовою, лише за наведеними вище даними. Поле \"answer\" пиши українською. Інструмент викликай, тільки якщо даних бракує.\nЗапитання:"
         } else {
@@ -2084,6 +2106,31 @@ mod tests {
         run.steps.push(AgentStep::local("answer", Value::Null, String::new(), None, true, 0));
         run.accept("Гранти є [1].\n\nДжерела:\n[1] https://example.com/grants".into());
         assert_eq!(run.answer(AgentStatus::Answered), "Гранти є [1].");
+    }
+
+    #[test]
+    fn papers_are_searched_in_english_and_cited_by_real_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut memory = MemoryStore::new(32);
+        let mut env = env(dir.path(), &mut memory);
+        env.documents = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/papers").into();
+        let search = |query: &str| format!(r#"{{"thought":"","tool":"doc_search","args":{{"path":"Lee 2021 Naps.pdf","query":"{query}"}}}}"#);
+        let mut run = AgentRun::new("p".into(), "system".into(), "Скільки студентів узяло участь?");
+        run.profile = AgentProfile::Documents;
+        run.dispatched = true;
+        run.begin("doc_search", "\"path\": \"Lee 2021 Naps.pdf\", ");
+        assert!(run.partial.as_deref().unwrap().ends_with(r#""args": {"path": "Lee 2021 Naps.pdf", "query": ""#));
+        let (foreign, english) = (search("скільки студентів"), search("number of students"));
+        let mut model = Script(vec![&foreign, &english, &english, r#"{"answer":"90 студентів [Lee 2021 Naps.pdf, с. 1], опитаних двічі [с. 9]"}"#]);
+        assert_eq!(run.drive(&mut model, &mut env, &Limits::default()), AgentStatus::Answered);
+        assert!(run.steps[0].observation.as_deref().unwrap().contains("English keywords"));
+        assert!(run.steps[1].observation.as_deref().unwrap().contains("90 students"));
+        // Той самий пошук удруге не перечитується.
+        assert!(run.steps[2].observation.as_deref().unwrap().starts_with("The result is the same"));
+        assert!(run.messages.iter().any(|(_, t)| t.contains("Дай відповідь українською мовою") && t.contains("[с. 1]")));
+        run.postscript = "Примітка.".into();
+        let report = run.report(AgentStatus::Answered);
+        assert!(report.contains("не було серед прочитаних, перевірте їх: с. 9") && !report.contains("с. 1,") && report.ends_with("Примітка."), "{report}");
     }
 
     #[test]

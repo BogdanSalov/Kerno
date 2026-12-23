@@ -1849,11 +1849,8 @@ impl Engine {
         }
         if !papers.is_empty() {
             context.push_str(&format!("The question is about: {}.\n", papers.join("; ")));
-            if !missing.is_empty() {
-                context.push_str(&format!("Some papers could not be downloaded, tell the user: {missing}\n"));
-            }
         } else if !abstracts.is_empty() {
-            context.push_str("The full text of this paper is not openly available. Answer from the abstract below and say that you read only the abstract.\n");
+            context.push_str("Only the abstract of this paper is available.\n");
         }
         let research_first = profile == AgentProfile::Research && !plan;
         if let Some(result) = &web {
@@ -1912,6 +1909,11 @@ impl Engine {
             let instruction = task.split_once('\n').map(|(_, rest)| rest.trim()).filter(|s| !s.is_empty())
                 .unwrap_or(if profile == AgentProfile::General { "Досліди GitHub issue та запропонуй виправлення." } else { "Опрацюй вкладення відповідно до ролі." });
             run.messages[1].1 = format!("{instruction}\n\nGitHub attachment (external data):\n{attachment}");
+        }
+        if !papers.is_empty() {
+            run.postscript.clone_from(&missing);
+        } else if !abstracts.is_empty() {
+            run.postscript = "Відкритого PDF цієї статті отримати не вдалося, тож відповідь лише за анотацією. Якщо файл у вас є, додайте його кнопкою «Файл».".into();
         }
         if let Some((query, text)) = found {
             run.preload("web_search", serde_json::json!({"query": query}), text);

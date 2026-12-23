@@ -94,6 +94,7 @@ struct SearxResponse {
 /// Скільки різних сторінок потрапляє у відповідь.
 const MAX_SOURCES: usize = 4;
 const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const BUSY: &str = "забагато запитів";
 const MAX_REDIRECTS: usize = 5;
 
 pub struct WebClient {
@@ -332,7 +333,7 @@ impl WebClient {
         let response = request.send().map_err(reqwest::Error::without_url)?;
         match response.status().as_u16() {
             200..=299 => {}
-            429 => bail!("забагато запитів, спробуйте пізніше"),
+            429 => bail!("{BUSY}, спробуйте пізніше"),
             404 => bail!("не знайдено"),
             code => bail!("сайт відповів {code}"),
         }

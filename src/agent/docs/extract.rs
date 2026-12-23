@@ -122,7 +122,10 @@ fn pdf(path: &Path) -> Result<Document> {
         }));
         match text {
             Ok(Ok((text, tables))) if !text.trim().is_empty() => {
-                out.embedded.extend(tables);
+                // «Table 2 (continued)» на наступній сторінці не замінює початку таблиці.
+                let new = tables.into_iter().filter(|t| !out.embedded.iter().any(|old| old.number == t.number)).collect::<Vec<_>>();
+                out.embedded.extend(new);
+                let text = super::layout::unligatured(&text);
                 // Рядки PDF — це верстка, а не абзаци: зшиваємо їх, порожній рядок лишається межею.
                 let text = text.split("\n\n").map(joined)
                     .filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n");
