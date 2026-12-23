@@ -833,6 +833,12 @@ pub fn run_tool(
                         report.ok = false;
                         report.summary.push_str("\nНе виконано жодного тесту. Перевірте ім'я та шлях.");
                     }
+                    if name == "run_test" && !report.ok && report.log.contains("no tests ran") {
+                        // Без цього мала модель сприймає порожній запуск як помилку й дописує тести у файл із кодом.
+                        report.summary = format!(
+                            "{command}\nТут немає тестів. Новий тест потрібен, лише якщо про нього просили. Інакше завершіть завдання й скажіть, що зміни не перевірено тестами."
+                        );
+                    }
                     Ok(ToolOutcome::Report(report))
                 }
             }

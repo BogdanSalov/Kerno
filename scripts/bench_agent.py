@@ -101,6 +101,12 @@ def peak_rss_kib(pid):
     return None
 
 
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 def run_case(name, args):
     files, prompt, checks = CASES[name]
     with tempfile.TemporaryDirectory(prefix="kerno-agent-bench-") as directory:
@@ -109,9 +115,7 @@ def run_case(name, args):
         workspace.mkdir()
         for path, content in files.items():
             (workspace / path).write_text(content, encoding="utf-8")
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
+        port = free_port()
         base = f"http://127.0.0.1:{port}"
         command = [
             str(args.binary), "--host", "127.0.0.1", "--port", str(port),
@@ -148,6 +152,7 @@ def run_case(name, args):
                         steps=len(reply["steps"]), generated_tokens=tokens, status=reply["status"],
                         symbol_searches=sum(s["tool"] == "code_symbol" for s in reply["steps"]),
                         targeted_tests=sum(s["tool"] == "run_test" for s in reply["steps"]),
+                        trace=[f"{s['tool'] or 'answer'}: {(s['answer'] or s['observation'] or '')[:160]}" for s in reply["steps"]],
                     )
                     module = checks + "\nunittest.main(verbosity=2)\n"
                     graded = subprocess.run(

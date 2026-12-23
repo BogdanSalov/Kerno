@@ -131,7 +131,7 @@ pub struct HfOptions {
     pub dir: PathBuf,
     pub scale: ScaleMode,
     pub sampling: Sampling,
-    /// Системний промпт (None — без нього).
+    /// Системний промпт (None — вбудовані правила чату, порожній — без нього).
     pub system: Option<String>,
     /// Максимум нових токенів у відповіді.
     pub max_new: usize,
@@ -1241,8 +1241,9 @@ impl Engine {
         let recalled = sess.memory.retrieve(message, cfg.recall_k);
         let mut mem_texts: Vec<String> = recalled.iter().map(|f| f.text.clone()).collect();
         let mut context = about.unwrap_or_default();
+        context.push_str(&crate::prompts::date(message, chrono::Local::now()).unwrap_or_default());
         if !recalled.is_empty() {
-            context.push_str("Що відомо про користувача:\n");
+            context.push_str(crate::prompts::FACTS);
             for f in &recalled {
                 context.push_str(&format!("- {}\n", f.text));
             }
@@ -1277,9 +1278,20 @@ impl Engine {
         let mut skip = 0;
         let mut limit = max_ctx;
         let mut trim_batch = 2;
+        // Порожній --system вимикає правила.
+        let system = match &hf.opts.system {
+            Some(own) => Some(own.clone()).filter(|s| !s.trim().is_empty()),
+            None if crate::prompts::template_has_own(&hf.tok.render(&[("user".into(), "?".into())])?) => None,
+            None => {
+                let rules = crate::prompts::chat(
+                    std::iter::once(message).chain(history.iter().rev().filter(|(role, _)| role == "user").map(|(_, text)| text.as_str())),
+                );
+                crate::prompts::fits(hf.tok.encode(&rules)?.len(), max_ctx).then_some(rules)
+            }
+        };
         let ids = loop {
             let mut msgs = Vec::new();
-            if let Some(sys) = &hf.opts.system {
+            if let Some(sys) = &system {
                 msgs.push(("system".to_string(), sys.clone()));
             }
             msgs.extend(history[skip..].iter().cloned());
@@ -1879,7 +1891,7 @@ impl Engine {
             context.push_str("Full code from your previous reply in this chat:\n");
             context.push_str(&text);
         }
-        let system = system_prompt(&specs, &now, &context, plan, self.workspace(&user).as_ref().map(PathBuf::as_path),);
+        let system = system_prompt(&specs, &now, &context, plan, self.cfg.agent.limits.verify, self.workspace(&user).as_deref());
         let mut run = AgentRun::new(format!("{}-{}", now_ms(), user), system, task);
         run.compact_system = Some(compact);
         run.planning = plan;

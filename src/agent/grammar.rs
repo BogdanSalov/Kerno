@@ -79,6 +79,7 @@ pub struct JsonGrammar {
     st: St,
     ws: u8,
     file_blocks: bool,
+    one_line: bool,
     key_bytes: [u8; 7],
     key_len: usize,
     file_field: Option<bool>, // true allows the empty old fragment
@@ -98,6 +99,7 @@ impl JsonGrammar {
             st: St::Start,
             ws: 0,
             file_blocks: false,
+            one_line: false,
             key_bytes: [0; 7],
             key_len: 0,
             file_field: None,
@@ -106,6 +108,13 @@ impl JsonGrammar {
 
     pub(super) fn with_file_blocks(mut self) -> Self {
         self.file_blocks = true;
+        self
+    }
+
+    /// Далі JSON лише в один рядок. Розбитий на рядки заголовок обмеження пробілів робить нерівним,
+    /// і модель переносить цей відступ на текст файлів та роздільник, якого тоді не видно.
+    pub(super) fn on_one_line(mut self) -> Self {
+        self.one_line = true;
         self
     }
 
@@ -209,7 +218,7 @@ impl JsonGrammar {
                 self.after_value();
             }
             self.ws += 1;
-            return self.ws <= MAX_WS_RUN;
+            return self.ws <= MAX_WS_RUN && !(self.one_line && matches!(b, b'\n' | b'\r'));
         }
         self.ws = 0;
         match self.st {

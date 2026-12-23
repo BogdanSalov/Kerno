@@ -453,7 +453,7 @@ fn short_workspace_task_fits_by_shrinking_agent_prompt() {
     let tokenizer = HfTokenizer::load(&dir, &model.cfg).unwrap();
     let text = "x".repeat(40);
     assert_eq!(tokenizer.encode(&text).unwrap().len(), 40);
-    let full_prompt = system_prompt(&tools::specs(false, true), "2026-01-01", "", false, Some(&dir));
+    let full_prompt = system_prompt(&tools::specs(false, true), "2026-01-01", "", false, true, Some(&dir));
     assert!(tokenizer.encode(&full_prompt).unwrap().len() > 2048);
 
     let workspace = CodeConfig::new(&dir, &[], Duration::from_secs(5)).unwrap();
@@ -548,6 +548,20 @@ fn stopping_a_chat_reply_stops_the_model() {
     assert!(e.chat("v", "Ще раз").is_ok());
 }
 
+/// Правила чату йдуть з кожним запитом, якщо контекст достатній, і читаються лише раз.
+#[test]
+fn chat_rules_are_read_once_and_skipped_in_a_small_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hf = model_dir("chat-rules");
+    let read = |e: &mut Engine, text: &str| e.chat("u", text).unwrap().stats.prefill_tokens;
+    let mut small = engine_ctx(&tmp.path().join("small"), Some(hf.clone()), 1024);
+    let bare = read(&mut small, "Say hello");
+    let mut e = engine(&tmp.path().join("large"), Some(hf.clone()));
+    assert!(read(&mut e, "Say hello") > bare + 200);
+    assert!(read(&mut e, "Say hello") < 100, "правила мають братися з кешу");
+    let _ = std::fs::remove_dir_all(hf);
+}
+
 /// На прості питання про себе відповідає програма, а модель отримує довідку лише тоді, коли питають про Kerno.
 #[test]
 fn kerno_knows_itself_and_pays_for_it_only_when_asked() {
@@ -555,7 +569,8 @@ fn kerno_knows_itself_and_pays_for_it_only_when_asked() {
     let _ = std::fs::remove_dir_all(&work);
     let hf = model_dir("about");
     let model = hf.file_name().unwrap().to_string_lossy().into_owned();
-    let mut e = engine(&work, Some(hf.clone()));
+    // У малому контексті немає загальних правил чату, тож видно ціну самої довідки.
+    let mut e = engine_ctx(&work, Some(hf.clone()), 1024);
 
     let r = e.chat("u~a", "Яка ти модель?").unwrap();
     assert!(r.reply.contains("Kerno") && r.reply.contains(&model), "{}", r.reply);

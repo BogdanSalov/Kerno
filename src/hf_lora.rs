@@ -728,7 +728,7 @@ pub fn user_turn_text(user: &str, memory: &[String]) -> String {
     if memory.is_empty() {
         return user.to_string();
     }
-    let mut s = String::from("Що відомо про користувача:\n");
+    let mut s = String::from(crate::prompts::FACTS);
     for f in memory {
         s.push_str(&format!("- {f}\n"));
     }

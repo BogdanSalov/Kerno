@@ -4,16 +4,28 @@ use serde_json::Value;
 
 pub(super) const END: &str = "\n<<<KERNO_END>>>\n";
 pub(super) const INSTRUCTIONS: &str = concat!(
-    "\nFor every nonempty file fragment and every new or content field, put {\"text\":true} in old, new or content in the JSON header. ",
-    "After JSON, start on a new line and write literal text without Markdown or escaping. ",
-    "End each block with \n<<<KERNO_END>>>\n. The separator's first newline is framing, ",
-    "so add a second newline if the file should end in one. Emit blocks in edits array order, ",
-    "old then new, skipping fields without a marker. Use old=\"\" to create a file.\n",
+    "\nFile text never goes inside the JSON. In old, new or content put {\"text\":true}, close the JSON on the same line, start a new line and write the text itself: ",
+    "literally, without Markdown fences, file names or extra indentation. End each block with a line containing only <<<KERNO_END>>>. ",
+    "Leave an empty line before it if the file should end with a newline. ",
+    "Blocks go in the order of the fields: first old, the text exactly as it is in the file now, then new, the changed text; edit after edit. Use old=\"\" (no block) to create a file.\n",
 );
 
 pub(super) const EXAMPLE: &str = concat!(
     "Example:\n",
     r#"{"thought":"create","tool":"code_edit","args":{"path":"hello.txt","old":"","new":{"text":true}}}"#,
+    "\nHello!\n\n<<<KERNO_END>>>\n",
+);
+
+pub(super) const BATCH_EXAMPLE: &str = concat!(
+    "Example:\n",
+    r#"{"thought":"create both","tool":"code_edit_batch","args":{"edits":[{"path":"hi.py","old":"","new":{"text":true}},{"path":"README.md","old":"","new":{"text":true}}]}}"#,
+    "\nprint(\"Hi\")\n\n<<<KERNO_END>>>\n# Demo\n\n<<<KERNO_END>>>\n",
+);
+
+/// Без проєкту коду файли пише write_file: приклад із code_edit кликав би інструмент, якого немає.
+pub(super) const WRITE_EXAMPLE: &str = concat!(
+    "Example:\n",
+    r#"{"thought":"create","tool":"write_file","args":{"path":"hello.txt","content":{"text":true}}}"#,
     "\nHello!\n\n<<<KERNO_END>>>\n",
 );
 
@@ -78,6 +90,19 @@ pub(super) fn opened(out: &[u8]) -> bool {
     body(out).contains(&b'\n')
 }
 
+/// Зараз пишеться текст нового файлу, а не фрагмент наявного. `remaining` — скільки блоків ще не закрито.
+pub(super) fn creating(out: &[u8], remaining: usize) -> bool {
+    let mut stream = serde_json::Deserializer::from_slice(out).into_iter::<Value>();
+    let Some(Ok(header)) = stream.next() else { return false };
+    let slots = slots(&header);
+    let Some(field) = slots.len().checked_sub(remaining).and_then(|i| slots.get(i)) else { return false };
+    match field.rsplit_once('/') {
+        Some((_, "content")) => true,
+        Some((edit, "new")) => header.pointer(edit).is_some_and(|e| e["old"].as_str().unwrap_or("").is_empty() && !e["old"].is_object()),
+        _ => false,
+    }
+}
+
 /// У блоці, який зараз пишеться, є щось, крім пробілів.
 pub(super) fn has_text(out: &[u8]) -> bool {
     let body = body(out);
@@ -114,6 +139,24 @@ fn unfence<'a>(path: &str, text: &'a str) -> Option<&'a str> {
     whole.then_some(code)
 }
 
+/// Новий файл без порожніх рядків і підпису «cli.py:» на початку. Якщо далі йде рамка ```, а після неї
+/// починається наступна або новий виклик, модель зліпила в один блок кілька файлів: лишається перший.
+fn unwrap_file<'a>(path: &str, text: &'a str) -> &'a str {
+    let text = text.trim_start_matches('\n');
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let label = first.trim().strip_suffix(':').is_some_and(|l| !l.is_empty() && (l == path || l == name));
+    let text = if label { rest.trim_start_matches('\n') } else { text };
+    if let Some(code) = unfence(path, text) {
+        return code;
+    }
+    let markdown = matches!(name.rsplit('.').next(), Some("md" | "mdx" | "markdown" | "txt" | "rst"));
+    let start = text.find('\n').filter(|_| !markdown && text.starts_with("```")).map(|i| i + 1);
+    let Some((start, length)) = start.and_then(|start| Some((start, text[start..].find("\n```\n")? + 1))) else { return text };
+    let after = text[start + length..].trim_start_matches("```").trim_start();
+    if after.starts_with("```") || after.starts_with("{\"") { &text[start..start + length] } else { text }
+}
+
 fn decode(rest: &str, header: Value) -> Result<(Value, Option<Value>)> {
     let fields = slots(&header);
     if fields.is_empty() {
@@ -124,7 +167,7 @@ fn decode(rest: &str, header: Value) -> Result<(Value, Option<Value>)> {
         .context("expected a newline before file text")?;
     let mut args = header.clone();
     for field in fields {
-        let (text, next) = body.split_once(END).context("missing <<<KERNO_END>>> for file text")?;
+        let (text, next) = body.split_once(END).context("missing <<<KERNO_END>>> after file text; write the text once, without repeating lines, and close it")?;
         let (parent, name) = field.rsplit_once('/').expect("поле має шлях");
         let edit = args.pointer(parent).unwrap_or(&Value::Null);
         // Фрагмент наявного рядка не закінчується переносом, а цілий файл закінчується.
@@ -134,6 +177,8 @@ fn decode(rest: &str, header: Value) -> Result<(Value, Option<Value>)> {
             Some(code) => code,
             None => text,
         };
+        let created = name == "new" && !fragment;
+        let text = if created { unwrap_file(edit["path"].as_str().unwrap_or_default(), text) } else { text };
         *args.pointer_mut(&field).unwrap() = Value::String(text.to_owned());
         body = next;
     }
@@ -152,6 +197,10 @@ mod tests {
         };
         assert_eq!(file("a.cpp", "```cpp\nint a;\n```"), "int a;\n");
         assert_eq!(file("a.cpp", "```\nint a;\n```\n"), "int a;\n");
+        assert_eq!(file("a.cpp", "\n\nint a;\n"), "int a;\n");
+        assert_eq!(file("src/cli.py", "cli.py:\n\n```python\nimport sys\n```\n"), "import sys\n");
+        assert_eq!(file("cli.py", "```python\nimport sys\n```\n\n```markdown\n# Demo\n```\n"), "import sys\n");
+        assert_eq!(file("README.md", "README.md:\n# Demo\n"), "# Demo\n");
         for (path, text) in [("a.md", "```cpp\nint a;\n```"), ("a.py", "```py\na\n```\nтекст\n```\nb\n```"), ("a.cpp", "int a;\n")] {
             assert_eq!(file(path, text), text);
         }
