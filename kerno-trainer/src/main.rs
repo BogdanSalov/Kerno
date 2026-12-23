@@ -156,6 +156,9 @@ impl App {
         if let Some(w) = cli.work {
             s.work = w;
         }
+        if s.models_dir.is_none() {
+            s.models_dir = plan::guess_models_dir();
+        }
         for f in cli.sources {
             if !s.sources.contains(&f) {
                 s.sources.push(f);
@@ -684,7 +687,12 @@ impl App {
                 }
             });
             chart(ui, &hist);
-            ui.label(RichText::new(loss_hint(hist.best_val().or(hist.last_train()))).small().weak());
+            let hint = if overfitting(&hist) {
+                "Перевірочні втрати ростуть, хоч навчальні падають: модель завчає тексти напам'ять. Більше кроків не допоможе, потрібно більше текстів."
+            } else {
+                loss_hint(hist.best_val().or(hist.last_train()))
+            };
+            ui.label(RichText::new(hint).small().weak());
         }
     }
 
@@ -707,7 +715,7 @@ impl App {
     fn page_dialogs(&mut self, ui: &mut egui::Ui) {
         let p = palette(ui);
         h1(ui, "Діалоги: навчити вести розмову");
-        ui.label("Після текстів модель уміє продовжувати текст, але не відповідати. Тут вона вчиться на прикладах «питання → відповідь» і бачить факти з пам'яті Kerno. Файл .jsonl, по діалогу в рядку:");
+        ui.label("Після текстів модель уміє продовжувати текст, але не відповідати. Тут вона вчиться на прикладах «питання — відповідь» і бачить факти з пам'яті Kerno. Файл .jsonl, по діалогу в рядку:");
         code(ui, r#"{"messages":[{"role":"user","content":"Як мене звати?"},{"role":"assistant","content":"Вас звати Богдан."}],"memory":["Мене звати Богдан"]}"#);
         ui.label(RichText::new("Потрібні сотні й тисячі діалогів. Їх можна написати самому або згенерувати більшою моделлю (наприклад, MamayLM у Kerno).").weak());
         ui.add_space(6.0);
@@ -744,7 +752,7 @@ impl App {
                 ui.label(RichText::new(t).small().color(c));
             }
         }
-        if ui.add_enabled(self.s.dialogs_val.is_some() && !busy, egui::Button::new("Без перевірочних")).clicked() {
+        if self.s.dialogs_val.is_some() && ui.add_enabled(!busy, egui::Button::new("Без перевірочних")).clicked() {
             self.s.dialogs_val = None;
         }
         self.page_train(ui, Stage::Sft);
@@ -780,7 +788,7 @@ impl App {
             self.start(ui.ctx(), Kind::Sample, vec![t]);
         }
         let from = if stage == Stage::Sft { "після діалогів" } else { "після текстів" };
-        ui.label(RichText::new(format!("Модель {from}, найкращий стан на перевірці.")).small().weak());
+        ui.label(RichText::new(format!("Модель {from}: найкращий стан на перевірці або останній збережений.")).small().weak());
         if running {
             theme::working(ui);
         } else if !self.sample.is_empty() {
@@ -850,6 +858,14 @@ fn corpus_summary(line: &str) -> Option<String> {
     let (docs, train) = (num("документів:")?, num("токенів train:")?);
     let val = num("val:").unwrap_or(0);
     Some(format!("Корпус готовий: {docs} документів, {} токенів на навчання і {} на перевірку.", progress::count(train), progress::count(val)))
+}
+
+/// Модель завчає: остання перевірка помітно гірша за найкращу.
+fn overfitting(h: &History) -> bool {
+    match (h.val.last(), h.best_val()) {
+        (Some(&(_, last)), Some(best)) => h.val.len() >= 4 && last > best + 0.15,
+        _ => false,
+    }
 }
 
 /// Що означають втрати: CE у натах на токен.
@@ -1023,6 +1039,15 @@ mod tests {
         let l = "документів: 2275, токенів train: 65402, val: 1310 → /a/train.bin, /a/val.bin";
         assert_eq!(corpus_summary(l).unwrap(), "Корпус готовий: 2275 документів, 65 тис токенів на навчання і 1310 на перевірку.");
         assert!(corpus_summary("[pretrain] крок 1").is_none());
+    }
+
+    #[test]
+    fn overfitting_is_noticed() {
+        let mut h = History::default();
+        h.val = vec![(1, 8.0), (2, 7.0), (3, 6.9), (4, 7.0)];
+        assert!(!overfitting(&h));
+        h.val.push((5, 7.2));
+        assert!(overfitting(&h));
     }
 
     #[test]

@@ -118,8 +118,14 @@ impl Work {
     pub fn stage(&self, s: Stage) -> PathBuf {
         self.root.join(s.dir_name())
     }
+    /// Модель етапу: найкраща на перевірці (`best/`), а без перевірочних даних — остання збережена.
     pub fn best(&self, s: Stage) -> PathBuf {
-        self.stage(s).join("best")
+        let best = self.stage(s).join("best");
+        if best.join("model.safetensors").is_file() || !self.stage(s).join("model.safetensors").is_file() {
+            best
+        } else {
+            self.stage(s)
+        }
     }
     pub fn example_dialogs(&self) -> PathBuf {
         self.root.join("dialogs-example.jsonl")
@@ -226,10 +232,13 @@ impl Work {
         Task { label: "Генерую".into(), args: a }
     }
 
+    /// Зразок діалогів. Наявний файл не перезаписується: користувач міг уже дописати свої.
     pub fn write_example_dialogs(&self) -> std::io::Result<PathBuf> {
         let p = self.example_dialogs();
-        std::fs::create_dir_all(&self.root)?;
-        std::fs::write(&p, EXAMPLE_DIALOGS)?;
+        if !p.exists() {
+            std::fs::create_dir_all(&self.root)?;
+            std::fs::write(&p, EXAMPLE_DIALOGS)?;
+        }
         Ok(p)
     }
 }
@@ -401,6 +410,9 @@ mod tests {
         let w = Work::new(dir.path());
         let p = w.write_example_dialogs().unwrap();
         assert_eq!(check_dialogs(&p), Ok(4));
+        std::fs::write(&p, format!("{EXAMPLE_DIALOGS}{}", EXAMPLE_DIALOGS.lines().next().unwrap())).unwrap();
+        w.write_example_dialogs().unwrap();
+        assert_eq!(check_dialogs(&p), Ok(5), "дописані діалоги лишаються");
         std::fs::write(&p, "{\"messages\":[{\"role\":\"user\",\"content\":\"а\"}]}\n").unwrap();
         assert!(check_dialogs(&p).unwrap_err().contains("assistant"));
         std::fs::write(&p, "не json\n").unwrap();
@@ -446,6 +458,12 @@ mod tests {
         std::fs::write(w.stage(Stage::Pretrain).join("model.safetensors"), "").unwrap();
         std::fs::write(w.stage(Stage::Pretrain).join("train_state.json"), r#"{"step":300,"best_val":4.5,"stage":"pretrain"}"#).unwrap();
         assert_eq!(w.saved(Stage::Pretrain).unwrap().step, 300);
+        // без перевірки best/ немає: беремо останній чекпойнт
+        assert!(w.has_model(Stage::Pretrain));
+        assert_eq!(w.best(Stage::Pretrain), w.stage(Stage::Pretrain));
+        std::fs::create_dir_all(w.stage(Stage::Pretrain).join("best")).unwrap();
+        std::fs::write(w.stage(Stage::Pretrain).join("best/model.safetensors"), "").unwrap();
+        assert!(w.best(Stage::Pretrain).ends_with("best"));
         std::fs::write(w.config(), r#"{"name":"target"}"#).unwrap();
         assert_eq!(w.config_preset().as_deref(), Some("small"));
     }
