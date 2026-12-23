@@ -202,14 +202,21 @@ fn batch_original(root: &Path, path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Рядок файлу, найдовше схожий на початок першого рядка фрагмента.
+fn nearest_line<'a>(text: &'a str, old: &str) -> Option<&'a str> {
+    let wanted = old.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let common = |line: &str| line.trim().chars().zip(wanted.chars()).take_while(|(a, b)| a == b).count();
+    text.lines().map(|line| (common(line), line)).filter(|(n, _)| *n >= 6).rev().max_by_key(|(n, _)| *n).map(|(_, line)| line)
+}
+
 fn edit_text(rel: &str, original: Option<&str>, old: &str, new: &str) -> Result<(String, usize)> {
     let result = if let Some(text) = original {
         anyhow::ensure!(!old.is_empty(), "файл {rel} уже є. Спочатку викличте code_read з path={rel}, потім code_edit з точним фрагментом old і заміною new");
         let mut matches = text.match_indices(old);
         let (pos, _) = matches.next().with_context(|| {
-            // Короткий файл дешевше показати одразу, ніж чекати на ще один code_read від моделі.
-            let current = if text.chars().count() <= 800 { format!(". Зараз у файлі:\n{text}") } else { String::new() };
-            format!("фрагмент old не знайдено в {rel}{current}")
+            // Мала модель часом пише в old уже виправлений рядок: справжній допомагає їй краще за сам опис помилки.
+            let line = nearest_line(text, old).map(|l| format!(" Найближчий рядок зараз:\n{l}")).unwrap_or_default();
+            format!("фрагмент old не знайдено в {rel}. В old має бути текст, який зараз у файлі, а змінений — лише в new.{line}")
         })?;
         let extra = matches.count();
         anyhow::ensure!(
@@ -907,6 +914,15 @@ mod tests {
         std::fs::write(d.join(".env"), "SECRET=1").unwrap();
         let c = CodeConfig::new(&d, &["echo".into()], Duration::from_secs(5)).unwrap();
         (d, c)
+    }
+
+    #[test]
+    fn wrong_old_fragment_is_answered_with_the_real_line() {
+        let file = "def f(text):\n    return text.lower()\n";
+        let error = edit_text("a.py", Some(file), "    return text.lower().strip()", "x").unwrap_err().to_string();
+        assert!(error.ends_with("Найближчий рядок зараз:\n    return text.lower()"), "{error}");
+        let error = edit_text("a.py", Some(file), "import os", "x").unwrap_err().to_string();
+        assert!(!error.contains("Найближчий"), "{error}");
     }
 
     #[test]
