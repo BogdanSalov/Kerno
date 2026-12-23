@@ -30,6 +30,7 @@ use crate::sessions::{now_ms, SessionLog};
 use crate::speculative::{greedy_generate, speculative_generate, SpecResult};
 use crate::tensor::Rng;
 use crate::tokenizer::Tokenizer;
+use crate::knowledge::{self, Basis};
 use crate::sources;
 use crate::web::{find_urls, WebClient, WebConfig, WebResult};
 
@@ -351,6 +352,8 @@ pub struct Engine {
     users: HashMap<String, UserSession>,
     /// Байти кожного токена HF-моделі для constrained decoding (будується при першому запуску агента).
     agent_vocab: HashMap<String, Arc<Vec<Vec<u8>>>>,
+    /// Прочитані моделлю приклади для [`knowledge::recognizes`], за іменем моделі.
+    recognizers: HashMap<String, crate::hf::HfState>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -525,6 +528,7 @@ impl Engine {
             tokenizer: Arc::new(tokenizer),
             users: HashMap::new(),
             agent_vocab: HashMap::new(),
+            recognizers: HashMap::new(),
         })
     }
 
@@ -881,6 +885,7 @@ impl Engine {
         let (b, evicted) = self.pool.acquire(idx)?;
         for name in evicted {
             self.agent_vocab.remove(&name);
+            self.recognizers.remove(&name);
             for s in self.users.values_mut() {
                 s.hf_kv.remove(&name);
                 s.hf_draft_kv.remove(&name);
@@ -908,6 +913,37 @@ impl Engine {
         v
     }
 
+    /// На що спиратися, коли питають про певну назву. Якщо модель її не впізнала, Kerno спершу шукає
+    /// сам (`web_result` заповнюється), навіть якщо прапорець пошуку вимкнено.
+    fn answer_basis(
+        &mut self, user: &str, name: &str, hf: &HfBundle, message: &str, web_result: &mut Option<WebResult>,
+    ) -> anyhow::Result<Basis> {
+        let Some(subject) = knowledge::subject(message) else { return Ok(Basis::Model) };
+        if web_result.as_ref().is_some_and(|wr| knowledge::found(wr, &subject)) {
+            return Ok(Basis::Sources);
+        }
+        // Про назву вже розповіла сама людина. Її попередні запитання про ту саму назву не рахуються.
+        let sess = self.session(user);
+        let told = sess.chat_history.iter()
+            .any(|(role, text)| role == "user" && knowledge::subject(text).is_none() && knowledge::mentions(text, &subject));
+        if told || sess.memory.facts.iter().any(|fact| knowledge::mentions(&fact.text, &subject)) {
+            return Ok(Basis::Model);
+        }
+        crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":"Перевіряю, чи знаю про це…"}));
+        let mut state = self.recognizers.remove(name).unwrap_or_else(|| hf.model.new_state());
+        let recognized = knowledge::recognizes(&hf.model, &hf.tok, &mut state, message);
+        self.recognizers.insert(name.to_owned(), state);
+        if recognized? != Some(false) {
+            return Ok(Basis::Model);
+        }
+        if web_result.is_none() && self.web.is_some() {
+            *web_result = self.task_research(message, true)?;
+            crate::progress::check()?;
+        }
+        let found = web_result.as_ref().is_some_and(|wr| knowledge::found(wr, &subject));
+        Ok(if found { Basis::Sources } else { Basis::Nothing })
+    }
+
     /// Шукає в інтернеті або читає посилання з повідомлення. Модель у цьому участі не бере.
     fn task_research(&self, task: &str, search: bool) -> anyhow::Result<Option<WebResult>> {
         let Some(web) = &self.web else {
@@ -927,7 +963,7 @@ impl Engine {
             sources::LINK
         } else if route(&query).complexity == Complexity::Complex {
             sources::COMPLEX
-        } else if crate::router::web_need(task) == WebNeed::Useful {
+        } else if crate::router::web_need(task) == WebNeed::Useful && !knowledge::tells(task) {
             sources::FACT
         } else {
             sources::FRESH
@@ -1211,14 +1247,22 @@ impl Engine {
         user_id: &str,
         message: &str,
         requested_ctx: Option<usize>,
-        r: Route,
-        web_result: Option<WebResult>,
+        mut r: Route,
+        mut web_result: Option<WebResult>,
     ) -> anyhow::Result<ChatReply> {
         let user = sanitize_user(user_id);
         let started = Instant::now();
         let hf_arc = self.acquire(idx)?;
         let hf = &*hf_arc;
         let name = self.pool.slots[idx].name.clone();
+        let basis = if r.web == WebNeed::Useful {
+            self.answer_basis(&user, &name, hf, message, &mut web_result)?
+        } else {
+            Basis::Model
+        };
+        if basis == Basis::Nothing {
+            r.reasons.push("модель не знає цієї назви".into());
+        }
         let lora = self.user_lora(&user, &name, hf);
         let about = crate::about::concerns(message).then(|| crate::about::context(&self.about_facts(Some(name.clone()))));
         let cfg = self.cfg.clone();
@@ -1239,8 +1283,13 @@ impl Engine {
             }
         }
         let mut cites = false;
-        if let Some(wr) = &web_result {
+        if basis == Basis::Nothing {
+            context.push_str(&knowledge::hint(web_result.as_ref().is_some_and(|wr| wr.errors.is_empty() || !wr.hits.is_empty())));
+        } else if let Some(wr) = &web_result {
             context.push_str(&sources::prompt(wr));
+            if basis == Basis::Sources {
+                context.push_str(knowledge::ONLY_SOURCES);
+            }
             mem_texts.extend(wr.passages.iter().map(|p| p.text.clone()));
             cites = !wr.passages.is_empty();
         }
