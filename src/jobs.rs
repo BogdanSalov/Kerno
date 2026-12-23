@@ -355,6 +355,7 @@ mod tests {
 
     fn engine(dir: &std::path::Path) -> Arc<tokio::sync::Mutex<Engine>> {
         let engine = Engine::new(EngineConfig {
+            check_code: true,
             roles: Default::default(),
             seed: 1,
             target_precision: kerno::quant::Precision::Int8,

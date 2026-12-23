@@ -70,6 +70,8 @@ pub struct EngineConfig {
     pub hf: Option<HfOptions>,
     /// Агент: робоча тека, ліміти, семплінг.
     pub agent: AgentConfig,
+    /// Перевіряти код у відповідях (збирання без запуску) і повертати помилки моделі.
+    pub check_code: bool,
     /// Ролі моделей (розмова / код) і довантаження за потреби.
     pub roles: RolesConfig,
 }
@@ -242,6 +244,8 @@ pub struct ChatReply {
     pub reply: String,
     /// Що користувачу варто знати про відповідь: її обірвав ліміт або запит не вмістився в контекст.
     pub warnings: Vec<String>,
+    /// Чим закінчилася перевірка коду у відповіді, якщо все гаразд; помилки йдуть у `warnings`.
+    pub notes: Vec<String>,
     pub route: Route,
     pub reasoning_mode: bool,
     pub recalled: Vec<Recalled>,
@@ -1151,6 +1155,7 @@ impl Engine {
             adapter,
             reply,
             warnings,
+            notes: vec![],
             route: r,
             reasoning_mode: complex,
             recalled,
@@ -1194,6 +1199,7 @@ impl Engine {
             adapter: None,
             reply,
             warnings: vec![],
+            notes: vec![],
             route: route(message),
             reasoning_mode: false,
             recalled: vec![],
@@ -1304,7 +1310,7 @@ impl Engine {
         // Speculative decoding, якщо є draft-модель (з LoRA — теж: перевіряє адаптована модель).
         // Коротша draft-модель не має обмежувати контекст основної.
         let draft = hf.draft.as_ref().filter(|d| d.cfg.max_ctx >= max_ctx);
-        let dstate = draft.map(|d| {
+        let mut dstate = draft.map(|d| {
             sess.hf_draft_kv
                 .entry(name.clone())
                 .or_insert_with(|| d.new_state())
@@ -1324,7 +1330,7 @@ impl Engine {
                 lora: lora_ref,
             },
             draft
-                .zip(dstate)
+                .zip(dstate.as_deref_mut())
                 .map(|(model, state)| crate::hf_spec::Draft { model, state }),
             logits,
             &crate::hf_spec::GenParams {
@@ -1338,7 +1344,8 @@ impl Engine {
             },
             rng,
         );
-        let generation = t_gen.elapsed();
+        let mut generation = t_gen.elapsed();
+        let mut generated = out.len();
         let tokens_per_second = crate::progress::speed(out.len(), generation);
         let prefill_tokens = ids.len() - lcp;
         tracing::info!(
@@ -1359,6 +1366,58 @@ impl Engine {
         }
         if !spec.finished {
             warnings.push(cut_warning(out.len()));
+        }
+        // Обірваний або зупинений код перевіряти немає сенсу.
+        let mut notes = Vec::new();
+        if cfg.check_code && spec.finished && !crate::progress::cancelled() {
+            let mut msgs: Vec<_> = hf.opts.system.iter().map(|sys| ("system".to_string(), sys.clone())).collect();
+            msgs.extend(history.iter().cloned());
+            msgs.push(("user".into(), user_turn.clone()));
+            msgs.push(("assistant".into(), reply.clone()));
+            let shown = format!("{reply}\n\n⏳ Модель виправляє помилки в коді…\n\n");
+            // Виклики інструментів агент робить жадібно; виправлення коду теж не місце для випадковості.
+            let sampling = Sampling { temperature: 0.0, repetition_penalty: 1.0, ..hf.opts.sampling.clone() };
+            // Після закритого блоку коду чекати нічого.
+            let complete = |ids: &[u32]| {
+                hf.tok.decode(&ids[ids.len().saturating_sub(4)..]).trim_end().ends_with("```")
+                    && !crate::agent::save::code_blocks(&hf.tok.decode(ids)).is_empty()
+            };
+            let review = crate::agent::code_check::review(&mut reply, message, |request| {
+                msgs.push(("user".into(), request.to_owned()));
+                let ids = hf.tok.encode(&hf.tok.render(&msgs).ok()?).ok()?;
+                if ids.len() + max_new > max_ctx {
+                    return None;
+                }
+                crate::progress::emit(|| serde_json::json!({"kind":"stage", "text":"Модель читає помилки в коді…"}));
+                let (logits, _) = hf.model.prefill_checked(state, &ids, lora_ref, |_, _| crate::progress::check()).ok()?;
+                crate::progress::decoder(|| {
+                    let (hf, shown) = (Arc::clone(&hf_arc), shown.clone());
+                    Box::new(move |ids| format!("{shown}{}", hf.tok.decode(ids).trim_end_matches('\u{FFFD}')))
+                });
+                let started = Instant::now();
+                let (out, spec) = crate::hf_spec::generate(
+                    crate::hf_spec::Target { model: &hf.model, state: &mut *state, lora: lora_ref },
+                    draft.zip(dstate.as_deref_mut()).map(|(model, state)| crate::hf_spec::Draft { model, state }),
+                    logits,
+                    &crate::hf_spec::GenParams {
+                        sampling: &sampling,
+                        stop: &hf.tok.stop,
+                        max_new,
+                        max_ctx,
+                        k: cfg.spec_k,
+                        adaptive: true,
+                        enough: Some(&complete),
+                    },
+                    rng,
+                );
+                generation += started.elapsed();
+                generated += out.len();
+                let text = hf.tok.decode(&out).trim().to_owned();
+                msgs.push(("assistant".into(), text.clone()));
+                (spec.finished && !crate::progress::cancelled()).then_some(text)
+            });
+            notes = review.notes;
+            warnings.extend(review.warnings);
         }
         // В історію йде саме повідомлення: факти пам'яті й результати пошуку потрібні лише
         // для поточної відповіді, а інакше вони накопичувалися б у контексті з кожною реплікою.
@@ -1397,6 +1456,7 @@ impl Engine {
             adapter: lora.map(|l| l.0),
             reply,
             warnings,
+            notes,
             route: r,
             reasoning_mode: complex,
             recalled,
@@ -1406,7 +1466,7 @@ impl Engine {
             role: Some(role),
             stats: TurnStats {
                 speculative: spec.proposed > 0,
-                generated_tokens: out.len(),
+                generated_tokens: generated,
                 verify_passes: spec.passes,
                 draft_acceptance: spec.acceptance(),
                 tokens_per_target_pass: out.len() as f32 / spec.passes.max(1) as f32,
@@ -2223,6 +2283,7 @@ mod tests {
             adapters_dir: dir.join("adapters"),
             hf: None,
             agent: AgentConfig { dir: dir.join("agent"), ..Default::default() },
+            check_code: true,
         })
         .unwrap()
     }

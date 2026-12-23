@@ -74,6 +74,7 @@ fn engine_full(
     max_ctx: usize,
 ) -> Engine {
     Engine::new(EngineConfig {
+        check_code: true,
         roles,
         seed: 1,
         target_precision: Precision::Int8,

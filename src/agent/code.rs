@@ -80,6 +80,9 @@ pub struct CodeConfig {
     /// Найдовша тривалість команди, навіть якщо вона працює: захист від нескінченного циклу.
     #[serde(skip)]
     pub max_time: Duration,
+    /// Скільки пам'яті може взяти кожен процес команди (лише Linux).
+    #[serde(skip)]
+    pub(super) max_memory: Option<u64>,
     #[serde(skip)]
     index: Arc<Mutex<index::SymbolIndex>>,
     #[serde(skip)]
@@ -249,6 +252,7 @@ impl CodeConfig {
             allow,
             timeout,
             max_time: DEFAULT_MAX_COMMAND,
+            max_memory: None,
             index: Arc::default(),
             analyzer: Arc::default(),
         })
@@ -682,6 +686,9 @@ impl CodeConfig {
         let started = Instant::now();
         let mut command = Command::new(&args[0]);
         own_process_group(&mut command);
+        if let Some(bytes) = self.max_memory {
+            limit_memory(&mut command, bytes);
+        }
         let mut child = command
             .args(&args[1..])
             .current_dir(&self.root)
@@ -781,6 +788,23 @@ fn own_process_group(cmd: &mut Command) {
     }
     #[cfg(not(unix))]
     let _ = cmd;
+}
+
+/// Обмежує пам'ять кожного процесу команди: чужий код не повинен забрати пам'ять у моделі.
+fn limit_memory(cmd: &mut Command, bytes: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: між fork і exec викликається лише setrlimit, який це дозволяє.
+        unsafe {
+            cmd.pre_exec(move || {
+                let limit = libc::rlimit { rlim_cur: bytes as libc::rlim_t, rlim_max: bytes as libc::rlim_t };
+                if libc::setrlimit(libc::RLIMIT_AS, &limit) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cmd, bytes);
 }
 
 /// Час процесора, який витратила група процесів команди. Якщо він змінюється, команда працює,

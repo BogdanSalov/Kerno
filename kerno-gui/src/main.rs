@@ -81,6 +81,7 @@ struct Bot {
     diag: Vec<String>,
     /// Попередження сервера: відповідь обірвано або запит не вмістився в контекст.
     warnings: Vec<String>,
+    notes: Vec<String>,
     rating: i8,
     #[serde(skip)]
     details: bool,
@@ -815,6 +816,7 @@ impl App {
                             // Без turn_id відповіла сама програма, тож про роботу моделі розповідати нічого.
                             b.diag = if b.turn_id.is_some() { api::diagnostics(&r) } else { Vec::new() };
                             b.warnings = api::warnings(&r);
+                            b.notes = api::notes(&r);
                             success = true;
                         }
                         // Написане до «Стоп» лишається.

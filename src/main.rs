@@ -282,6 +282,9 @@ struct Args {
     /// Виконувати небезпечні дії агента (перезапис і видалення) без підтвердження
     #[arg(long)]
     agent_auto_approve: bool,
+    /// Не перевіряти код у відповідях чату компілятором (його лише збирають, програму не запускають)
+    #[arg(long)]
+    no_code_check: bool,
     /// Не запускати тести проєкту перед відповіддю агента, який змінив код
     #[arg(long)]
     agent_no_verify: bool,
@@ -1341,6 +1344,7 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     let base_cfg = EngineConfig {
+        check_code: !args.no_code_check,
         roles: kerno::pool::RolesConfig {
             chat_name: String::new(),
             code,

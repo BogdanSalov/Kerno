@@ -74,6 +74,7 @@ class MessageView(private val activity: MainActivity, private val chat: Chat, va
             put(context.label("(порожня відповідь)", 16, R.color.muted))
         }
         message.error?.let { put(context.label(it, 15, R.color.error), top = if (message.text.isEmpty()) 0 else 8) }
+        message.note?.let { put(context.label("✓ $it", 14, R.color.muted), top = 6) }
         message.warning?.let { put(context.label("⚠ $it", 14, R.color.warn), top = 6) }
         status?.let { put(context.label("Зупинка: $it", 14, R.color.warn), top = 6) }
         if (message.undone) put(context.label("Зміни скасовано: файли такі, як були до завдання", 14, R.color.muted), top = 6)

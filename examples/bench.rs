@@ -64,6 +64,7 @@ fn main() -> anyhow::Result<()> {
     // Повний цикл чату через Engine (int8 + int4-draft, як у сервера за замовчуванням).
     let tmp = std::env::temp_dir().join(format!("kerno-bench-{}", std::process::id()));
     let mut engine = Engine::new(EngineConfig {
+        check_code: true,
         seed: 42,
         target_precision: Precision::Int8,
         draft: DraftKind::Int4,
