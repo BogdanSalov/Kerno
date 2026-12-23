@@ -43,6 +43,21 @@ pub struct Hyper {
     pub save_every: usize,
     pub seed: u64,
     pub resume: bool,
+    /// Дублювати хід навчання рядками `@progress {json}` у stderr (для kerno-trainer).
+    pub progress_json: bool,
+}
+
+/// Файл у теці `--out`: коли він з'являється, навчання зберігає чекпойнт і зупиняється
+/// (так kerno-trainer зупиняє навчання, не перериваючи запис ваг).
+pub const STOP_FILE: &str = "STOP";
+
+/// Префікс машинних рядків прогресу.
+pub const PROGRESS_PREFIX: &str = "@progress ";
+
+fn progress(h: &Hyper, v: serde_json::Value) {
+    if h.progress_json {
+        eprintln!("{PROGRESS_PREFIX}{v}");
+    }
 }
 
 pub struct Distill {
@@ -191,6 +206,8 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
         device: dev,
     } = job;
     std::fs::create_dir_all(&out)?;
+    let stop_file = out.join(STOP_FILE);
+    let _ = std::fs::remove_file(&stop_file);
     copy_tokenizer(&tokenizer, &out)?;
 
     let mut varmap = VarMap::new();
@@ -244,6 +261,10 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
     let vars = varmap.all_vars();
     let n_params: usize = vars.iter().map(|v| v.elem_count()).sum();
     eprintln!("[{stage}] параметрів: {n_params}, пристрій: {dev:?}, dtype: {dtype:?}");
+    progress(
+        &h,
+        serde_json::json!({"event": "start", "stage": stage, "params": n_params, "step": state.step, "steps": h.steps, "best_val": state.best_val}),
+    );
     let mut opt = AdamW::new(
         vars.clone(),
         ParamsAdamW {
@@ -260,6 +281,20 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
     let mut tokens_since = 0usize;
 
     while state.step < h.steps {
+        if stop_file.exists() {
+            let _ = std::fs::remove_file(&stop_file);
+            save(&varmap, &cfg, &out, &state)?;
+            eprintln!(
+                "[{stage}] зупинено на кроці {}, чекпойнт збережено: {}",
+                state.step,
+                out.display()
+            );
+            progress(
+                &h,
+                serde_json::json!({"event": "stopped", "step": state.step}),
+            );
+            return Ok(());
+        }
         let step = state.step;
         let lr = lr_at(&h, step);
         opt.set_learning_rate(lr);
@@ -316,19 +351,27 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
 
         if state.step.is_multiple_of(h.log_every) {
             let el = timer.elapsed().as_secs_f64();
+            let loss_v = loss.to_scalar::<f32>()?;
+            let ce_v = ce.to_scalar::<f32>()?;
+            let exit_v = exit_ce.as_ref().map(|e| e.to_scalar::<f32>()).transpose()?;
+            let tok_s = tokens_since as f64 / el;
             eprintln!(
                 "[{stage}] крок {:>6}/{} | loss {:.4} | ce {:.4}{} | lr {:.2e} | |g| {:.2} | {:.0} ток/с",
                 state.step,
                 h.steps,
-                loss.to_scalar::<f32>()?,
-                ce.to_scalar::<f32>()?,
-                match &exit_ce {
-                    Some(e) => format!(" | exit-ce {:.4}", e.to_scalar::<f32>()?),
+                loss_v,
+                ce_v,
+                match exit_v {
+                    Some(e) => format!(" | exit-ce {e:.4}"),
                     None => String::new(),
                 },
                 lr,
                 gnorm,
-                tokens_since as f64 / el
+                tok_s
+            );
+            progress(
+                &h,
+                serde_json::json!({"event": "step", "step": state.step, "steps": h.steps, "loss": loss_v, "ce": ce_v, "lr": lr, "tok_s": tok_s}),
             );
             timer = Instant::now();
             tokens_since = 0;
@@ -346,6 +389,10 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
                 "[{stage}] валідація: loss {val:.4}, perplexity {:.2}",
                 val.exp()
             );
+            progress(
+                &h,
+                serde_json::json!({"event": "val", "step": state.step, "loss": val}),
+            );
             if state.best_val.is_none_or(|b| val < b) {
                 state.best_val = Some(val);
                 save(&varmap, &cfg, &out.join("best"), &state)?;
@@ -355,8 +402,13 @@ fn run(job: Job, data: Data, h: Hyper) -> Result<()> {
         if state.step.is_multiple_of(h.save_every) || last {
             save(&varmap, &cfg, &out, &state)?;
             eprintln!("[{stage}] чекпойнт збережено: {}", out.display());
+            progress(
+                &h,
+                serde_json::json!({"event": "saved", "step": state.step}),
+            );
         }
     }
+    progress(&h, serde_json::json!({"event": "done", "step": state.step}));
     Ok(())
 }
 
@@ -408,6 +460,7 @@ mod tests {
             save_every: 1,
             seed: 0,
             resume: false,
+            progress_json: false,
         };
         assert!(lr_at(&h, 0) < lr_at(&h, 9));
         assert!((lr_at(&h, 10) - 1e-3).abs() < 1e-9);

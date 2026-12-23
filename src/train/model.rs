@@ -222,17 +222,23 @@ impl Ssm {
             .exp()?; // [B, T, di, ds]
         let dbu = (&dt * &u)?.unsqueeze(3)?.broadcast_mul(&bm.unsqueeze(2)?)?; // [B, T, di, ds]
 
-        // Послідовний скан: h_t = dA_t ⊙ h_{t-1} + dBu_t,  y_t = h_t · C_t
-        let mut h = Tensor::zeros((b, di, ds), x.dtype(), x.device())?;
-        let mut ys = Vec::with_capacity(t);
-        for s in 0..t {
-            h = ((da.i((.., s))? * &h)? + dbu.i((.., s))?)?;
-            ys.push(
-                h.broadcast_mul(&cm.i((.., s))?.unsqueeze(1)?)?
-                    .sum(D::Minus1)?,
-            ); // [B, di]
-        }
-        let y = Tensor::stack(&ys, 1)?; // [B, T, di]
+        // Скан h_t = dA_t ⊙ h_{t-1} + dBu_t,  y_t = h_t · C_t: на CPU злитий (лінійний і в
+        // зворотному проході), на GPU — операціями candle крок за кроком.
+        let y = match super::scan::selective_scan(&da, &dbu, &cm)? {
+            Some(y) => y,
+            None => {
+                let mut h = Tensor::zeros((b, di, ds), x.dtype(), x.device())?;
+                let mut ys = Vec::with_capacity(t);
+                for s in 0..t {
+                    h = ((da.i((.., s))? * &h)? + dbu.i((.., s))?)?;
+                    ys.push(
+                        h.broadcast_mul(&cm.i((.., s))?.unsqueeze(1)?)?
+                            .sum(D::Minus1)?,
+                    ); // [B, di]
+                }
+                Tensor::stack(&ys, 1)? // [B, T, di]
+            }
+        };
         let y = (y + u.broadcast_mul(&self.d_skip)?)?.mul(&z.silu()?)?;
         self.out_proj.forward(&y)
     }
