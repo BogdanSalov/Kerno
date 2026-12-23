@@ -17,6 +17,8 @@ pub enum Event {
     RepoOpened { chat: String, idx: usize, task: Option<String>, res: Result<Value, String> },
     Progress { chat: String, idx: usize, event: Value },
     Chat { chat: String, idx: usize, res: Result<Value, String> },
+    /// Графік із відповіді завантажено; `n` — його номер у ній.
+    Chart { chat: String, idx: usize, n: usize, res: Result<egui::ColorImage, String> },
     /// Відповідь агента (нове завдання або продовження після підтвердження).
     Agent { chat: String, idx: usize, res: Result<Value, String> },
     /// Правки агента скасовано (або причина, чому ні).
@@ -128,6 +130,17 @@ impl Client {
 
     pub fn get(&self, path: &str) -> Result<Value, String> {
         Self::handle(self.agent.get(&self.url(path)).call())
+    }
+
+    /// Графік у форматі PNG.
+    pub fn chart(&self, path: &str) -> Result<egui::ColorImage, String> {
+        let mut resp = self.agent.get(&self.url(path)).call().map_err(|e| format!("{NO_CONNECTION}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err("на сервері його вже немає".into());
+        }
+        let png = resp.body_mut().read_to_vec().map_err(|e| e.to_string())?;
+        let picture = image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(|e| e.to_string())?.into_rgba8();
+        Ok(egui::ColorImage::from_rgba_unmultiplied([picture.width() as usize, picture.height() as usize], &picture))
     }
 
     pub fn delete(&self, path: &str) -> Result<Value, String> {
@@ -551,6 +564,10 @@ pub fn warnings(r: &Value) -> Vec<String> {
 /// Підсумок перевірки коду у відповіді.
 pub fn notes(r: &Value) -> Vec<String> {
     r["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect()
+}
+
+pub fn charts(r: &Value) -> Vec<String> {
+    r["charts"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect()
 }
 
 pub fn diagnostics(r: &Value) -> Vec<String> {

@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use kerno::agent::docs::{self, Library};
@@ -88,6 +89,14 @@ pub async fn remove(State(st): State<AppState>, Query(q): Query<FileQuery>) -> R
     let path = dir(&st, &q.user_id).join(file_name(&q.name)?);
     tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await??;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Графік із відповіді чату. Файл ніколи не змінюється, тож клієнт може тримати його в кеші.
+pub async fn chart(State(st): State<AppState>, UrlPath((user, name)): UrlPath<(String, String)>) -> Result<impl IntoResponse, StatusCode> {
+    let id = name.strip_suffix(".png").filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let path = Engine::charts_dir(&st.models.base.agent.dir, &user).join(format!("{}.png", id.ok_or(StatusCode::NOT_FOUND)?));
+    let png = tokio::fs::read(path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=31536000, immutable")], png))
 }
 
 #[cfg(test)]

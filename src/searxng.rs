@@ -350,7 +350,7 @@ fn tail(path: &Path, lines: usize) -> String {
 }
 
 /// Запускає команду, дописуючи вивід у журнал; помилка містить кінець журналу.
-fn run_logged(cmd: &mut Command, log: &Path, what: &str) -> Result<()> {
+pub(crate) fn run_logged(cmd: &mut Command, log: &Path, what: &str) -> Result<()> {
     let mut f = fs::OpenOptions::new().create(true).append(true).open(log)?;
     writeln!(f, "\n$ {cmd:?}")?;
     cmd.stdin(Stdio::null()).stdout(f.try_clone()?).stderr(f);
@@ -392,7 +392,7 @@ fn wait_ready(url: &url::Url, child: &mut Child, log: &Path, limit: Duration, st
     bail!("SearXNG не відповів за {} с. Журнал: {}", limit.as_secs(), log.display())
 }
 
-fn check_python(python: &str) -> Result<()> {
+pub(crate) fn check_python(python: &str) -> Result<()> {
     let out = Command::new(python)
         .args(["-c", "import sys, venv; print('%d.%d' % sys.version_info[:2])"])
         .output()
@@ -403,7 +403,7 @@ fn check_python(python: &str) -> Result<()> {
     let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let (maj, min) = v.split_once('.').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))).unwrap_or((0, 0));
     if (maj, min) < (3, 10) {
-        bail!("SearXNG потребує Python 3.10 або новіший, а {python} — версії {v}");
+        bail!("потрібен Python 3.10 або новіший, а {python} — версії {v}");
     }
     Ok(())
 }

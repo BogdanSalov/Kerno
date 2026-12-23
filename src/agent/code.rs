@@ -83,6 +83,9 @@ pub struct CodeConfig {
     /// Скільки пам'яті може взяти кожен процес команди (лише Linux).
     #[serde(skip)]
     pub(super) max_memory: Option<u64>,
+    /// Пісочниця для команди, яку написала модель.
+    #[serde(skip)]
+    pub(super) sandbox: Option<Arc<crate::sandbox::Sandbox>>,
     #[serde(skip)]
     index: Arc<Mutex<index::SymbolIndex>>,
     #[serde(skip)]
@@ -264,6 +267,7 @@ impl CodeConfig {
             timeout,
             max_time: DEFAULT_MAX_COMMAND,
             max_memory: None,
+            sandbox: None,
             index: Arc::default(),
             analyzer: Arc::default(),
         })
@@ -698,6 +702,9 @@ impl CodeConfig {
         own_process_group(&mut command);
         if let Some(bytes) = self.max_memory {
             limit_memory(&mut command, bytes);
+        }
+        if let Some(sandbox) = &self.sandbox {
+            sandbox.apply(&mut command)?;
         }
         let mut child = command
             .args(&args[1..])

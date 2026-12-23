@@ -15,6 +15,7 @@
 pub mod calc;
 pub mod code;
 pub(crate) mod code_check;
+pub(crate) mod compute;
 pub mod dispatch;
 pub mod docs;
 pub mod grammar;
@@ -22,6 +23,7 @@ pub mod profiles;
 pub(crate) mod plan;
 pub mod quick;
 mod project_reports;
+pub mod python;
 pub(crate) mod save;
 pub(crate) mod saved;
 pub use profiles::AgentProfile;

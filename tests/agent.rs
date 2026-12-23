@@ -75,6 +75,7 @@ fn engine_full(
 ) -> Engine {
     Engine::new(EngineConfig {
         check_code: true,
+        python: None,
         roles,
         seed: 1,
         target_precision: Precision::Int8,
