@@ -125,7 +125,7 @@ fun Context.topBar(title: View, back: (() -> Unit)?, vararg actions: View) = row
     actions.forEach { put(it, dp(48), dp(48)) }
 }
 
-fun Context.dialog(title: String, content: View?, ok: String, action: () -> Unit): AlertDialog {
+fun Context.dialog(title: String, content: View?, ok: String, other: Pair<String, () -> Unit>? = null, action: () -> Unit): AlertDialog {
     val box = content?.let { view ->
         FrameLayout(this).apply {
             setPadding(dp(24), dp(12), dp(24), 0)
@@ -134,6 +134,7 @@ fun Context.dialog(title: String, content: View?, ok: String, action: () -> Unit
     }
     return AlertDialog.Builder(this).setTitle(title).setView(box)
         .setPositiveButton(ok) { _, _ -> action() }
+        .apply { other?.let { (name, act) -> setNeutralButton(name) { _, _ -> act() } } }
         .setNegativeButton("Скасувати", null)
         .show()
 }

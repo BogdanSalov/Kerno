@@ -142,7 +142,7 @@ object Demo {
             "/api/dispatch" -> listOf("виправ", "зроби", "додай", "тест", "знайди").any { it in body.optString("message").lowercase() }
                 .let { work -> obj("agent" to work, "helper" to if (work) "test_diagnosis" else null) }
             "/api/models" -> obj("models" to JSONArray())
-            "/api/projects" -> body.text("name")?.trim()?.let { name ->
+            "/api/projects" -> body.text("name")?.trim()?.removeSuffix("/")?.substringAfterLast('/')?.let { name ->
                 projects += name
                 obj("name" to name, "workspace" to name)
             } ?: obj("projects" to JSONArray(projects.map { obj("name" to it, "workspace" to it) }))

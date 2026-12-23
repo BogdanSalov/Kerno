@@ -18,7 +18,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use api::{Client, Event, Feedback};
+use api::{Client, Event, Feedback, Route};
 use eframe::egui;
 use egui::{Key, Modifiers};
 use serde::{Deserialize, Serialize};
@@ -189,6 +189,14 @@ impl Default for Chat {
     }
 }
 
+#[derive(Clone)]
+struct Project {
+    name: String,
+    workspace: String,
+    /// Завантажено з GitHub, тож можна оновити.
+    github: bool,
+}
+
 /// Незавершене введення в меню проєктів.
 #[derive(Default)]
 struct ProjectMenu {
@@ -326,8 +334,10 @@ struct App {
     info: Option<Value>,
     /// Відповідь /api/models (None — сервер старий або недоступний).
     models: Option<Value>,
-    /// Проєкти з /api/projects: (назва, значення workspace).
-    projects: Vec<(String, String)>,
+    /// Проєкти з /api/projects.
+    projects: Vec<Project>,
+    /// Проєкт саме оновлюється з GitHub.
+    updating: bool,
     /// Поля й помилка меню проєктів, доки воно відкрите.
     project_menu: Option<ProjectMenu>,
     /// Модель, яка зараз завантажується.
@@ -412,6 +422,7 @@ impl App {
             info: None,
             models: None,
             projects: Vec::new(),
+            updating: false,
             project_menu: None,
             model_loading: None,
             tasks: None,
@@ -512,7 +523,13 @@ impl App {
 
     fn create_project(&mut self, ctx: &egui::Context, name: String) {
         let (c, chat) = (self.client.clone(), self.cur().id.clone());
-        api::spawn(&self.tx, ctx, move || Event::ProjectCreated { chat, res: c.create_project(&name) });
+        api::spawn(&self.tx, ctx, move || Event::ProjectCreated { chat, res: c.create_project(&name, None, |_| {}) });
+    }
+
+    fn update_project(&mut self, ctx: &egui::Context, workspace: String) {
+        self.updating = true;
+        let c = self.client.clone();
+        api::spawn(&self.tx, ctx, move || Event::ProjectUpdated(c.update_project(&workspace)));
     }
 
     fn refresh_user(&mut self, ctx: &egui::Context) {
@@ -579,17 +596,29 @@ impl App {
         });
     }
 
-    fn routed(&mut self, ctx: &egui::Context, chat: String, idx: usize, mut body: Value, res: Result<Option<Value>, String>) {
+    fn routed(&mut self, ctx: &egui::Context, chat: String, idx: usize, mut body: Value, res: Result<Route, String>) {
         let Some(Msg::Bot(b)) = self.chat_by_id(&chat).and_then(|c| c.log.get_mut(idx)) else { return };
         let res = if b.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) { Err("Зупинено".into()) } else { res };
         match res {
-            Ok(Some(helper)) => {
+            Ok(Route::Agent(helper)) => {
                 // Завдання агента зупиняє сервер, а не обрив з'єднання.
                 b.cancel = None;
                 body["helper"] = helper;
                 self.run_job(ctx, chat, idx, "/api/agent", body);
             }
-            Ok(None) => {
+            Ok(Route::Repo { url, task }) => {
+                let cancel = b.cancel.clone();
+                let (c, tx, repaint) = (self.client.clone(), self.tx.clone(), ctx.clone());
+                api::spawn(&self.tx, ctx, move || {
+                    let res = c.create_project(&url, cancel.as_deref(), |text| {
+                        let event = serde_json::json!({ "kind": "stage", "text": text });
+                        let _ = tx.send(Event::Progress { chat: chat.clone(), idx, event });
+                        repaint.request_repaint();
+                    });
+                    Event::RepoOpened { chat, idx, task, res }
+                });
+            }
+            Ok(Route::Chat) => {
                 b.plain = true;
                 self.run_job(ctx, chat, idx, "/api/chat", body);
             }
@@ -773,7 +802,8 @@ impl App {
                             b.text = if t.is_empty() { "(порожня відповідь)".into() } else { t.to_string() };
                             b.turn_id = r["turn_id"].as_str().map(str::to_string);
                             b.speed = api::speed_line(&r["stats"]);
-                            b.diag = api::diagnostics(&r);
+                            // Без turn_id відповіла сама програма, тож про роботу моделі розповідати нічого.
+                            b.diag = if b.turn_id.is_some() { api::diagnostics(&r) } else { Vec::new() };
                             b.warnings = api::warnings(&r);
                             success = true;
                         }
@@ -899,7 +929,8 @@ impl App {
             Event::Projects(res) => match res {
                 Ok(v) => {
                     let text = |p: &Value, key: &str| p[key].as_str().unwrap_or_default().to_owned();
-                    self.projects = v["projects"].as_array().into_iter().flatten().map(|p| (text(p, "name"), text(p, "workspace"))).collect();
+                    self.projects = v["projects"].as_array().into_iter().flatten()
+                        .map(|p| Project { name: text(p, "name"), workspace: text(p, "workspace"), github: p["repo"].is_string() }).collect();
                 }
                 Err(e) => {
                     self.projects.clear();
@@ -908,10 +939,29 @@ impl App {
                     }
                 }
             },
+            Event::RepoOpened { chat, idx, task, res } => {
+                let res = res.map(|v| {
+                    self.choose_project(ctx, &chat, v["workspace"].as_str().unwrap_or_default().into());
+                    self.refresh_projects(ctx);
+                    // Те, що просили зробити з репозиторієм, виконується вже в новому проєкті.
+                    if let (Some(task), Some(chat)) = (task, self.chat_by_id(&chat)) {
+                        chat.queue.insert(0, task);
+                    }
+                    serde_json::json!({ "reply": v["message"] })
+                });
+                self.handle(ctx, Event::Chat { chat, idx, res });
+            }
+            Event::ProjectUpdated(res) => {
+                self.updating = false;
+                match res {
+                    Ok(v) => self.notify(v["message"].as_str().unwrap_or_default().to_owned()),
+                    Err(e) => self.alert(format!("Не вдалося оновити проєкт: {e}")),
+                }
+            }
             Event::ProjectCreated { chat, res } => match res {
                 Ok(v) => {
                     self.choose_project(ctx, &chat, v["workspace"].as_str().unwrap_or_default().into());
-                    self.notify(format!("Проєкт «{}» створено", v["name"].as_str().unwrap_or_default()));
+                    self.notify(v["message"].as_str().map_or_else(|| format!("Проєкт «{}» створено", v["name"].as_str().unwrap_or_default()), str::to_owned));
                     if self.project_menu.take().is_some() {
                         egui::Popup::close_all(ctx);
                     }
