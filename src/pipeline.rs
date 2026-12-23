@@ -1382,7 +1382,8 @@ impl Engine {
         // Обірваний або зупинений код перевіряти немає сенсу.
         let mut notes = Vec::new();
         if cfg.check_code && spec.finished && !crate::progress::cancelled() {
-            let mut msgs: Vec<_> = hf.opts.system.iter().map(|sys| ("system".to_string(), sys.clone())).collect();
+            // Той самий початок, що й у першого запиту: інакше губляться правила й кеш K/V.
+            let mut msgs: Vec<_> = system.iter().map(|sys| ("system".to_string(), sys.clone())).collect();
             msgs.extend(history.iter().cloned());
             msgs.push(("user".into(), user_turn.clone()));
             msgs.push(("assistant".into(), reply.clone()));
